@@ -927,6 +927,8 @@ impl MainWindow {
 
     /// Show the floating workspace here, hide it, or move it here.
     fn toggle_floating(&mut self, _: &ToggleFloating, window: &mut Window, cx: &mut Context<Self>) {
+        // The dialogs of what it covers or uncovers don't stay over the other.
+        window.close_all_dialogs(cx);
         floating::toggle(window, cx);
         if floating::shown_here(self.handle, cx).is_none() {
             self.focus_active(window, cx);
@@ -943,6 +945,8 @@ impl MainWindow {
     /// Hide the floating workspace, giving the keys back to the folder's.
     fn hide_floating(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if floating::shown_here(self.handle, cx).is_some() {
+            // Its dialogs (an account to pick, a rename) go with it.
+            window.close_all_dialogs(cx);
             floating::hide(cx);
             self.focus_active(window, cx);
             cx.notify();
@@ -1789,7 +1793,7 @@ if you trust what the repository runs.",
         let floating_ws = floating::shown_here(self.handle, cx);
         let floating_state = match (&floating_ws, floating::workspace(cx)) {
             (Some(_), _) => "shown",
-            (None, Some(_)) => "hidden",
+            (None, Some(_)) => "off",
             (None, None) => "none",
         };
         match cmd {
@@ -1885,6 +1889,12 @@ pub fn control(line: &str, cx: &mut App) -> String {
     let Some((handle, main)) = target else { return "error: no such window".into() };
     if line.trim() == "new-window" {
         open_window(Content::Welcome, None, cx);
+        return "ok".into();
+    }
+    // As its close button does once confirmed: its terminals end.
+    if line.trim() == "close-window" {
+        main.update(cx, |m, _| m.ends_terminals = true);
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
         return "ok".into();
     }
     if let Some((id, text)) = line.trim().strip_prefix("settings-args ").and_then(|l| l.split_once(' ')) {
