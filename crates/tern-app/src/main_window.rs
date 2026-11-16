@@ -60,6 +60,7 @@ pub fn workspaces(cx: &mut App) -> Vec<(AnyWindowHandle, Entity<Workspace>)> {
         }
         out.extend(ws.into_iter().map(|w| (h, w)));
     }
+    out.extend(floating::entry(cx));
     out
 }
 
@@ -79,6 +80,7 @@ pub fn all_workspaces(cx: &mut App) -> Vec<(AnyWindowHandle, Entity<Workspace>)>
     for (h, m) in windows(cx) {
         out.extend(m.read(cx).slots.iter().map(|s| (h, s.ws.clone())));
     }
+    out.extend(floating::entry(cx));
     out
 }
 
@@ -91,6 +93,9 @@ pub fn reveal(handle: AnyWindowHandle, ws: &Entity<Workspace>, cx: &mut App) {
             main.update(cx, |m, cx| {
                 if let Some(ix) = m.position(id) {
                     m.activate(ix, window, cx);
+                } else if ws.read(cx).is_floating() {
+                    floating::show(window, cx);
+                    cx.notify();
                 }
             });
         }
@@ -168,20 +173,34 @@ pub fn save_session(cx: &mut App) {
         })
         .collect();
     let panels = cx.try_global::<Panels>().map(|p| p.saved.clone()).unwrap_or_default();
-    window_state::save_session(&window_state::SavedSession { windows: saved, panels, floating: None });
+    let floating = floating::saved(cx);
+    window_state::save_session(&window_state::SavedSession { windows: saved, panels, floating });
 }
 
 /// Reopen the last session's windows. False when there was none.
 pub fn restore_session(cx: &mut App) -> bool {
-    let window_state::SavedSession { windows: saved, panels, .. } = window_state::load_session();
+    let session = window_state::load_session();
+    let known = known_mux_ids(&session);
+    let window_state::SavedSession { windows: saved, panels, floating: saved_floating } = session;
     cx.set_global(Panels::new(panels));
+    // Made in the first window that opens.
+    floating::restore(saved_floating, cx);
     for w in &saved {
         let at = w.placement.as_ref().and_then(|(uuid, bounds)| window_state::resolve(uuid, *bounds, cx));
         open_window(Content::Workspaces(w.workspaces.clone(), w.active), at, cx);
     }
-    let known = saved
+    adopt_orphans(known, cx);
+    !saved.is_empty()
+}
+
+/// The background sessions and chats the saved tabs show, the floating
+/// workspace's too.
+pub fn known_mux_ids(session: &window_state::SavedSession) -> HashSet<u64> {
+    session
+        .windows
         .iter()
         .flat_map(|w| &w.workspaces)
+        .chain(&session.floating)
         .flat_map(|ws| &ws.tabs)
         .filter_map(|t| match t {
             window_state::SavedTab::Agent { mux, .. }
@@ -189,9 +208,7 @@ pub fn restore_session(cx: &mut App) -> bool {
             | window_state::SavedTab::Chat { mux, .. } => *mux,
             _ => None,
         })
-        .collect();
-    adopt_orphans(known, cx);
-    !saved.is_empty()
+        .collect()
 }
 
 /// Background sessions and chats no saved tab knows (the session wasn't
@@ -320,6 +337,20 @@ pub fn reveal_session(id: u64, cx: &mut App) {
         (None, Some(c)) => c.list_chats().ok().and_then(|l| l.into_iter().find(|c| c.id == id && !c.exited)),
         _ => None,
     };
+    if let Some(ws) = floating::workspace(cx)
+        && let Some(tab) = ws.read(cx).mux_ids(cx).iter().position(|m| *m == Some(id))
+    {
+        let target = cx.active_window().filter(|h| is_main(*h, cx)).or_else(|| windows(cx).first().map(|(h, _)| *h));
+        if let Some(handle) = target {
+            let _ = handle.update(cx, |_, window, cx| {
+                floating::show(window, cx);
+                ws.update(cx, |w, cx| w.show_tab_at(tab, window, cx));
+                window.activate_window();
+            });
+            cx.activate(true);
+        }
+        return;
+    }
     let wins = windows(cx);
     let tabs: Vec<Vec<Vec<Option<u64>>>> =
         wins.iter().map(|(_, m)| m.read(cx).slots.iter().map(|s| s.ws.read(cx).mux_ids(cx)).collect()).collect();
@@ -449,6 +480,10 @@ pub fn open_window(content: Content, at: Option<(DisplayId, WindowBounds)>, cx: 
                     },
                     Content::Workspace(ws) => this.adopt(ws, None, window, cx),
                 }
+                // The session's floating workspace: its agents run from the start.
+                if floating::pending(cx) {
+                    floating::ensure(window, cx);
+                }
                 this
             })
         },
@@ -575,6 +610,9 @@ pub fn dispatch_hook(ev: tern_bridge::HookEvent, cx: &mut App) {
                 ws.update(cx, |w, cx| w.on_hook(ev.clone(), window, cx));
             }
         });
+    }
+    if let Some((handle, ws)) = floating::entry(cx) {
+        let _ = handle.update(cx, |_, window, cx| ws.update(cx, |w, cx| w.on_hook(ev, window, cx)));
     }
 }
 
@@ -896,6 +934,12 @@ impl MainWindow {
         cx.notify();
     }
 
+    /// Show the floating workspace here (from the agents panel).
+    fn show_floating(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        floating::show(window, cx);
+        cx.notify();
+    }
+
     /// Hide the floating workspace, giving the keys back to the folder's.
     fn hide_floating(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if floating::shown_here(self.handle, cx).is_some() {
@@ -1028,6 +1072,9 @@ impl MainWindow {
             /// A worktree of a group's repository that isn't open: its place
             /// in `closed`.
             Closed(usize),
+            /// The floating workspace's row, and its agents.
+            Floating,
+            FloatingTab(EntityId),
         }
         let shortcut = |k| crate::platform::shortcut(k).to_string();
         let close_key = shortcut("⌘⇧W");
@@ -1054,6 +1101,33 @@ impl MainWindow {
                 roots.iter().position(|r| r == main).filter(|j| *j != i)
             })
             .collect();
+        // The floating workspace first, while it has agents.
+        let floating_ws = floating::workspace(cx);
+        if let Some(fws) = &floating_ws {
+            let shown_here = floating::shown_here(self.handle, cx).is_some();
+            let tabs = fws.read(cx).sidebar_tabs(shown_here, cx);
+            if !tabs.is_empty() {
+                working |= tabs.iter().any(|(_, _, s)| *s == ActivityStatus::Working);
+                let open = !self.collapsed.contains(&fws.entity_id());
+                let row = template::Scope::new("side-floating")
+                    .var("folder", true)
+                    .var("floating", true)
+                    .var("name", "Floating")
+                    .var("active", shown_here)
+                    .var("open", open);
+                entries.push(Entry::Floating);
+                items.push(status_vars(row, &tabs, "needs", cx).at(entries.len() - 1));
+                if open {
+                    for (id, scope, _) in tabs {
+                        if let Some(tip) = scope.text_var("tip") {
+                            tips.insert(id, tip);
+                        }
+                        entries.push(Entry::FloatingTab(id));
+                        items.push(scope.at(entries.len() - 1));
+                    }
+                }
+            }
+        }
         for i in 0..self.slots.len() {
             if main_of[i].is_some() {
                 continue;
@@ -1263,6 +1337,44 @@ impl MainWindow {
                         })
                         .into_any_element()
                 },
+                ("folder", Framed::Box(d), Some(Entry::Floating)) => d
+                    .id("agents-floating")
+                    .on_click(on_main(&me, |this, _: &ClickEvent, window, cx| this.show_floating(window, cx)))
+                    .into_any_element(),
+                ("toggle", Framed::Box(d), Some(Entry::Floating)) => {
+                    let id = floating_ws.as_ref().map(|w| w.entity_id());
+                    d.id("agents-floating-toggle")
+                        .on_click(on_main(&me, move |this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(id) = id
+                                && !this.collapsed.remove(&id)
+                            {
+                                this.collapsed.insert(id);
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                },
+                ("tab", Framed::Box(d), Some(Entry::FloatingTab(id))) => {
+                    let d = d.id(("agents-tab", id.as_u64() as usize)).on_click(on_main(&me, move |this, _: &ClickEvent, window, cx| {
+                        this.show_floating(window, cx);
+                        if let Some(ws) = floating::workspace(cx) {
+                            ws.update(cx, |w, cx| w.show_tab(id, window, cx));
+                        }
+                    }));
+                    match &floating_ws {
+                        Some(ws) => Workspace::sidebar_tab_row(&ws.downgrade(), id, d, cx),
+                        None => d.into_any_element(),
+                    }
+                },
+                ("close", Framed::Button(b), Some(Entry::FloatingTab(id))) => b
+                    .on_click(on_main(&me, move |_, _: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(ws) = floating::workspace(cx) {
+                            ws.update(cx, |w, cx| w.request_close_id(id, window, cx));
+                        }
+                    }))
+                    .into_any_element(),
                 ("folder", Framed::Box(d), Some(Entry::Closed(c))) => {
                     let path = closed.get(c).cloned();
                     d.id(("agents-closed", c))
@@ -1348,7 +1460,7 @@ impl MainWindow {
                         None => d.into_any_element(),
                     }
                 },
-                ("status", Framed::Box(d), Some(Entry::Tab(_, id))) => match tips.get(&id).cloned() {
+                ("status", Framed::Box(d), Some(Entry::Tab(_, id) | Entry::FloatingTab(id))) => match tips.get(&id).cloned() {
                     Some(tip) => d
                         .id(("agents-status", id.as_u64() as usize))
                         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
@@ -1939,6 +2051,22 @@ mod tests {
     use super::{RevealTarget, adoption_workspace, reveal_target};
     use crate::window_state::SavedTab;
     use tern_mux::proto::SessionInfo;
+
+    #[test]
+    fn known_mux_ids_include_floating() {
+        use crate::window_state::{SavedSession, SavedWindow, SavedWorkspace};
+        let shell = |m| SavedTab::Shell { name: None, mux: Some(m) };
+        let s = SavedSession {
+            windows: vec![SavedWindow {
+                placement: None,
+                workspaces: vec![SavedWorkspace { tabs: vec![shell(1)], ..SavedWorkspace::fresh("/p".into()) }],
+                active: 0,
+            }],
+            floating: Some(SavedWorkspace { tabs: vec![shell(2)], ..SavedWorkspace::fresh("/h".into()) }),
+            ..Default::default()
+        };
+        assert_eq!(super::known_mux_ids(&s), [1, 2].into_iter().collect());
+    }
 
     #[test]
     fn reveal_target_focuses_the_tab_showing_it() {

@@ -883,7 +883,8 @@
       "hover && !active": { "background": "$agents.folder.hover_background" }
     },
     "children": [
-      { "when": "!worktree", "icon": "folder-open", "style": { "width": 14, "height": 14, "text": "$agents.folder.icon_text" } },
+      { "when": "!worktree && !floating", "icon": "folder-open", "style": { "width": 14, "height": 14, "text": "$agents.folder.icon_text" } },
+      { "when": "floating", "icon": "square-terminal", "style": { "width": 14, "height": 14, "text": "$agents.folder.icon_text" } },
       { "when": "worktree", "icon": "git-branch", "style": { "width": 14, "height": 14, "text": "$agents.folder.icon_text" } },
       { "truncate": true, "text": "{name}" },
       {

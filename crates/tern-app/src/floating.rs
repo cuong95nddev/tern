@@ -66,6 +66,11 @@ pub fn restore(saved: Option<SavedWorkspace>, cx: &mut App) {
     cx.default_global::<Floating>().saved = saved;
 }
 
+/// The saved session has a floating workspace not made yet.
+pub fn pending(cx: &App) -> bool {
+    state(cx).is_some_and(|f| f.ws.is_none() && f.saved.is_some())
+}
+
 /// The floating workspace, once made.
 pub fn workspace(cx: &App) -> Option<Entity<Workspace>> {
     state(cx)?.ws.clone()
