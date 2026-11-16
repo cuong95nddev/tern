@@ -409,6 +409,15 @@ pub struct SavedWindow {
     pub active: usize,
 }
 
+/// What the session file keeps: the windows, the side panels, and the
+/// floating workspace (see `crate::floating`), which no window holds.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SavedSession {
+    pub windows: Vec<SavedWindow>,
+    pub panels: SavedPanels,
+    pub floating: Option<SavedWorkspace>,
+}
+
 fn session_file() -> PathBuf {
     file().with_file_name("session")
 }
@@ -429,12 +438,19 @@ fn field(s: &str) -> String {
 /// and `tab-panes`, each tab's pane; older builds skip both lines. `muted`
 /// lists the tabs whose notifications are muted (older builds skip it). Builds
 /// before shared panels kept `hidden` and `arrange` per workspace.
-fn encode_session(windows: &[SavedWindow], panels: &SavedPanels) -> String {
+fn encode_session(session: &SavedSession) -> String {
+    let SavedSession { windows, panels, floating } = session;
     let mut out = String::new();
     // Always written: without it, the panels start as `HIDDEN_AT_FIRST`.
     out.push_str(&format!("hidden\t{}\n", field(&panels.hidden.join(" "))));
     for (key, encoded) in &panels.arrangements {
         out.push_str(&format!("arrange\t{}\t{}\n", field(key), field(encoded)));
+    }
+    // Before any window: older builds put a folder line in the last window
+    // read, and there is none yet, so they skip it.
+    if let Some(ws) = floating {
+        out.push_str("floating\n");
+        encode_workspace(ws, &mut out);
     }
     for w in windows {
         match &w.placement {
@@ -442,74 +458,79 @@ fn encode_session(windows: &[SavedWindow], panels: &SavedPanels) -> String {
             None => out.push_str(&format!("window {}\n", w.active)),
         }
         for ws in &w.workspaces {
-            out.push_str(&format!("\t{}\n", field(&ws.folder.display().to_string())));
-            // Also with no tabs: panels among the panes keep their places.
-            if !ws.panes.is_empty() {
-                let active: Vec<String> = ws.pane_active.iter().map(|a| a.map_or("-".into(), |a| a.to_string())).collect();
-                let tab_panes: Vec<String> = ws.tab_panes.iter().map(usize::to_string).collect();
-                out.push_str(&format!("\t\tpanes\t{}\t{}\n", field(&ws.panes), active.join(" ")));
-                out.push_str(&format!("\t\ttab-panes\t{}\n", tab_panes.join(" ")));
-            }
-            if ws.tabs.is_empty() {
-                continue;
-            }
-            out.push_str(&format!("\t\tactive\t{}\n", ws.active));
-            let opt = |o: &Option<String>| o.as_deref().map(field).unwrap_or_default();
-            let path = |p: &PathBuf| field(&p.display().to_string());
-            for g in &ws.groups {
-                out.push_str(&format!("\t\tgroup\t{}\t{}\t{}\n", field(&g.color), u8::from(g.collapsed), field(&g.name)));
-            }
-            if !ws.muted.is_empty() {
-                let muted: Vec<String> = ws.muted.iter().map(usize::to_string).collect();
-                out.push_str(&format!("\t\tmuted\t{}\n", muted.join(" ")));
-            }
-            for (i, tab) in ws.tabs.iter().enumerate() {
-                let group = ws.tab_groups.get(i).copied().flatten().map(|g| format!("@{g}\t")).unwrap_or_default();
-                let line = match tab {
-                    SavedTab::Agent { agent, name, session, mux, account, guard, handoff } => {
-                        let mux = mux.map(|m| m.to_string()).unwrap_or_default();
-                        let guard = guard.map(encode_guard);
-                        // The field after `mux` is a one-workspace build's folder.
-                        let rest = match (account, guard, handoff) {
-                            (None, None, None) => String::new(),
-                            (_, None, None) => format!("\t\t{}", opt(account)),
-                            (_, guard, None) => format!("\t\t{}\t{}", opt(account), guard.unwrap_or_default()),
-                            (_, guard, handoff) => format!("\t\t{}\t{}\t{}", opt(account), guard.unwrap_or_default(), opt(handoff)),
-                        };
-                        // A Claude tab keeps the line older builds read.
-                        if agent.is(tern_agent::CLAUDE) {
-                            format!("claude\t{}\t{}\t{mux}{rest}", opt(session), opt(name))
-                        } else {
-                            format!("agent\t{}\t{}\t{}\t{mux}{rest}", field(agent.as_str()), opt(session), opt(name))
-                        }
-                    },
-                    SavedTab::Shell { name, mux } => format!("shell\t{}\t{}", opt(name), mux.map(|m| m.to_string()).unwrap_or_default()),
-                    SavedTab::File(p) => format!("file\t{}", path(p)),
-                    SavedTab::Diff(p) => format!("diff\t{}", path(p)),
-                    SavedTab::Scratch(p) => format!("scratch\t{}", path(p)),
-                    SavedTab::CommitDiff { repo, hash, rel, from } => {
-                        format!("commit_diff\t{}\t{}\t{}\t{}", path(repo), field(hash), field(rel), opt(from))
-                    },
-                    SavedTab::GitLog => "git_log".to_owned(),
-                    SavedTab::Chat { agent, session, account, mux, guard, handoff } => {
-                        let mux = mux.map(|m| m.to_string()).unwrap_or_default();
-                        // A Claude chat keeps the line older builds read.
-                        let agent = (!agent.is(tern_agent::CLAUDE)).then(|| field(agent.as_str()));
-                        let rest = match (guard, handoff, agent) {
-                            (None, None, None) => String::new(),
-                            (guard, handoff, None) => format!("\t{}\t{}", guard.map(encode_guard).unwrap_or_default(), opt(handoff)),
-                            (guard, handoff, Some(agent)) => {
-                                format!("\t{}\t{}\t{agent}", guard.map(encode_guard).unwrap_or_default(), opt(handoff))
-                            },
-                        };
-                        format!("chat\t{}\t{}\t{mux}{rest}", field(session), opt(account))
-                    },
-                };
-                out.push_str(&format!("\t\t{group}{line}\n"));
-            }
+            encode_workspace(ws, &mut out);
         }
     }
     out
+}
+
+/// A workspace's folder line and its tab-indented lines.
+fn encode_workspace(ws: &SavedWorkspace, out: &mut String) {
+    out.push_str(&format!("\t{}\n", field(&ws.folder.display().to_string())));
+    // Also with no tabs: panels among the panes keep their places.
+    if !ws.panes.is_empty() {
+        let active: Vec<String> = ws.pane_active.iter().map(|a| a.map_or("-".into(), |a| a.to_string())).collect();
+        let tab_panes: Vec<String> = ws.tab_panes.iter().map(usize::to_string).collect();
+        out.push_str(&format!("\t\tpanes\t{}\t{}\n", field(&ws.panes), active.join(" ")));
+        out.push_str(&format!("\t\ttab-panes\t{}\n", tab_panes.join(" ")));
+    }
+    if ws.tabs.is_empty() {
+        return;
+    }
+    out.push_str(&format!("\t\tactive\t{}\n", ws.active));
+    let opt = |o: &Option<String>| o.as_deref().map(field).unwrap_or_default();
+    let path = |p: &PathBuf| field(&p.display().to_string());
+    for g in &ws.groups {
+        out.push_str(&format!("\t\tgroup\t{}\t{}\t{}\n", field(&g.color), u8::from(g.collapsed), field(&g.name)));
+    }
+    if !ws.muted.is_empty() {
+        let muted: Vec<String> = ws.muted.iter().map(usize::to_string).collect();
+        out.push_str(&format!("\t\tmuted\t{}\n", muted.join(" ")));
+    }
+    for (i, tab) in ws.tabs.iter().enumerate() {
+        let group = ws.tab_groups.get(i).copied().flatten().map(|g| format!("@{g}\t")).unwrap_or_default();
+        let line = match tab {
+            SavedTab::Agent { agent, name, session, mux, account, guard, handoff } => {
+                let mux = mux.map(|m| m.to_string()).unwrap_or_default();
+                let guard = guard.map(encode_guard);
+                // The field after `mux` is a one-workspace build's folder.
+                let rest = match (account, guard, handoff) {
+                    (None, None, None) => String::new(),
+                    (_, None, None) => format!("\t\t{}", opt(account)),
+                    (_, guard, None) => format!("\t\t{}\t{}", opt(account), guard.unwrap_or_default()),
+                    (_, guard, handoff) => format!("\t\t{}\t{}\t{}", opt(account), guard.unwrap_or_default(), opt(handoff)),
+                };
+                // A Claude tab keeps the line older builds read.
+                if agent.is(tern_agent::CLAUDE) {
+                    format!("claude\t{}\t{}\t{mux}{rest}", opt(session), opt(name))
+                } else {
+                    format!("agent\t{}\t{}\t{}\t{mux}{rest}", field(agent.as_str()), opt(session), opt(name))
+                }
+            },
+            SavedTab::Shell { name, mux } => format!("shell\t{}\t{}", opt(name), mux.map(|m| m.to_string()).unwrap_or_default()),
+            SavedTab::File(p) => format!("file\t{}", path(p)),
+            SavedTab::Diff(p) => format!("diff\t{}", path(p)),
+            SavedTab::Scratch(p) => format!("scratch\t{}", path(p)),
+            SavedTab::CommitDiff { repo, hash, rel, from } => {
+                format!("commit_diff\t{}\t{}\t{}\t{}", path(repo), field(hash), field(rel), opt(from))
+            },
+            SavedTab::GitLog => "git_log".to_owned(),
+            SavedTab::Chat { agent, session, account, mux, guard, handoff } => {
+                let mux = mux.map(|m| m.to_string()).unwrap_or_default();
+                // A Claude chat keeps the line older builds read.
+                let agent = (!agent.is(tern_agent::CLAUDE)).then(|| field(agent.as_str()));
+                let rest = match (guard, handoff, agent) {
+                    (None, None, None) => String::new(),
+                    (guard, handoff, None) => format!("\t{}\t{}", guard.map(encode_guard).unwrap_or_default(), opt(handoff)),
+                    (guard, handoff, Some(agent)) => {
+                        format!("\t{}\t{}\t{agent}", guard.map(encode_guard).unwrap_or_default(), opt(handoff))
+                    },
+                };
+                format!("chat\t{}\t{}\t{mux}{rest}", field(session), opt(account))
+            },
+        };
+        out.push_str(&format!("\t\t{group}{line}\n"));
+    }
 }
 
 /// A tab's context limit and auto switch, as a field.
@@ -636,8 +657,45 @@ fn decode_panel_line(line: &str, panels: &mut SavedPanels) -> bool {
     true
 }
 
-fn decode_session(text: &str) -> (Vec<SavedWindow>, SavedPanels) {
+/// A workspace's tab-indented line (without its tabs): its active tab, a
+/// split, a group, a tab, ... `m` gets what a one-workspace build added.
+fn decode_ws_line(ws: &mut SavedWorkspace, m: &mut Merged, rest: &str) {
+    if let Some(f) = rest.strip_prefix("folder\t") {
+        m.folders.push(PathBuf::from(f));
+    } else if let Some(n) = rest.strip_prefix("active\t") {
+        ws.active = n.parse().unwrap_or(0);
+    } else if let Some(p) = rest.strip_prefix("panes\t") {
+        let (layout, active) = p.split_once('\t').unwrap_or((p, ""));
+        ws.panes = layout.to_owned();
+        ws.pane_active = active.split_whitespace().map(|a| a.parse().ok()).collect();
+    } else if let Some(p) = rest.strip_prefix("tab-panes\t") {
+        ws.tab_panes = p.split_whitespace().map(|n| n.parse().unwrap_or(0)).collect();
+    } else if let Some(m) = rest.strip_prefix("muted\t") {
+        ws.muted = m.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+    } else if let Some(g) = rest.strip_prefix("group\t") {
+        let mut parts = g.splitn(3, '\t');
+        let color = parts.next().unwrap_or_default().to_owned();
+        let collapsed = parts.next() == Some("1");
+        ws.groups.push(SavedGroup { name: parts.next().unwrap_or_default().to_owned(), color, collapsed });
+    } else {
+        let (group, rest) = match rest.strip_prefix('@').and_then(|r| r.split_once('\t')) {
+            Some((n, rest)) => (n.parse().ok(), rest),
+            None => (None, rest),
+        };
+        if let Some(tab) = decode_tab(rest) {
+            ws.tabs.push(tab);
+            ws.tab_groups.push(group);
+            m.cwds.push(tab_cwd(rest));
+        }
+    }
+}
+
+fn decode_session(text: &str) -> SavedSession {
     let mut out: Vec<SavedWindow> = vec![];
+    // The floating workspace, and whether its lines are being read (from
+    // its `floating` line to the first `window` line).
+    let mut floating: Option<SavedWorkspace> = None;
+    let mut in_floating = false;
     let mut panels = SavedPanels::default();
     let mut shared = false;
     // An older build's panels, per workspace of the first window: its
@@ -646,41 +704,29 @@ fn decode_session(text: &str) -> (Vec<SavedWindow>, SavedPanels) {
     // Per window, per workspace: what a one-workspace build added to it.
     let mut merged: Vec<Vec<Merged>> = vec![];
     for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("\t\t") {
+        if in_floating && !line.starts_with("window ") {
+            if let Some(rest) = line.strip_prefix("\t\t") {
+                if let Some(ws) = floating.as_mut() {
+                    decode_ws_line(ws, &mut Merged::default(), rest);
+                }
+            } else if let Some(folder) = line.strip_prefix('\t') {
+                floating = Some(SavedWorkspace::fresh(PathBuf::from(folder)));
+            }
+            continue;
+        }
+        in_floating = false;
+        if line == "floating" && out.is_empty() {
+            in_floating = true;
+        } else if let Some(rest) = line.strip_prefix("\t\t") {
             let first_window = out.len() == 1;
             let Some(ws) = out.last_mut().and_then(|w| w.workspaces.last_mut()) else { continue };
             let Some(m) = merged.last_mut().and_then(|w| w.last_mut()) else { continue };
-            if let Some(f) = rest.strip_prefix("folder\t") {
-                m.folders.push(PathBuf::from(f));
-            } else if let Some(n) = rest.strip_prefix("active\t") {
-                ws.active = n.parse().unwrap_or(0);
-            } else if let Some(p) = rest.strip_prefix("panes\t") {
-                let (layout, active) = p.split_once('\t').unwrap_or((p, ""));
-                ws.panes = layout.to_owned();
-                ws.pane_active = active.split_whitespace().map(|a| a.parse().ok()).collect();
-            } else if rest.starts_with("hidden\t") || rest.starts_with("arrange\t") {
+            if rest.starts_with("hidden\t") || rest.starts_with("arrange\t") {
                 if first_window && let Some(p) = per_ws.last_mut() {
                     decode_panel_line(rest, p);
                 }
-            } else if let Some(p) = rest.strip_prefix("tab-panes\t") {
-                ws.tab_panes = p.split_whitespace().map(|n| n.parse().unwrap_or(0)).collect();
-            } else if let Some(m) = rest.strip_prefix("muted\t") {
-                ws.muted = m.split_whitespace().filter_map(|n| n.parse().ok()).collect();
-            } else if let Some(g) = rest.strip_prefix("group\t") {
-                let mut parts = g.splitn(3, '\t');
-                let color = parts.next().unwrap_or_default().to_owned();
-                let collapsed = parts.next() == Some("1");
-                ws.groups.push(SavedGroup { name: parts.next().unwrap_or_default().to_owned(), color, collapsed });
             } else {
-                let (group, rest) = match rest.strip_prefix('@').and_then(|r| r.split_once('\t')) {
-                    Some((n, rest)) => (n.parse().ok(), rest),
-                    None => (None, rest),
-                };
-                if let Some(tab) = decode_tab(rest) {
-                    ws.tabs.push(tab);
-                    ws.tab_groups.push(group);
-                    m.cwds.push(tab_cwd(rest));
-                }
+                decode_ws_line(ws, m, rest);
             }
         } else if let Some(folder) = line.strip_prefix('\t') {
             if let (Some(w), Some(m)) = (out.last_mut(), merged.last_mut()) {
@@ -716,15 +762,15 @@ fn decode_session(text: &str) -> (Vec<SavedWindow>, SavedPanels) {
         }
         (w.workspaces, w.active) = (split, active);
     }
-    (out, panels)
+    SavedSession { windows: out, panels, floating }
 }
 
 /// The session text last read or written, so an unchanged session is not
 /// written again (a tab's status changing asks for a save, too).
 static LAST_SESSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-pub fn save_session(windows: &[SavedWindow], panels: &SavedPanels) {
-    let text = encode_session(windows, panels);
+pub fn save_session(session: &SavedSession) {
+    let text = encode_session(session);
     let mut last = LAST_SESSION.lock().unwrap_or_else(|e| e.into_inner());
     if last.as_deref() == Some(text.as_str()) {
         return;
@@ -734,31 +780,79 @@ pub fn save_session(windows: &[SavedWindow], panels: &SavedPanels) {
     }
 }
 
-/// The last session's windows, keeping only folders that still exist, and
-/// its side panels.
-pub fn load_session() -> (Vec<SavedWindow>, SavedPanels) {
+/// The last session: its windows, keeping only folders that still exist,
+/// its side panels, and its floating workspace (kept even when its folder is
+/// gone: the floating workspace then starts at home).
+pub fn load_session() -> SavedSession {
     let text = std::fs::read_to_string(session_file()).unwrap_or_default();
     *LAST_SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.clone());
-    let (mut windows, panels) = decode_session(&text);
-    for w in &mut windows {
+    let mut session = decode_session(&text);
+    for w in &mut session.windows {
         let before = w.workspaces.len();
         w.workspaces.retain(|ws| ws.folder.is_dir());
         if w.workspaces.len() != before {
             w.active = 0;
         }
     }
-    (windows, panels)
+    session
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        SavedGroup, SavedPanels, SavedTab, SavedWindow, SavedWorkspace, decode, decode_session, encode, encode_session, has_flag,
-        toggle_flag,
+        SavedGroup, SavedPanels, SavedSession, SavedTab, SavedWindow, SavedWorkspace, decode, decode_session, encode, encode_session,
+        has_flag, toggle_flag,
     };
     use gpui_kit::{Bounds, WindowBounds, point, px, size};
     use std::path::PathBuf;
     use tern_agent::AgentId;
+
+    /// A session of `windows` and `panels` alone, encoded.
+    fn enc(windows: &[SavedWindow], panels: &SavedPanels) -> String {
+        encode_session(&SavedSession { windows: windows.to_vec(), panels: panels.clone(), floating: None })
+    }
+
+    /// A session's windows and panels, decoded.
+    fn dec(text: &str) -> (Vec<SavedWindow>, SavedPanels) {
+        let s = decode_session(text);
+        (s.windows, s.panels)
+    }
+
+    fn one_window() -> Vec<SavedWindow> {
+        vec![SavedWindow { placement: None, workspaces: vec![SavedWorkspace::fresh(PathBuf::from("/p"))], active: 0 }]
+    }
+
+    #[test]
+    fn floating_round_trips() {
+        let floating = SavedWorkspace {
+            tabs: vec![SavedTab::Shell { name: Some("zsh".into()), mux: Some(4) }],
+            tab_groups: vec![None],
+            ..SavedWorkspace::fresh(PathBuf::from("/home/u"))
+        };
+        let s = SavedSession { windows: one_window(), panels: SavedPanels::default(), floating: Some(floating) };
+        assert_eq!(decode_session(&encode_session(&s)), s);
+    }
+
+    #[test]
+    fn older_builds_ignore_floating_block() {
+        // Older builds put `\t` lines in the last window: none is read yet.
+        let text = encode_session(&SavedSession {
+            windows: one_window(),
+            floating: Some(SavedWorkspace::fresh(PathBuf::from("/home/u"))),
+            ..Default::default()
+        });
+        let at_floating = text.find("floating\n").unwrap();
+        assert!(at_floating < text.find("window ").unwrap());
+        // Its folder line doesn't join the window that follows.
+        assert_eq!(decode_session(&text).windows, one_window());
+    }
+
+    #[test]
+    fn no_floating_writes_no_block() {
+        let text = encode_session(&SavedSession::default());
+        assert!(!text.contains("floating"));
+        assert_eq!(decode_session(&text).floating, None);
+    }
 
     #[test]
     #[cfg(unix)]
@@ -879,7 +973,7 @@ mod tests {
         ];
         let panels =
             SavedPanels { hidden: vec!["explorer".into(), "scratches".into()], arrangements: vec![("k".into(), "left=explorer".into())] };
-        assert_eq!(decode_session(&encode_session(&windows, &panels)), (windows, panels));
+        assert_eq!(dec(&enc(&windows, &panels)), (windows, panels));
     }
 
     #[test]
@@ -887,7 +981,7 @@ mod tests {
         let text = "window 0\n\t/a\n\t\tfolder\t/b\n\t\tfolder\t/b/sub\n\t\thidden\tchanges\n\t\tactive\t2\n\
                     \t\tgroup\tblue\t0\tapi\n\t\t@0\tclaude\ts-1\t\t42\t/b\n\t\tshell\t\t7\t/a\n\t\t@0\tfile\t/b/sub/x.rs\n\
                     \t\tscratch\t/s/n.txt\n\t\tshell\t\t\t/elsewhere\n";
-        let (windows, panels) = decode_session(text);
+        let (windows, panels) = dec(text);
         let w = &windows[0];
         let folders: Vec<&PathBuf> = w.workspaces.iter().map(|ws| &ws.folder).collect();
         assert_eq!(folders, [&PathBuf::from("/a"), &PathBuf::from("/b"), &PathBuf::from("/b/sub")]);
@@ -928,25 +1022,24 @@ mod tests {
             ..SavedWorkspace::fresh(PathBuf::from("/a"))
         };
         let windows = vec![SavedWindow { placement: None, workspaces: vec![with_tabs, SavedWorkspace::fresh("/b".into())], active: 0 }];
-        let text = encode_session(&windows, &panels);
+        let text = enc(&windows, &panels);
         assert!(text.starts_with("hidden\t\narrange\t"));
-        assert_eq!(decode_session(&text), (windows, panels));
+        assert_eq!(dec(&text), (windows, panels));
     }
 
     #[test]
     fn old_session_panels_come_from_the_active_workspace() {
-        let (w, panels) = decode_session(
-            "window 1\n\t/a\n\t\thidden\texplorer\n\t\tshell\tn\n\t/b\n\t\thidden\tchanges\n\t\tarrange\tk\tleft=explorer\n\
-             window 0\n\t/c\n\t\thidden\tshells\n",
-        );
+        let (w, panels) =
+            dec("window 1\n\t/a\n\t\thidden\texplorer\n\t\tshell\tn\n\t/b\n\t\thidden\tchanges\n\t\tarrange\tk\tleft=explorer\n\
+             window 0\n\t/c\n\t\thidden\tshells\n");
         assert_eq!(panels, SavedPanels { hidden: vec!["changes".into()], arrangements: vec![("k".into(), "left=explorer".into())] });
         assert_eq!(w[0].workspaces[0].tabs, vec![SavedTab::Shell { name: Some("n".into()), mux: None }]);
-        assert_eq!(decode_session("window 0\n\t/a\n\t\tshell\tn\n").1, SavedPanels::default());
+        assert_eq!(dec("window 0\n\t/a\n\t\tshell\tn\n").1, SavedPanels::default());
     }
 
     #[test]
     fn session_from_folder_only_format() {
-        let (w, _) = decode_session("window 0\n\t/a\n\t/b\n");
+        let (w, _) = dec("window 0\n\t/a\n\t/b\n");
         assert_eq!(w[0].workspaces, vec![SavedWorkspace::fresh("/a".into()), SavedWorkspace::fresh("/b".into())]);
     }
 
@@ -960,7 +1053,7 @@ mod tests {
             ..SavedWorkspace::fresh(PathBuf::from("/a"))
         };
         let w = SavedWindow { placement: None, workspaces: vec![ws], active: 0 };
-        let (back, _) = decode_session(&encode_session(&[w], &SavedPanels::default()));
+        let (back, _) = dec(&enc(&[w], &SavedPanels::default()));
         assert_eq!(back[0].workspaces[0].tabs, vec![SavedTab::Shell { name: Some("x y z".into()), mux: None }]);
         assert_eq!(back[0].workspaces[0].groups[0].name, "a b");
         assert_eq!(back[0].workspaces[0].tab_groups, vec![Some(0)]);
@@ -968,7 +1061,7 @@ mod tests {
 
     #[test]
     fn tabs_from_before_background_sessions() {
-        let (w, _) = decode_session("window 0\n\t/a\n\t\tclaude\ts-1\tname\n\t\tshell\t\n\t\tshell\tn\n");
+        let (w, _) = dec("window 0\n\t/a\n\t\tclaude\ts-1\tname\n\t\tshell\t\n\t\tshell\tn\n");
         assert_eq!(
             w[0].workspaces[0].tabs,
             vec![
@@ -992,7 +1085,7 @@ mod tests {
     }
 
     fn one_tab(line: &str) -> SavedTab {
-        let (w, _) = decode_session(&format!("window 0\n\t/a\n\t\t{line}\n"));
+        let (w, _) = dec(&format!("window 0\n\t/a\n\t\t{line}\n"));
         w[0].workspaces[0].tabs[0].clone()
     }
 
@@ -1058,7 +1151,7 @@ mod tests {
             workspaces: vec![SavedWorkspace { tab_groups: vec![None; tabs.len()], tabs, ..SavedWorkspace::fresh("/a".into()) }],
             active: 0,
         }];
-        let (back, _) = decode_session(&encode_session(&windows, &Default::default()));
+        let (back, _) = dec(&enc(&windows, &Default::default()));
         assert_eq!(back[0].workspaces[0].tabs, windows[0].workspaces[0].tabs);
     }
 
