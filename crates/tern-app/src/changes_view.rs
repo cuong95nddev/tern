@@ -161,6 +161,13 @@ impl Focusable for ChangesView {
 
 impl ChangesView {
     pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::inert(root, window, cx);
+        this.refresh(true, cx);
+        this
+    }
+
+    /// One that never looks for repositories (the floating workspace's).
+    pub fn inert(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let message = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 8)
@@ -171,7 +178,7 @@ impl ChangesView {
             InputEvent::Change => cx.notify(),
             _ => {},
         });
-        let mut this = Self {
+        Self {
             root,
             repos: vec![],
             collapsed: HashSet::new(),
@@ -195,9 +202,7 @@ impl ChangesView {
             _task: None,
             _commit: None,
             _message_sub: message_sub,
-        };
-        this.refresh(true, cx);
-        this
+        }
     }
 
     /// Paths changed on disk (or git metadata changed): refresh the status

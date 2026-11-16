@@ -195,6 +195,12 @@ impl Index {
         Arc::new(Self { root, started: AtomicBool::new(false), state: Mutex::default(), current: Mutex::default() })
     }
 
+    /// An index that never reads its folder's files (the floating
+    /// workspace's home folder): only the open file's own definitions.
+    pub fn inert(root: PathBuf) -> Arc<Self> {
+        Arc::new(Self { root, started: AtomicBool::new(true), state: Mutex::default(), current: Mutex::default() })
+    }
+
     /// Start reading the workspace's files, once.
     pub fn warm(self: &Arc<Self>, cx: &App) {
         if self.started.swap(true, Ordering::Relaxed) {

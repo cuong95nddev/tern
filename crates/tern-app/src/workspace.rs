@@ -453,6 +453,9 @@ pub struct Services {
 
 pub struct Workspace {
     root: PathBuf,
+    /// The floating workspace (see `crate::floating`): no folder of its own,
+    /// so nothing reads, watches or indexes `root`, and only its center shows.
+    floating: bool,
     /// When the folder is a git worktree: its repository's main checkout
     /// and the branch it has checked out (kept up as git changes).
     worktree: Option<(PathBuf, Option<String>)>,
@@ -737,11 +740,22 @@ impl Workspace {
     /// Open `saved.folder` with `saved`'s tabs (none when none of them can
     /// come back: the workspace stays open without tabs).
     pub fn new(saved: SavedWorkspace, services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::build(saved, services, false, window, cx)
+    }
+
+    /// The floating workspace, at `saved.folder` (home, usually).
+    pub fn new_floating(saved: SavedWorkspace, services: Services, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::build(saved, services, true, window, cx)
+    }
+
+    fn build(saved: SavedWorkspace, services: Services, floating: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let root = saved.folder;
+        let project = project_features(floating);
         let (panels, panels_rev) = cx.try_global::<Panels>().map(|p| (p.saved.clone(), p.rev)).unwrap_or_default();
         let shown = |name: &str| !panels.hidden.iter().any(|h| h == name);
-        let tree = cx.new(|cx| FileTreeView::new(root.clone(), cx));
-        let changes = cx.new(|cx| ChangesView::new(root.clone(), window, cx));
+        let tree = cx.new(|cx| if project { FileTreeView::new(root.clone(), cx) } else { FileTreeView::inert(root.clone(), cx) });
+        let changes =
+            cx.new(|cx| if project { ChangesView::new(root.clone(), window, cx) } else { ChangesView::inert(root.clone(), window, cx) });
         let scratches = cx.new(ScratchesView::new);
         let shells = cx.new(ShellsView::new);
         let services_view = cx.new(|cx| ServicesView::new(root.clone(), services.mux.clone(), cx));
@@ -834,7 +848,9 @@ impl Workspace {
         });
 
         let (lsp_tx, lsp_rx) = flume::unbounded();
-        let lsp = tern_lsp::Manager::new(root.clone(), cx.try_global::<settings::LspConfig>().cloned().unwrap_or_default().servers, lsp_tx);
+        let servers =
+            if project { cx.try_global::<settings::LspConfig>().cloned().unwrap_or_default().servers } else { Default::default() };
+        let lsp = tern_lsp::Manager::new(root.clone(), servers, lsp_tx);
         lsp.set_path_provider(Arc::new(crate::platform::login_path));
         let _lsp_events = cx.spawn_in(window, async move |this, cx| {
             while let Ok(event) = lsp_rx.recv_async().await {
@@ -844,9 +860,10 @@ impl Workspace {
             }
         });
         let mut this = Self {
-            worktree: tern_fs::worktree::linked(&root),
-            tern_worktrees: tern_worktrees_of(&root),
-            symbols: crate::symbols::Index::new(root.clone()),
+            floating,
+            worktree: if project { tern_fs::worktree::linked(&root) } else { None },
+            tern_worktrees: if project { tern_worktrees_of(&root) } else { vec![] },
+            symbols: if project { crate::symbols::Index::new(root.clone()) } else { crate::symbols::Index::inert(root.clone()) },
             lsp,
             lsp_failed: HashSet::new(),
             lsp_exited: HashMap::new(),
@@ -908,7 +925,9 @@ impl Workspace {
                 usage_sub,
                 cx.observe_global::<Panels>(Self::follow_panels),
                 cx.observe_global::<settings::LspConfig>(|this, cx| {
-                    this.lsp.set_configs(cx.global::<settings::LspConfig>().servers.clone())
+                    if project_features(this.floating) {
+                        this.lsp.set_configs(cx.global::<settings::LspConfig>().servers.clone())
+                    }
                 }),
             ],
         };
@@ -1195,6 +1214,21 @@ impl Workspace {
             if let CenterTab::Scratch { view, .. } = tab {
                 view.update(cx, |s, cx| s.close(cx));
             }
+        }
+    }
+
+    pub fn is_floating(&self) -> bool {
+        self.floating
+    }
+
+    /// The floating workspace's folder changed (`floating.cwd`): new tabs
+    /// start there; running ones stay where they are.
+    pub fn set_root(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        debug_assert!(self.floating, "only the floating workspace changes its folder");
+        if self.root != root {
+            self.root = root;
+            cx.emit(WorkspaceEvent::TabsChanged);
+            cx.notify();
         }
     }
 
@@ -4749,6 +4783,10 @@ impl Workspace {
 
     /// Show the command palette, or Search in Files.
     fn open_palette(&mut self, mode: palette::Mode, window: &mut Window, cx: &mut Context<Self>) {
+        // Its files are a whole home folder: none to go to or search.
+        if !project_features(self.floating) {
+            return;
+        }
         let p = self.palette(window, cx);
         palette::open(&p, mode, window, cx);
     }
@@ -5965,6 +6003,9 @@ pub type TitleClick = Rc<dyn Fn(&mut Window, &mut App)>;
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !project_features(self.floating) {
+            return self.render_floating(cx).into_any_element();
+        }
         let _ = window;
         // Its agents' shells come and go with their tabs (a terminal tells
         // of a change by notifying this): the panel redraws only on a change.
@@ -6097,7 +6138,8 @@ impl Render for Workspace {
         )
         .absolute()
         .size_full();
-        crate::dock::floats(div(), arrangement, on_change)
+        let el = crate::dock::floats(div(), arrangement, on_change);
+        self.tab_actions(el, cx)
             .key_context("Workspace")
             .track_focus(&self.focus)
             .size_full()
@@ -6108,7 +6150,37 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::dock_part))
             .on_action(cx.listener(Self::pop_out))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::dropped_outside))
-            .on_action(cx.listener(|this, _: &NewDefaultTab, w, cx| this.add_tab(TabKind::default_tab(cx), w, cx)))
+            .on_action(cx.listener(Self::toggle_explorer))
+            // The explorer's and changes' commands from a button outside them; in the explorer, its own handlers come first.
+            .on_action(cx.listener(|this, a: &NewFile, w, cx| this.tree.update(cx, |t, cx| t.on_new_file(a, w, cx))))
+            .on_action(cx.listener(|this, a: &NewFolder, w, cx| this.tree.update(cx, |t, cx| t.on_new_folder(a, w, cx))))
+            .on_action(cx.listener(|this, a: &Refresh, w, cx| this.tree.update(cx, |t, cx| t.on_refresh(a, w, cx))))
+            .on_action(cx.listener(|this, a: &CollapseAll, w, cx| this.tree.update(cx, |t, cx| t.on_collapse_all(a, w, cx))))
+            .on_action(cx.listener(|this, _: &RefreshChanges, _, cx| this.changes.update(cx, |c, cx| c.refresh(true, cx))))
+            .on_action(cx.listener(|this, _: &ReviewChanges, w, cx| this.review_changes(w, cx)))
+            .on_action(cx.listener(Self::toggle_changes))
+            .on_action(cx.listener(|this, _: &OpenGitLog, window, cx| this.open_git_log(window, cx)))
+            .on_action(cx.listener(Self::toggle_scratches))
+            .on_action(cx.listener(|this, _: &CommandPalette, w, cx| this.open_palette(palette::Mode::Commands, w, cx)))
+            .on_action(cx.listener(|this, _: &GoToFile, w, cx| this.open_palette(palette::Mode::Files, w, cx)))
+            .on_action(cx.listener(|this, _: &SearchInFiles, w, cx| this.open_palette(palette::Mode::Search, w, cx)))
+            .on_action(cx.listener(Self::toggle_shells))
+            .on_action(cx.listener(Self::toggle_services))
+            .on_action(cx.listener(Self::toggle_system))
+            .on_action(cx.listener(Self::show_resources))
+            .on_action(cx.listener(Self::toggle_usage))
+            .on_action(cx.listener(Self::toggle_agents))
+            .on_action(cx.listener(Self::reset_layout))
+            .child(area)
+            .child(body)
+            .into_any_element()
+    }
+}
+
+impl Workspace {
+    /// The actions on tabs and panes, the same in the floating workspace.
+    fn tab_actions<E: InteractiveElement>(&self, el: E, cx: &mut Context<Self>) -> E {
+        el.on_action(cx.listener(|this, _: &NewDefaultTab, w, cx| this.add_tab(TabKind::default_tab(cx), w, cx)))
             .on_action(cx.listener(|this, _: &NewClaudeTab, w, cx| this.add_tab(TabKind::claude(), w, cx)))
             .on_action(cx.listener(|this, _: &NewClaudeChat, w, cx| this.new_chat(w, cx)))
             .on_action(cx.listener(|this, a: &NewAgentChat, w, cx| this.new_agent_chat(AgentId::new(&a.0), w, cx)))
@@ -6141,29 +6213,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &FocusPaneDown, w, cx| this.focus_toward(Edge::Bottom, w, cx)))
             .on_action(cx.listener(|this, _: &NextTab, w, cx| this.step_tab(true, w, cx)))
             .on_action(cx.listener(|this, _: &PrevTab, w, cx| this.step_tab(false, w, cx)))
-            .on_action(cx.listener(Self::toggle_explorer))
-            // The explorer's and changes' commands from a button outside them; in the explorer, its own handlers come first.
-            .on_action(cx.listener(|this, a: &NewFile, w, cx| this.tree.update(cx, |t, cx| t.on_new_file(a, w, cx))))
-            .on_action(cx.listener(|this, a: &NewFolder, w, cx| this.tree.update(cx, |t, cx| t.on_new_folder(a, w, cx))))
-            .on_action(cx.listener(|this, a: &Refresh, w, cx| this.tree.update(cx, |t, cx| t.on_refresh(a, w, cx))))
-            .on_action(cx.listener(|this, a: &CollapseAll, w, cx| this.tree.update(cx, |t, cx| t.on_collapse_all(a, w, cx))))
-            .on_action(cx.listener(|this, _: &RefreshChanges, _, cx| this.changes.update(cx, |c, cx| c.refresh(true, cx))))
-            .on_action(cx.listener(|this, _: &ReviewChanges, w, cx| this.review_changes(w, cx)))
             .on_action(cx.listener(|this, _: &ClosePane, w, cx| this.close_pane(this.focused, w, cx)))
             .on_action(cx.listener(|this, _: &OpenSettingsFile, w, cx| this.open_file(settings::settings_path(cx), true, w, cx)))
-            .on_action(cx.listener(Self::toggle_changes))
-            .on_action(cx.listener(|this, _: &OpenGitLog, window, cx| this.open_git_log(window, cx)))
-            .on_action(cx.listener(Self::toggle_scratches))
-            .on_action(cx.listener(|this, _: &CommandPalette, w, cx| this.open_palette(palette::Mode::Commands, w, cx)))
-            .on_action(cx.listener(|this, _: &GoToFile, w, cx| this.open_palette(palette::Mode::Files, w, cx)))
-            .on_action(cx.listener(|this, _: &SearchInFiles, w, cx| this.open_palette(palette::Mode::Search, w, cx)))
-            .on_action(cx.listener(Self::toggle_shells))
-            .on_action(cx.listener(Self::toggle_services))
-            .on_action(cx.listener(Self::toggle_system))
-            .on_action(cx.listener(Self::show_resources))
-            .on_action(cx.listener(Self::toggle_usage))
-            .on_action(cx.listener(Self::toggle_agents))
-            .on_action(cx.listener(Self::reset_layout))
             .on_action(cx.listener(|this, _: &FocusTerminal, w, cx| this.focus_active(w, cx)))
             // Reached only when focus is outside the file tab (it handles these itself).
             .on_action(cx.listener(|this, a: &viewer::ToggleDiff, w, cx| {
@@ -6193,9 +6244,25 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &Tab7, w, cx| this.activate_nth(6, w, cx)))
             .on_action(cx.listener(|this, _: &Tab8, w, cx| this.activate_nth(7, w, cx)))
             .on_action(cx.listener(|this, _: &Tab9, w, cx| this.activate_nth(usize::MAX, w, cx)))
-            .child(area)
-            .child(body)
     }
+
+    /// The floating workspace: its tabs and panes alone, no side panels.
+    fn render_floating(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        self.sync_panes();
+        let center = match self.zoomed.filter(|z| self.layout.contains(*z)) {
+            Some(z) => self.render_pane(z, cx),
+            None => self.render_layout(&self.layout.clone(), "0", cx),
+        };
+        let panes = template::render(PANES, template::Scope::new(PANES).slot("center", center), &mut |_, _, d| d.into_any_element(), cx);
+        let el = div().id("floating-workspace").key_context("Workspace").track_focus(&self.focus).size_full().relative();
+        self.tab_actions(el, cx).child(panes)
+    }
+}
+
+/// Whether a workspace has a project (a folder of its own): its files, git,
+/// language servers, side panels. The floating workspace has none.
+fn project_features(floating: bool) -> bool {
+    !floating
 }
 
 pub fn services(terminal: TerminalConfig) -> Services {
@@ -6215,7 +6282,13 @@ pub fn services(terminal: TerminalConfig) -> Services {
 
 #[cfg(test)]
 mod tests {
-    use super::{ActivityStatus, TabKind, claude_bg_job, switch_blocker};
+    use super::{ActivityStatus, TabKind, claude_bg_job, project_features, switch_blocker};
+
+    #[test]
+    fn floating_has_no_project_features() {
+        assert!(!project_features(true));
+        assert!(project_features(false));
+    }
 
     #[test]
     fn a_new_tab_opens_the_default_or_else_claude() {

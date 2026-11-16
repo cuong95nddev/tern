@@ -156,6 +156,23 @@ impl Focusable for FileTreeView {
 }
 
 impl FileTreeView {
+    /// One that never reads or watches its folder (the floating workspace's).
+    pub fn inert(root: PathBuf, cx: &mut Context<Self>) -> Self {
+        Self {
+            tree: FileTree::unloaded(root),
+            git: HashMap::new(),
+            agent_touched: HashMap::new(),
+            selected: vec![],
+            cursor: None,
+            edit: None,
+            clip: None,
+            scroll: UniformListScrollHandle::new(),
+            focus: cx.focus_handle(),
+            _watcher: None,
+            _tasks: vec![],
+        }
+    }
+
     pub fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
         let (tx, rx) = flume::unbounded::<ChangeBatch>();
         let watcher = FsWatcher::new(&root, Duration::from_millis(40), move |b| {
@@ -183,19 +200,7 @@ impl FileTreeView {
             }
         });
 
-        let mut this = Self {
-            tree: FileTree::unloaded(root.clone()),
-            git: HashMap::new(),
-            agent_touched: HashMap::new(),
-            selected: vec![],
-            cursor: None,
-            edit: None,
-            clip: None,
-            scroll: UniformListScrollHandle::new(),
-            focus: cx.focus_handle(),
-            _watcher: watcher,
-            _tasks: vec![pump],
-        };
+        let mut this = Self { _watcher: watcher, _tasks: vec![pump], ..Self::inert(root.clone(), cx) };
         this.load(vec![root], |_, _| {}, cx);
         this
     }
