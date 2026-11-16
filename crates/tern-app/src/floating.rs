@@ -125,6 +125,13 @@ pub fn ensure(window: &mut Window, cx: &mut App) -> Entity<Workspace> {
         }),
         // The agents panels list its agents.
         cx.observe(&ws, |_, cx| crate::main_window::refresh_agents(cx)),
+        // No window's closing saves its scratches: quitting does.
+        cx.on_app_quit(|cx| {
+            if let Some(ws) = workspace(cx) {
+                ws.update(cx, |w, cx| w.shutdown(cx));
+            }
+            async {}
+        }),
         cx.observe_global::<FloatingConfig>(|cx| {
             let root = root(cx);
             if let Some(ws) = workspace(cx) {

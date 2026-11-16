@@ -129,13 +129,13 @@ pub struct FloatingConfig {
 impl Global for FloatingConfig {}
 
 /// The folder `floating.cwd` names: `home` when it is empty or isn't a
-/// folder; a leading `~` stands for `home`.
+/// folder; a leading `~` stands for `home`, and a relative path is in it.
 pub fn floating_root(setting: Option<&str>, home: &Path) -> PathBuf {
     let Some(s) = setting.map(str::trim).filter(|s| !s.is_empty()) else { return home.to_owned() };
     let path = match s.strip_prefix('~') {
         Some("") => home.to_owned(),
         Some(rest) if rest.starts_with('/') || rest.starts_with('\\') => home.join(&rest[1..]),
-        _ => PathBuf::from(s),
+        _ => home.join(s),
     };
     if path.is_dir() { path } else { home.to_owned() }
 }
@@ -2140,6 +2140,8 @@ mod tests {
         assert_eq!(floating_root(Some("~"), &home), home);
         assert_eq!(floating_root(Some(&format!("~/{name}")), &home), sub);
         assert_eq!(floating_root(Some(sub.to_str().unwrap()), &home), sub);
+        // Relative: inside home, not the folder Tern runs in.
+        assert_eq!(floating_root(Some(&name), &home), sub);
         assert_eq!(floating_root(Some("/no/such/dir/tern"), &home), home);
         let _ = std::fs::remove_dir_all(&sub);
     }
