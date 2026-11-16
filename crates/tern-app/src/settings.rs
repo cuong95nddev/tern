@@ -108,6 +108,36 @@ pub struct SettingsFile {
     pub lsp: LspSettings,
     /// The agents panel.
     pub agents: AgentsSettings,
+    /// The floating workspace (⌘⌥A), a workspace of its own over the window's.
+    pub floating: FloatingSettings,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct FloatingSettings {
+    /// The folder the floating workspace's new terminals start in (default:
+    /// your home folder; `~/…` works).
+    pub cwd: Option<String>,
+}
+
+/// The floating workspace's folder, as the settings make it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FloatingConfig {
+    pub cwd: PathBuf,
+}
+
+impl Global for FloatingConfig {}
+
+/// The folder `floating.cwd` names: `home` when it is empty or isn't a
+/// folder; a leading `~` stands for `home`.
+pub fn floating_root(setting: Option<&str>, home: &Path) -> PathBuf {
+    let Some(s) = setting.map(str::trim).filter(|s| !s.is_empty()) else { return home.to_owned() };
+    let path = match s.strip_prefix('~') {
+        Some("") => home.to_owned(),
+        Some(rest) if rest.starts_with('/') || rest.starts_with('\\') => home.join(&rest[1..]),
+        _ => PathBuf::from(s),
+    };
+    if path.is_dir() { path } else { home.to_owned() }
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -697,6 +727,11 @@ fn load(cx: &mut App) {
         cx.set_global(lsp);
     }
     cx.set_global(agents_config(&settings.agents));
+    let home = crate::dirs::home().unwrap_or_default();
+    let floating = FloatingConfig { cwd: floating_root(settings.floating.cwd.as_deref(), &home) };
+    if cx.try_global::<FloatingConfig>() != Some(&floating) {
+        cx.set_global(floating);
+    }
 
     let t = &settings.terminal;
     let (font_family, font_size) = terminal_font(&theme.ui, t, mono_font);
@@ -2090,9 +2125,24 @@ mod tests {
     // Not `super::*`: GPUI's glob brings its own `test` macro.
     use super::{
         BUILTIN_SETS, LspSettings, SettingsFile, TerminalColors, TerminalSettings, TernTheme, ThemePair, ThemeSetting, elements_doc,
-        is_app_data, lsp_config, overrides, parse_theme_set, read_theme_set, see_through, terminal_font, terminal_palette, ui_config,
-        with_value,
+        floating_root, is_app_data, lsp_config, overrides, parse_theme_set, read_theme_set, see_through, terminal_font, terminal_palette,
+        ui_config, with_value,
     };
+
+    #[test]
+    fn floating_root_resolves() {
+        let home = std::env::temp_dir();
+        let sub = home.join(format!("tern-floating-{}", std::process::id()));
+        std::fs::create_dir_all(&sub).unwrap();
+        let name = sub.file_name().unwrap().to_str().unwrap().to_owned();
+        assert_eq!(floating_root(None, &home), home);
+        assert_eq!(floating_root(Some("  "), &home), home);
+        assert_eq!(floating_root(Some("~"), &home), home);
+        assert_eq!(floating_root(Some(&format!("~/{name}")), &home), sub);
+        assert_eq!(floating_root(Some(sub.to_str().unwrap()), &home), sub);
+        assert_eq!(floating_root(Some("/no/such/dir/tern"), &home), home);
+        let _ = std::fs::remove_dir_all(&sub);
+    }
 
     /// The session and window places live next to the settings on Windows:
     /// saving them (every few seconds while a tab's status changes) must not
