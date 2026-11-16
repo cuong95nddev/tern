@@ -193,6 +193,30 @@ pub fn restore_session(cx: &mut App) -> bool {
     !saved.is_empty()
 }
 
+/// Starting at a folder: the last session's windows stay closed, but its
+/// floating workspace comes back. The sessions it shows.
+pub fn restore_floating(cx: &mut App) -> HashSet<u64> {
+    let floating = window_state::load_session().floating;
+    let known = known_mux_ids(&window_state::SavedSession { floating: floating.clone(), ..Default::default() });
+    floating::restore(floating, cx);
+    known
+}
+
+/// Toggle the floating workspace in the active Tern window (else the first).
+pub fn toggle_floating_in_active(cx: &mut App) {
+    let all = windows(cx);
+    let active = cx.active_window();
+    let Some((handle, main)) = all.iter().find(|(h, _)| Some(*h) == active).or(all.first()).cloned() else { return };
+    let _ = handle.update(cx, |_, window, cx| main.update(cx, |m, cx| m.toggle_floating(&ToggleFloating, window, cx)));
+}
+
+/// Give the keys of window `handle` back to what it shows (the floating
+/// workspace left it).
+pub fn refocus(handle: AnyWindowHandle, cx: &mut App) {
+    let Some((_, main)) = windows(cx).into_iter().find(|(h, _)| *h == handle) else { return };
+    let _ = handle.update(cx, |_, window, cx| main.update(cx, |m, cx| m.focus_active(window, cx)));
+}
+
 /// The background sessions and chats the saved tabs show, the floating
 /// workspace's too.
 pub fn known_mux_ids(session: &window_state::SavedSession) -> HashSet<u64> {
@@ -483,6 +507,9 @@ pub fn open_window(content: Content, at: Option<(DisplayId, WindowBounds)>, cx: 
                 // The session's floating workspace: its agents run from the start.
                 if floating::pending(cx) {
                     floating::ensure(window, cx);
+                } else {
+                    // Its window closed while no other was open.
+                    floating::house(window, cx);
                 }
                 this
             })
@@ -2028,7 +2055,10 @@ impl Render for MainWindow {
                 open_window(Content::Welcome, None, cx)
             }))
             .on_action(cx.listener(|this, _: &CloseWorkspace, window, cx| {
-                this.hide_floating(window, cx);
+                // Over the folder's workspace, it is what closes.
+                if floating::shown_here(this.handle, cx).is_some() {
+                    return this.hide_floating(window, cx);
+                }
                 if !this.slots.is_empty() {
                     this.request_close(this.active, window, cx);
                 }

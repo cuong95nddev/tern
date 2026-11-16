@@ -139,6 +139,15 @@ pub fn ensure(window: &mut Window, cx: &mut App) -> Entity<Workspace> {
     ws
 }
 
+/// Live in `window` when it lives in no window (its window closed while no
+/// other was open), so its terminals' events have a window to arrive through.
+pub fn house(window: &mut Window, cx: &mut App) {
+    let Some(f) = state(cx) else { return };
+    let (Some(ws), None) = (f.ws.clone(), f.host) else { return };
+    ws.update(cx, |w, cx| w.rehost(window, cx));
+    cx.global_mut::<Floating>().host = Some(window.window_handle());
+}
+
 /// Toggle it in `window`: show it here, hide it, or move it here.
 pub fn toggle(window: &mut Window, cx: &mut App) {
     let shown = state(cx).and_then(|f| f.shown_in).map(|h| h.window_id().as_u64());
@@ -166,8 +175,9 @@ pub fn show(window: &mut Window, cx: &mut App) {
     f.shown_in = Some(here);
     ws.update(cx, |w, cx| w.focus(window, cx));
     window.refresh();
+    // The window it left gives its keys back to its own workspace.
     if let Some(before) = before.filter(|b| *b != here) {
-        refresh(before, cx);
+        cx.defer(move |cx| crate::main_window::refocus(before, cx));
     }
 }
 

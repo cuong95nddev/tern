@@ -467,6 +467,12 @@ fn related(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
+/// Whether a workspace at `root` is where an agent in `folder` works: the
+/// floating workspace (at home, usually) holds no folder's agents.
+fn holds_folder(root: &Path, floating: bool, folder: &Path) -> bool {
+    !floating && related(root, folder)
+}
+
 /// Where the agent asking runs: the workspace with its tab (`by`, its
 /// background session), else one whose folder is its folder's. With
 /// `exact` (a task in a worktree of its own): the workspace of that very
@@ -497,7 +503,7 @@ fn home(request: &Value, cx: &mut App) -> Option<(AnyWindowHandle, Entity<Worksp
     }
     mine.or_else(|| {
         let folder = folder?;
-        all.into_iter().find(|(_, ws)| related(ws.read(cx).root(), &folder))
+        all.into_iter().find(|(_, ws)| holds_folder(ws.read(cx).root(), ws.read(cx).is_floating(), &folder))
     })
 }
 
@@ -787,6 +793,12 @@ mod tests {
         t.state(status, since, false, false)
     }
 
+    #[test]
+    fn a_folder_falls_back_to_a_folder_workspace_not_the_floating_one() {
+        let (home, repo) = (std::path::Path::new("/h"), std::path::Path::new("/h/repo"));
+        assert!(super::holds_folder(home, false, repo));
+        assert!(!super::holds_folder(home, true, repo));
+    }
     #[test]
     fn a_hooked_task_is_done_at_its_stop_with_its_last_message() {
         let mut t = Track::default();

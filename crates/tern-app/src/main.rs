@@ -208,6 +208,9 @@ fn main() {
         // Reached only when no window has focus.
         cx.on_action(|_: &OpenFolder, cx| main_window::prompt_open_folder(cx));
         cx.on_action(|_: &main_window::NewWindow, cx| main_window::open_window(Content::Welcome, None, cx));
+        // Reached when a dialog has the keys (dialogs aren't in the window's tree).
+        // Deferred: the window that dispatched it is still being updated.
+        cx.on_action(|_: &floating::ToggleFloating, cx| cx.defer(main_window::toggle_floating_in_active));
         let services = workspace::services(TerminalConfig::from_look(cx));
 
         // One receiver for hook events, fanned out to every workspace.
@@ -265,11 +268,14 @@ fn main() {
 
         match arg {
             Some(root) => {
+                // The last session's floating workspace comes back (it is no
+                // window's), made in the window that opens.
+                let known = if scripted { Default::default() } else { main_window::restore_floating(cx) };
                 main_window::open_folder(root, cx);
                 // The last session's windows don't come back: their
                 // terminals join this one rather than run unseen.
                 if !scripted {
-                    main_window::adopt_orphans(Default::default(), cx);
+                    main_window::adopt_orphans(known, cx);
                 }
             },
             None => {

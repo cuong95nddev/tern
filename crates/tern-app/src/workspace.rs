@@ -758,7 +758,9 @@ impl Workspace {
             cx.new(|cx| if project { ChangesView::new(root.clone(), window, cx) } else { ChangesView::inert(root.clone(), window, cx) });
         let scratches = cx.new(ScratchesView::new);
         let shells = cx.new(ShellsView::new);
-        let services_view = cx.new(|cx| ServicesView::new(root.clone(), services.mux.clone(), cx));
+        let services_view = cx.new(|cx| {
+            if project { ServicesView::new(root.clone(), services.mux.clone(), cx) } else { ServicesView::inert(services.mux.clone(), cx) }
+        });
         let usage = cx.new(UsageView::new);
         let system = cx.new(SystemView::new);
 
@@ -1182,7 +1184,10 @@ impl Workspace {
             // made in, which may close: through this one now.
             match tab {
                 CenterTab::Term(t) => t._subs = vec![cx.subscribe_in(&t.view, window, Self::on_terminal_event)],
-                CenterTab::Chat { view, _sub, .. } => *_sub = cx.subscribe_in(view, window, Self::on_chat_event),
+                CenterTab::Chat { view, _sub, .. } => {
+                    view.update(cx, |v, cx| v.rehost(window, cx));
+                    *_sub = cx.subscribe_in(view, window, Self::on_chat_event);
+                },
                 _ => {},
             }
             // The views above are new entities: keep their tabs' groups.
@@ -3032,7 +3037,8 @@ impl Workspace {
             },
             TerminalEvent::PreviewImage(path) => self.preview_image(path.clone(), window, cx),
             TerminalEvent::OpenPath { path, line, col } => {
-                if path.is_dir() && !path.starts_with(&self.root) {
+                // No explorer to show a folder in: the system's.
+                if path.is_dir() && (!path.starts_with(&self.root) || !project_features(self.floating)) {
                     return cx.reveal_path(path);
                 }
                 if path.is_dir() {
@@ -3113,9 +3119,13 @@ impl Workspace {
         if paths.is_empty() {
             return;
         }
-        self.tree.update(cx, |t, cx| t.mark_agent_edit(&paths, agent.as_ref(), cx));
         let batch = ChangeBatch { paths, git_repos: vec![], rescan: false };
-        self.changes.update(cx, |c, cx| c.files_changed(&batch, cx));
+        // No explorer or git changes for a home folder: they would look for
+        // repositories all through it.
+        if project_features(self.floating) {
+            self.tree.update(cx, |t, cx| t.mark_agent_edit(&batch.paths, agent.as_ref(), cx));
+            self.changes.update(cx, |c, cx| c.files_changed(&batch, cx));
+        }
         self.files_changed(&batch, window, cx);
     }
 
@@ -4770,6 +4780,10 @@ impl Workspace {
     /// A side panel was shown, hidden, moved or resized: show it so in every
     /// workspace, and keep it so at the next launch.
     fn panels_changed(&mut self, cx: &mut Context<Self>) {
+        // It has no side panels: what it holds must not reach the others'.
+        if !project_features(self.floating) {
+            return;
+        }
         let saved = self.saved_panels();
         let panels = cx.default_global::<Panels>();
         panels.rev += 1;

@@ -232,23 +232,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Self {
         let short = crate::agents::agent_short_name(&AgentId::new(driver.agent()));
-        let placeholder = format!("Ask {short} anything, or / for commands");
-        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 12).submit_on_enter(true).placeholder(placeholder));
-        let input_sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
-            InputEvent::PressEnter { secondary: false, shift: false } => this.send(window, cx),
-            InputEvent::Change => {
-                this.slash = 0;
-                // It starts while the user types, so its commands and models are there.
-                this.warm(cx);
-                cx.notify();
-            },
-            InputEvent::Focus => {
-                this.check_trust(cx);
-                this.warm(cx);
-                this.looked(cx);
-            },
-            _ => {},
-        });
+        let (input, input_sub) = Self::make_input(&AgentId::new(driver.agent()), window, cx);
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let session = session.unwrap_or_else(tern_chat::new_session_id);
         let trusted = crate::folder_trust::trusted(&account, &root);
@@ -312,6 +296,41 @@ impl ChatView {
     }
 
     /// The agent it talks to.
+    /// The message box and what its events do, in `window`.
+    fn make_input(agent: &AgentId, window: &mut Window, cx: &mut Context<Self>) -> (Entity<TextareaState>, Subscription) {
+        let short = crate::agents::agent_short_name(agent);
+        let placeholder = format!("Ask {short} anything, or / for commands");
+        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 12).submit_on_enter(true).placeholder(placeholder));
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::PressEnter { secondary: false, shift: false } => this.send(window, cx),
+            InputEvent::Change => {
+                this.slash = 0;
+                // It starts while the user types, so its commands and models are there.
+                this.warm(cx);
+                cx.notify();
+            },
+            InputEvent::Focus => {
+                this.check_trust(cx);
+                this.warm(cx);
+                this.looked(cx);
+            },
+            _ => {},
+        });
+        (input, sub)
+    }
+
+    /// Its workspace moved to `window`: the text boxes, made in the window it
+    /// left (which may close), are made again here with what they hold.
+    pub fn rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().to_string();
+        let (input, sub) = Self::make_input(&self.agent(), window, cx);
+        input.update(cx, |i, cx| i.set_value(text, window, cx));
+        (self.input, self._input_sub) = (input, sub);
+        // Made again as it draws, empty.
+        self.form_inputs.clear();
+        cx.notify();
+    }
+
     pub fn agent(&self) -> AgentId {
         AgentId::new(self.driver.agent())
     }

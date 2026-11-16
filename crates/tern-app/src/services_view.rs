@@ -71,6 +71,20 @@ impl Focusable for ServicesView {
 }
 
 impl ServicesView {
+    /// One that never lists services (the floating workspace's: it shows none).
+    pub fn inert(mux: Arc<Connector>, cx: &mut Context<Self>) -> Self {
+        Self {
+            rows: Vec::new(),
+            agents: HashMap::new(),
+            selected: None,
+            seen: None,
+            mux,
+            scroll: UniformListScrollHandle::new(),
+            focus: cx.focus_handle(),
+            _poll: Task::ready(()),
+        }
+    }
+
     pub fn new(root: PathBuf, mux: Arc<Connector>, cx: &mut Context<Self>) -> Self {
         let poll = cx.spawn({
             let mux = mux.clone();
@@ -85,16 +99,7 @@ impl ServicesView {
                 }
             }
         });
-        Self {
-            rows: Vec::new(),
-            agents: HashMap::new(),
-            selected: None,
-            seen: None,
-            mux,
-            scroll: UniformListScrollHandle::new(),
-            focus: cx.focus_handle(),
-            _poll: poll,
-        }
+        Self { _poll: poll, ..Self::inert(mux, cx) }
     }
 
     fn set(&mut self, rows: Vec<ServiceRow>, cx: &mut Context<Self>) {
