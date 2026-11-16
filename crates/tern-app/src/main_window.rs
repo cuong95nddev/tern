@@ -1303,7 +1303,9 @@ impl MainWindow {
                 }),
             ));
         }
-        let buttons = template::Scope::new("agents.header.buttons");
+        let buttons = template::Scope::new("agents.header.buttons")
+            .var("floating_key", crate::platform::shortcut("⌘⌥A").to_string())
+            .var("floating_shown", floating::shown_here(self.handle, cx).is_some());
         // The close button hides the panel in the workspace it shows.
         let active = self.active_ws().map(|w| w.downgrade());
         let header = crate::dock::panel_header(
@@ -1315,6 +1317,9 @@ impl MainWindow {
             &mut |name, _, f| match (name, f) {
                 ("open", Framed::Button(b)) => {
                     b.on_click(|_, window, cx| window.dispatch_action(Box::new(OpenFolder), cx)).into_any_element()
+                },
+                ("floating", Framed::Button(b)) => {
+                    b.on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleFloating), cx)).into_any_element()
                 },
                 ("close", Framed::Button(b)) => {
                     let ws = active.clone();

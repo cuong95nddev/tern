@@ -832,6 +832,14 @@
         "tooltip": "Agent Monitor"
       },
       {
+        "button": "floating",
+        "element": "agents.header.button",
+        "size": "xsmall",
+        "icon": "square-terminal",
+        "selected": "floating_shown",
+        "tooltip": "Floating Workspace ({floating_key})"
+      },
+      {
         "button": "open",
         "element": "agents.header.button",
         "size": "xsmall",
