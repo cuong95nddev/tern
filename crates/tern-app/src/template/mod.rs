@@ -873,6 +873,7 @@ pub struct Node {
 const SLOTS: &[&str] = &[
     "welcome",
     "workspace",
+    "floating_workspace",
     "left_strip",
     "title_bar",
     "agents",

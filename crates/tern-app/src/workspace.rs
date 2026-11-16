@@ -1178,6 +1178,13 @@ impl Workspace {
                 *view = cx.new(|cx| Scratch::open(path, window, cx));
                 *_sub = cx.observe(view, |_, _, cx| cx.notify());
             }
+            // Their events reach this workspace through the window they were
+            // made in, which may close: through this one now.
+            match tab {
+                CenterTab::Term(t) => t._subs = vec![cx.subscribe_in(&t.view, window, Self::on_terminal_event)],
+                CenterTab::Chat { view, _sub, .. } => *_sub = cx.subscribe_in(view, window, Self::on_chat_event),
+                _ => {},
+            }
             // The views above are new entities: keep their tabs' groups.
             if let Some(g) = self.tab_group.remove(&old) {
                 self.tab_group.insert(tab.entity_id(), g);
@@ -1381,7 +1388,15 @@ impl Workspace {
         let root = self.root.clone();
         let connector = self.services.mux.clone();
         let view = cx.new(|cx| ChatView::new(driver, root, account, session, mux, connector, window, cx));
-        let sub = cx.subscribe_in(&view, window, |this, view, ev: &ChatEvent, window, cx| match ev {
+        let sub = cx.subscribe_in(&view, window, Self::on_chat_event);
+        let ix = self.push_tab(CenterTab::Chat { view, muted: false, _sub: sub });
+        self.activate(ix, window, cx);
+    }
+
+    /// What a chat tab's view tells: its title, conversation, status, ...
+    fn on_chat_event(&mut self, view: &Entity<ChatView>, ev: &ChatEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let this = self;
+        match ev {
             ChatEvent::Title => cx.notify(),
             // Attached (maybe to a new daemon): its id goes into the saved
             // session, and the daemon keeps its mute and its limit.
@@ -1421,9 +1436,7 @@ impl Workspace {
                 }
                 cx.notify();
             },
-        });
-        let ix = self.push_tab(CenterTab::Chat { view, muted: false, _sub: sub });
-        self.activate(ix, window, cx);
+        }
     }
 
     /// A new Claude tab running as `account`.

@@ -17,6 +17,7 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::component::{ActiveTheme, WindowExt as _};
 use gpui_kit::*;
 
+use crate::floating::{self, ToggleFloating};
 use crate::platform::bind;
 use crate::template::{self, Framed, on_event};
 use crate::theme_picker::{self, OpenSettingsFile, SelectTheme};
@@ -116,6 +117,20 @@ fn status_vars(
         scope = scope.var(needs, crate::agents::needs_label(count));
     }
     scope
+}
+
+/// Whether `handle` is a Tern window (not a part's or a dialog's).
+pub fn is_main(handle: AnyWindowHandle, cx: &mut App) -> bool {
+    windows(cx).iter().any(|(h, _)| *h == handle)
+}
+
+/// Draw every window's agents panel again (the floating workspace's agents
+/// changed: they show in each).
+pub fn refresh_agents(cx: &mut App) {
+    for (_, main) in windows(cx) {
+        let agents = main.read(cx).agents.clone();
+        agents.update(cx, |_, cx| cx.notify());
+    }
 }
 
 fn windows(cx: &mut App) -> Vec<(AnyWindowHandle, Entity<MainWindow>)> {
@@ -710,6 +725,7 @@ impl MainWindow {
         });
         cx.on_release(|this: &mut Self, cx| {
             template::forget_docks(this.handle.window_id(), cx);
+            floating::window_closed(this.handle, cx);
             let end = this.ends_terminals;
             for slot in &this.slots {
                 slot.ws.update(cx, |w, cx| {
@@ -850,6 +866,10 @@ impl MainWindow {
 
     pub fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.slots.len() {
+            // Going to a folder: the floating workspace gives way.
+            if floating::shown_here(self.handle, cx).is_some() {
+                floating::hide(cx);
+            }
             self.active = ix;
             self.focus_active(window, cx);
             self.changed(cx);
@@ -858,9 +878,30 @@ impl MainWindow {
     }
 
     fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ws) = floating::shown_here(self.handle, cx) {
+            return ws.update(cx, |w, cx| w.focus(window, cx));
+        }
         match self.active_ws() {
             Some(ws) => ws.update(cx, |w, cx| w.focus(window, cx)),
             None => window.focus(&self.focus, cx),
+        }
+    }
+
+    /// Show the floating workspace here, hide it, or move it here.
+    fn toggle_floating(&mut self, _: &ToggleFloating, window: &mut Window, cx: &mut Context<Self>) {
+        floating::toggle(window, cx);
+        if floating::shown_here(self.handle, cx).is_none() {
+            self.focus_active(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Hide the floating workspace, giving the keys back to the folder's.
+    fn hide_floating(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if floating::shown_here(self.handle, cx).is_some() {
+            floating::hide(cx);
+            self.focus_active(window, cx);
+            cx.notify();
         }
     }
 
@@ -1633,8 +1674,23 @@ if you trust what the repository runs.",
         let mut num = || parts.next().and_then(|s| s.parse::<f32>().ok());
         let names: Vec<String> = self.slots.iter().map(|s| s.ws.read(cx).name()).collect();
         let workspaces = format!("workspaces={names:?} active_ws={}", self.active);
+        let floating_ws = floating::shown_here(self.handle, cx);
+        let floating_state = match (&floating_ws, floating::workspace(cx)) {
+            (Some(_), _) => "shown",
+            (None, Some(_)) => "hidden",
+            (None, None) => "none",
+        };
         match cmd {
             "ws" => workspaces,
+            "floating" => {
+                self.toggle_floating(&ToggleFloating, window, cx);
+                "ok".into()
+            },
+            // While it shows, the rest goes to the floating workspace.
+            _ if let Some(ws) = floating_ws.filter(|_| !cmd.starts_with("ws")) => {
+                let out = ws.update(cx, |w, cx| w.control_query(line, window, cx));
+                if cmd == "state" { format!("floating={floating_state} {workspaces} {out}") } else { out }
+            },
             "ws-open" => {
                 let path = line["ws-open".len()..].trim();
                 self.open_folder(PathBuf::from(path), window, cx);
@@ -1682,9 +1738,9 @@ if you trust what the repository runs.",
             _ => match self.active_ws().cloned() {
                 Some(ws) => {
                     let out = ws.update(cx, |w, cx| w.control_query(line, window, cx));
-                    if cmd == "state" { format!("{workspaces} {out}") } else { out }
+                    if cmd == "state" { format!("floating={floating_state} {workspaces} {out}") } else { out }
                 },
-                None if cmd == "state" => format!("{workspaces} welcome"),
+                None if cmd == "state" => format!("floating={floating_state} {workspaces} welcome"),
                 None => "error: no workspace open".into(),
             },
         }
@@ -1799,11 +1855,41 @@ impl Render for MainWindow {
         template::publish_shared(parts, ws.as_ref().map(|ws| ws.downgrade()), cx);
         let title_bar = self.render_title_bar(ws.as_ref(), cx);
         let scope = template::Scope::new("window").var("workspace", ws.is_some()).slot("title_bar", title_bar);
-        let scope = match ws {
+        let mut scope = match ws {
             Some(ws) => scope.slot("workspace", ws),
             None => scope.slot("welcome", self.render_welcome(cx)),
         };
-        let body = template::render("window", scope, &mut |_, _, d| d.into_any_element(), cx);
+        if let Some(f) = floating::shown_here(self.handle, cx) {
+            scope = scope
+                .var("floating_workspace", true)
+                .var("floating_name", f.read(cx).name())
+                .var("floating_key", crate::platform::shortcut("⌘⌥A").to_string())
+                .slot("floating_workspace", f);
+        }
+        let me = cx.entity().downgrade();
+        let body = template::render(
+            "window",
+            scope,
+            &mut |name, _, f| match (name, f) {
+                // Over the folder's workspace: a click there hides it, and
+                // reaches nothing under it.
+                ("floating_backdrop", Framed::Box(d)) => d
+                    .id("floating-backdrop")
+                    .occlude()
+                    .on_click(on_event(&me, |this, _: &ClickEvent, window, cx| this.hide_floating(window, cx)))
+                    .into_any_element(),
+                ("floating_panel", Framed::Box(d)) => d.occlude().into_any_element(),
+                ("floating_close", Framed::Button(b)) => {
+                    let me = me.clone();
+                    b.on_click(move |_, window, cx| {
+                        let _ = me.update(cx, |this, cx| this.hide_floating(window, cx));
+                    })
+                    .into_any_element()
+                },
+                (_, f) => f.into_any_element(),
+            },
+            cx,
+        );
         div()
             .id("main-window")
             .key_context("MainWindow")
@@ -1814,8 +1900,13 @@ impl Render for MainWindow {
             .on_action(cx.listener(|_, _: &crate::restart::RestartBackground, window, cx| crate::restart::confirm(window, cx)))
             // A workspace opens it in a tab; without one, the system does.
             .on_action(cx.listener(|_, _: &OpenSettingsFile, _, cx| cx.open_with_system(&crate::settings::settings_path(cx))))
-            .on_action(cx.listener(|_, _: &NewWindow, _, cx| open_window(Content::Welcome, None, cx)))
+            .on_action(cx.listener(Self::toggle_floating))
+            .on_action(cx.listener(|this, _: &NewWindow, window, cx| {
+                this.hide_floating(window, cx);
+                open_window(Content::Welcome, None, cx)
+            }))
             .on_action(cx.listener(|this, _: &CloseWorkspace, window, cx| {
+                this.hide_floating(window, cx);
                 if !this.slots.is_empty() {
                     this.request_close(this.active, window, cx);
                 }

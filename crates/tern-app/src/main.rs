@@ -21,6 +21,7 @@ mod dock;
 mod dock_badge;
 mod file_icons;
 mod file_tree_view;
+mod floating;
 mod folder_trust;
 mod frame_trace;
 mod git_log_view;
@@ -175,6 +176,7 @@ fn main() {
         scratch::bind_keys(cx);
         workspace::bind_keys(cx);
         main_window::bind_keys(cx);
+        floating::bind_keys(cx);
         cx.bind_keys([platform::bind("cmd-q", Quit, None), platform::bind("cmd-o", OpenFolder, None)]);
         cx.on_action(|_: &Quit, cx| quit(cx));
         // Quitting from the Dock, AppleScript or logout asks first too.

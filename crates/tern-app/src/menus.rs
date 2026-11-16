@@ -74,6 +74,8 @@ fn menus() -> Vec<Menu> {
         MenuItem::action("Go to File…", workspace::GoToFile),
         MenuItem::action("Search in Files", workspace::SearchInFiles),
         MenuItem::separator(),
+        MenuItem::action("Floating Workspace", crate::floating::ToggleFloating),
+        MenuItem::separator(),
         MenuItem::action("Explorer", workspace::ToggleExplorer),
         MenuItem::action("Changes", workspace::ToggleChanges),
         MenuItem::action("Git Log", workspace::OpenGitLog),

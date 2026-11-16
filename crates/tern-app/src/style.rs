@@ -234,7 +234,7 @@ macro_rules! simple {
 
 /// Elements drawn over other content, not in the window's flow: in a
 /// see-through window they keep a background the color of the window's.
-const OVER_CONTENT: &[&str] = &["floating", "drag_chip", "settings.switch.knob", "terminal.find", "terminal.remote"];
+const OVER_CONTENT: &[&str] = &["floating", "floating_workspace", "drag_chip", "settings.switch.knob", "terminal.find", "terminal.remote"];
 
 /// Properties only the GUI front end draws; others ignore them.
 pub const GUI_ONLY: &[&str] = &[
@@ -449,6 +449,39 @@ holding its name, its branch and its agents. `active_*`: the card whose workspac
         groups: &[&[("size", Len, "5"), ("background", Color, "$muted.foreground")]],
     },
     simple!("agents.button", "The buttons on a workspace or agent row (new tab, close)"),
+    Element {
+        name: "floating_workspace",
+        about: "The floating workspace (⌘⌥A) over the window's content: `inset` is its distance from the content's edges",
+        groups: &[&[
+            ("inset", Len, "40"),
+            ("radius", Len, "$radius_lg"),
+            ("background", Color, "$background"),
+            ("border", Color, "$border"),
+            ("border_width", Len, "1"),
+            ("shadow", Text, "lg"),
+        ]],
+    },
+    Element {
+        name: "floating_workspace.backdrop",
+        about: "What dims the window behind the floating workspace; a click on it hides the floating workspace",
+        groups: &[&[("background", Color, "$overlay")]],
+    },
+    Element {
+        name: "floating_workspace.header",
+        about: "The floating workspace's bar: its folder and its close button",
+        groups: &[&[
+            ("height", Len, "$bar_height"),
+            ("padding_left", Len, "12"),
+            ("padding_right", Len, "4"),
+            ("gap", Len, "6"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$text_muted"),
+            ("icon_text", Color, "$text_muted"),
+            ("border", Color, "$border"),
+            ("border_bottom_width", Len, "1"),
+        ]],
+    },
+    simple!("floating_workspace.button", "The floating workspace's close button"),
     Element { name: "workspace", about: "One workspace: its panels and tabs", groups: &[&[("background", Color, "$background")], IMAGE] },
     Element {
         name: "title_bar",

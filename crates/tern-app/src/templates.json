@@ -5,8 +5,40 @@
     "children": [
       { "slot": "title_bar" },
       { "when": "title_bar_border", "shrink": 0, "style": { "height": "$title_bar.line_width", "background": "$title_bar.border" } },
-      { "when": "!workspace", "grow": 1, "children": [{ "slot": "welcome" }] },
-      { "when": "workspace", "grow": 1, "children": [{ "slot": "workspace" }] }
+      {
+        "grow": 1,
+        "children": [
+          { "when": "!workspace", "grow": 1, "children": [{ "slot": "welcome" }] },
+          { "when": "workspace", "grow": 1, "children": [{ "slot": "workspace" }] },
+          { "when": "floating_workspace", "use": "floating_workspace" }
+        ]
+      }
+    ]
+  },
+  "floating_workspace": {
+    "position": { "top": 0, "right": 0, "bottom": 0, "left": 0 },
+    "children": [
+      { "frame": "floating_backdrop", "element": "floating_workspace.backdrop", "position": { "top": 0, "right": 0, "bottom": 0, "left": 0 } },
+      {
+        "frame": "floating_panel",
+        "element": "floating_workspace",
+        "position": { "top": "$floating_workspace.inset", "right": "$floating_workspace.inset", "bottom": "$floating_workspace.inset", "left": "$floating_workspace.inset" },
+        "children": [
+          {
+            "element": "floating_workspace.header",
+            "layout": "row",
+            "align": "center",
+            "shrink": 0,
+            "children": [
+              { "icon": "square-terminal", "style": { "width": 14, "height": 14, "text": "$floating_workspace.header.icon_text" } },
+              { "truncate": true, "text": "{floating_name}" },
+              { "grow": 1 },
+              { "button": "floating_close", "element": "floating_workspace.button", "size": "xsmall", "icon": "close", "tooltip": "Hide ({floating_key})" }
+            ]
+          },
+          { "grow": 1, "children": [{ "slot": "floating_workspace" }] }
+        ]
+      }
     ]
   },
   "workspace": {
