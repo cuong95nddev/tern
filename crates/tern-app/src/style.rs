@@ -305,6 +305,11 @@ holds several)",
         ]],
     },
     Element {
+        name: "agents.guide",
+        about: "An indent guide in the agents panel: one a tree level, the line at its left",
+        groups: &[&[("width", Len, "9"), ("margin_left", Len, "7"), ("border", Color, "$border")]],
+    },
+    Element {
         name: "agents.folder.needs",
         about: "How many of a workspace's agents wait for you (\"1 needs you\"), in place of its dot",
         groups: &[&[("font_weight", Num, "400"), ("text", Color, "$warning.background")]],

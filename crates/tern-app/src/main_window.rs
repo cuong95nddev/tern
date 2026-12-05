@@ -1162,7 +1162,8 @@ impl MainWindow {
                     .var("floating", true)
                     .var("name", "Floating")
                     .var("active", shown_here)
-                    .var("open", open);
+                    .var("open", open)
+                    .var("toggle", true);
                 entries.push(Entry::Floating);
                 items.push(status_vars(row, &tabs, "needs", cx).at(entries.len() - 1));
                 if open {
@@ -1171,11 +1172,14 @@ impl MainWindow {
                             tips.insert(id, tip);
                         }
                         entries.push(Entry::FloatingTab(id));
+                        let scope = scope.list("guides", vec![template::Scope::new(format!("ftab-{}-guide", id.as_u64()))]);
                         items.push(scope.at(entries.len() - 1));
                     }
                 }
             }
         }
+        // An agent's indent guide: the line down from its folder.
+        let guides = |id: &str| vec![template::Scope::new(format!("{id}-guide"))];
         for i in 0..self.slots.len() {
             if main_of[i].is_some() {
                 continue;
@@ -1207,7 +1211,8 @@ impl MainWindow {
                 .var("open", open)
                 .var("buttons", true)
                 .var("close_key", close_key.clone())
-                .var("new_worktree", own && members.len() + unopened > 0);
+                .var("new_worktree", own && members.len() + unopened > 0)
+                .var("toggle", !all.is_empty());
             // A worktree whose repository isn't open here.
             if ws.worktree().is_some() {
                 folder = folder.var("worktree", true);
@@ -1228,6 +1233,7 @@ impl MainWindow {
                         Some(wt) => scope.var("wt_name", wt.to_owned()),
                         None => scope,
                     };
+                    let scope = scope.list("guides", guides(&format!("tab-{}", id.as_u64())));
                     items.push(scope.at(entries.len() - 1));
                 }
             };

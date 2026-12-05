@@ -877,6 +877,11 @@
       }
     ]
   },
+  "agents.guide": {
+    "element": "agents.guide",
+    "shrink": 0,
+    "style": { "width": "$agents.guide.width", "margin_left": "$agents.guide.margin_left", "border_left_width": 1, "border": "$agents.guide.border" }
+  },
   "agents.folder": {
     "frame": "folder",
     "group": "sfolder",
@@ -889,11 +894,21 @@
       "hover && !active": { "background": "$agents.folder.hover_background" }
     },
     "children": [
+      {
+        "when": "toggle",
+        "frame": "toggle",
+        "shrink": 0,
+        "children": [
+          { "when": "open", "icon": "chevron-down", "style": { "width": 12, "height": 12, "text": "$agents.folder.icon_text" } },
+          { "when": "!open", "icon": "chevron-right", "style": { "width": 12, "height": 12, "text": "$agents.folder.icon_text" } }
+        ]
+      },
       { "when": "!worktree && !floating", "icon": "folder-open", "style": { "width": 14, "height": 14, "text": "$agents.folder.icon_text" } },
       { "when": "floating", "icon": "square-terminal", "style": { "width": 14, "height": 14, "text": "$agents.folder.icon_text" } },
       { "when": "worktree", "icon": "git-branch", "style": { "width": 14, "height": 14, "text": "$agents.folder.icon_text" } },
       { "shrink": 1, "truncate": true, "text": "{name}" },
       {
+        "when": "!toggle",
         "frame": "toggle",
         "shrink": 0,
         "style": { "opacity": 0 },
@@ -956,6 +971,14 @@
     ]
   },
   "agents.tab": {
+    "layout": "row",
+    "shrink": 0,
+    "children": [
+      { "each": "guides", "layout": "row", "shrink": 0, "item": { "use": "agents.guide" } },
+      { "grow": 1, "style": { "min_width": 0 }, "children": [{ "use": "agents.tab.body" }] }
+    ]
+  },
+  "agents.tab.body": {
     "frame": "tab",
     "group": "stab",
     "element": "agents.tab",
