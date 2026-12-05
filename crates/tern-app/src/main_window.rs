@@ -573,6 +573,11 @@ pub fn open_worktree(root: PathBuf, by: Option<u64>, cx: &mut App) {
         .iter()
         .find(|(_, m)| by.is_some() && holds(m, cx, &|ws, cx| ws.mux_ids(cx).contains(&by)))
         .or_else(|| all.iter().find(|(_, m)| main.as_deref().is_some_and(|main| holds(m, cx, &|ws, _| ws.root() == main))))
+        .or_else(|| {
+            all.iter().find(|(_, m)| {
+                main.as_deref().is_some_and(|main| holds(m, cx, &|ws, _| ws.worktree().is_none() && main.starts_with(ws.root())))
+            })
+        })
         .or_else(|| cx.active_window().and_then(|a| all.iter().find(|(h, _)| *h == a)))
         .or_else(|| all.first())
         .cloned();
@@ -587,6 +592,21 @@ pub fn open_worktree(root: PathBuf, by: Option<u64>, cx: &mut App) {
         },
         None => open_folder(root, cx),
     }
+}
+
+/// The workspace (its place in `roots`) whose group a worktree of
+/// repository `main` shows in: the repository's own, else the deepest open
+/// folder holding it that isn't a worktree itself; never workspace `me`.
+fn group_for(main: &Path, me: usize, roots: &[PathBuf], is_worktree: &[bool]) -> Option<usize> {
+    if let Some(j) = roots.iter().position(|r| r == main).filter(|j| *j != me) {
+        return Some(j);
+    }
+    roots
+        .iter()
+        .enumerate()
+        .filter(|(j, r)| *j != me && !is_worktree[*j] && main.starts_with(r))
+        .max_by_key(|(_, r)| r.components().count())
+        .map(|(j, _)| j)
 }
 
 /// Read again, in every window, which worktrees each repository's folder
@@ -884,9 +904,18 @@ impl MainWindow {
     /// repository open here: after that repository's, and its worktrees'.
     fn place_for(&self, root: &Path, cx: &App) -> Option<usize> {
         let (main, _) = tern_fs::worktree::linked(root)?;
-        let first = self.slots.iter().position(|s| s.ws.read(cx).root() == main)?;
-        let rest = self.slots[first + 1..].iter().take_while(|s| s.ws.read(cx).worktree().is_some_and(|(m, _)| m == main)).count();
+        let (roots, is_worktree) = self.roots_and_worktrees(cx);
+        let first = group_for(&main, usize::MAX, &roots, &is_worktree)?;
+        let rest = self.slots[first + 1..]
+            .iter()
+            .take_while(|s| s.ws.read(cx).worktree().is_some_and(|(m, _)| group_for(m, usize::MAX, &roots, &is_worktree) == Some(first)))
+            .count();
         Some(first + 1 + rest)
+    }
+
+    /// Every workspace's folder, and whether it is a git worktree.
+    fn roots_and_worktrees(&self, cx: &App) -> (Vec<PathBuf>, Vec<bool>) {
+        self.slots.iter().map(|s| (s.ws.read(cx).root().to_owned(), s.ws.read(cx).worktree().is_some())).unzip()
     }
 
     fn insert(&mut self, ws: Entity<Workspace>, at: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -1122,14 +1151,16 @@ impl MainWindow {
         // `.worktrees`) shows as a group:
         // a header, then a card for its main checkout and one for each
         // worktree, its agents inside it (no indenting: the card groups).
-        let roots: Vec<PathBuf> = self.slots.iter().map(|s| s.ws.read(cx).root().to_owned()).collect();
+        // A worktree whose repository isn't open, but sits in a folder that
+        // is (a folder of several repositories), shows in that folder's group.
+        let (roots, is_worktree) = self.roots_and_worktrees(cx);
         let main_of: Vec<Option<usize>> = self
             .slots
             .iter()
             .enumerate()
             .map(|(i, s)| {
                 let (main, _) = s.ws.read(cx).worktree()?;
-                roots.iter().position(|r| r == main).filter(|j| *j != i)
+                group_for(main, i, &roots, &is_worktree)
             })
             .collect();
         // The floating workspace first, while it has agents.
@@ -1208,8 +1239,13 @@ impl MainWindow {
             let all: Vec<(EntityId, template::Scope, ActivityStatus)> =
                 std::iter::once(i).chain(members.iter().copied()).flat_map(|k| self.slots[k].ws.read(cx).sidebar_tabs(false, cx)).collect();
             let count = members.len() + unopened.len();
+            // Whether the group's folder is the repository of some of its
+            // worktrees (not only the folder their repositories are in).
+            let own =
+                !unopened.is_empty() || members.iter().any(|k| self.slots[*k].ws.read(cx).worktree().is_some_and(|(m, _)| m == roots[i]));
             let header = template::Scope::new(format!("side-group-{}", main_ws.entity_id().as_u64()))
                 .var("group", true)
+                .var("new_worktree", own)
                 .var("name", main_ws.read(cx).name())
                 .var("open", open)
                 .var("count", format!("{count} worktree{}", if count == 1 { "" } else { "s" }));
@@ -1225,17 +1261,21 @@ impl MainWindow {
                 Open(usize),
                 Unopened(PathBuf, Option<String>),
             }
-            let mut order: Vec<(String, Card)> = members
+            // A worktree of another repository than the group's folder: that
+            // repository's name, telling apart worktrees named alike.
+            let repo_of = |k: usize| -> Option<String> {
+                let (main, _) = self.slots[k].ws.read(cx).worktree()?;
+                (main != roots[i]).then(|| main.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+            };
+            let mut order: Vec<((String, String), Card)> = members
                 .iter()
-                .map(|k| (self.slots[*k].ws.read(cx).name(), Card::Open(*k)))
-                .chain(
-                    unopened
-                        .into_iter()
-                        .map(|(p, b)| (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), Card::Unopened(p, b))),
-                )
+                .map(|k| ((self.slots[*k].ws.read(cx).name(), repo_of(*k).unwrap_or_default()), Card::Open(*k)))
+                .chain(unopened.into_iter().map(|(p, b)| {
+                    ((p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), String::new()), Card::Unopened(p, b))
+                }))
                 .collect();
             order.sort_by(|a, b| a.0.cmp(&b.0));
-            for (name, card) in std::iter::once((String::new(), Card::Open(i))).chain(order) {
+            for ((name, _), card) in std::iter::once(((String::new(), String::new()), Card::Open(i))).chain(order) {
                 let k = match card {
                     Card::Open(k) => k,
                     // Not open: its name and branch, nothing running; a
@@ -1264,11 +1304,18 @@ impl MainWindow {
                     .var("card_active", k == self.active)
                     .var("buttons", true)
                     .var("close_key", close_key.clone());
-                card = if k == i {
+                card = if k == i && own {
                     // The main checkout: named by its branch, marked as the main one.
                     card.var("name", branch.unwrap_or_else(|| ws.name())).var("main", true)
+                } else if k == i {
+                    // The folder the worktrees' repositories are in.
+                    card.var("name", ws.name()).var("main", true).var("folder_only", true)
                 } else {
-                    card.var("name", ws.name()).var("branch", branch.unwrap_or_else(|| "detached".to_owned()))
+                    let card = card.var("name", ws.name()).var("branch", branch.unwrap_or_else(|| "detached".to_owned()));
+                    match repo_of(k) {
+                        Some(repo) => card.var("repo", repo),
+                        None => card,
+                    }
                 };
                 card = status_vars(card, &tabs, "card_needs", cx);
                 entries.push(Entry::Folder(k));
@@ -2093,9 +2140,27 @@ impl Render for MainWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{RevealTarget, adoption_workspace, reveal_target};
+    use super::{RevealTarget, adoption_workspace, group_for, reveal_target};
     use crate::window_state::SavedTab;
+    use std::path::PathBuf;
     use tern_mux::proto::SessionInfo;
+
+    #[test]
+    fn a_worktree_shows_in_its_repository_else_the_folder_holding_it() {
+        let roots: Vec<PathBuf> = ["/ws/multi", "/ws/multi/api", "/ws/multi/api/.worktrees/a", "/ws/multi/web/.worktrees/b", "/ws"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let wt = [false, false, true, true, false];
+        // Its repository is open: in its group.
+        assert_eq!(group_for(&PathBuf::from("/ws/multi/api"), 2, &roots, &wt), Some(1));
+        // Not open: the deepest open folder holding it, not a worktree.
+        assert_eq!(group_for(&PathBuf::from("/ws/multi/web"), 3, &roots, &wt), Some(0));
+        // Nothing open holds it.
+        assert_eq!(group_for(&PathBuf::from("/other/repo"), 3, &roots, &wt), None);
+        // Never its own workspace.
+        assert_eq!(group_for(&PathBuf::from("/ws"), 0, &roots[4..], &wt[4..]), None);
+    }
 
     #[test]
     fn known_mux_ids_include_floating() {

@@ -985,7 +985,7 @@
         "align": "center",
         "style": { "padding_right": 4, "opacity": 0 },
         "states": { "hover:sgroup": { "opacity": 1 } },
-        "children": [{ "button": "new_worktree", "element": "agents.button", "size": "xsmall", "icon": "plus", "tooltip": "New Worktree…" }]
+        "children": [{ "when": "new_worktree", "button": "new_worktree", "element": "agents.button", "size": "xsmall", "icon": "plus", "tooltip": "New Worktree…" }]
       }
     ]
   },
@@ -1024,7 +1024,7 @@
             ]
           },
           { "truncate": true, "text": "{name}" },
-          { "when": "main", "element": "agents.card.badge", "shrink": 0, "text": "main" },
+          { "when": "main && !folder_only", "element": "agents.card.badge", "shrink": 0, "text": "main" },
           { "grow": 1 },
           {
             "layout": "row",
@@ -1062,7 +1062,17 @@
           }
         ]
       },
-      { "when": "branch", "element": "agents.card.branch", "truncate": true, "text": "{branch}" },
+      { "when": "branch && !repo", "element": "agents.card.branch", "truncate": true, "text": "{branch}" },
+      {
+        "when": "branch && repo",
+        "element": "agents.card.branch",
+        "layout": "row",
+        "children": [
+          { "shrink": 0, "text": "{repo}", "style": { "font_weight": 600 } },
+          { "shrink": 0, "text": " · " },
+          { "truncate": true, "text": "{branch}" }
+        ]
+      },
       { "each": "tabs", "item": { "use": "agents.tab" } }
     ]
   },
