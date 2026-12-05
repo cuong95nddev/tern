@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
+use tern_fs::root_worktree;
 use tern_mux::proto::{ServiceSpec, SessionInfo};
 use tern_mux::services::{self, Services};
 use tern_term::{SpawnConfig, TermSize};
@@ -87,6 +88,12 @@ the repository's .worktreeinclude names (.env, ...), and shows each in its sideb
   {tern} --worktree create [NAME] [--branch B] [--base REF]   make a worktree of your repository on a new branch \
 tern/NAME (or B, made when it isn't there) from REF (default HEAD), open it in Tern, and print its folder. Work in that \
 folder (cd there, or give it to your tools).
+In a folder that is no repository but holds several (backend, frontend, ...), create makes one worktree across them: \
+{dir}/NAME in that folder, with a worktree of each repository at its place, all on one branch, and links to the \
+folder's other files, so you work there as in the folder. Make that one for a task, not one per repository by going \
+into each. --repos A,B takes only those (needed when it holds more than {max}).
+  {tern} --worktree add [NAME] REPO...   add repositories to the worktree of such a folder you are in (or, from the \
+folder, to worktree NAME), on its branch
   {tern} --worktree ls                  your repository's worktrees, with their branches and uncommitted changes
   {tern} --worktree rm NAME [--force]   close it in Tern and remove it; its branch is deleted only when merged into \
 another. One with uncommitted changes stays unless --force, which loses them. Remove only worktrees you made or the \
@@ -94,6 +101,7 @@ user asked you to.
   {tern} --worktree prune               remove the worktrees Tern made whose branch was worked on and is merged, with \
 nothing uncommitted and nothing running in them",
         dir = tern_fs::worktree::DIR,
+        max = root_worktree::MAX_DEFAULT_REPOS,
     )
 }
 
@@ -136,24 +144,75 @@ struct Context {
 #[derive(Debug, PartialEq)]
 enum Command {
     Guide,
-    Run { name: String, command: String, cwd: Option<String>, restart: bool },
-    List { all: bool },
-    Logs { name: String, lines: u32 },
-    Stop { name: String },
-    Restart { name: String },
-    Theme { name: Option<String> },
+    Run {
+        name: String,
+        command: String,
+        cwd: Option<String>,
+        restart: bool,
+    },
+    List {
+        all: bool,
+    },
+    Logs {
+        name: String,
+        lines: u32,
+    },
+    Stop {
+        name: String,
+    },
+    Restart {
+        name: String,
+    },
+    Theme {
+        name: Option<String>,
+    },
     Shot,
     Agents,
-    TaskStart { agent: String, prompt: String, wait: Option<u64>, worktree: Option<Option<String>> },
-    TaskWait { id: u64, timeout: u64 },
-    TaskRead { id: u64 },
-    TaskSend { id: u64, prompt: String, wait: Option<u64> },
-    TaskList { all: bool },
-    TaskClose { id: u64 },
-    TaskAnswer { id: u64, text: String, option: Option<u64> },
-    WorktreeCreate { name: Option<String>, branch: Option<String>, base: Option<String> },
+    TaskStart {
+        agent: String,
+        prompt: String,
+        wait: Option<u64>,
+        worktree: Option<Option<String>>,
+    },
+    TaskWait {
+        id: u64,
+        timeout: u64,
+    },
+    TaskRead {
+        id: u64,
+    },
+    TaskSend {
+        id: u64,
+        prompt: String,
+        wait: Option<u64>,
+    },
+    TaskList {
+        all: bool,
+    },
+    TaskClose {
+        id: u64,
+    },
+    TaskAnswer {
+        id: u64,
+        text: String,
+        option: Option<u64>,
+    },
+    WorktreeCreate {
+        name: Option<String>,
+        branch: Option<String>,
+        base: Option<String>,
+        repos: Option<Vec<String>>,
+    },
+    /// `add [NAME] REPO...`: NAME only when not run inside the root
+    /// worktree to add to.
+    WorktreeAdd {
+        words: Vec<String>,
+    },
     WorktreeList,
-    WorktreeRemove { name: String, force: bool },
+    WorktreeRemove {
+        name: String,
+        force: bool,
+    },
     WorktreePrune,
 }
 
@@ -336,13 +395,18 @@ fn parse_task(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_worktree(args: &[String]) -> Result<Command, String> {
-    const USAGE: &str = "usage: tern --worktree create|ls|rm|prune (tern --skill tells more)";
+    const USAGE: &str = "usage: tern --worktree create|add|ls|rm|prune (tern --skill tells more)";
+    let list = |s: &str| s.split(',').map(str::trim).filter(|r| !r.is_empty()).map(str::to_owned).collect::<Vec<_>>();
     let (verb, mut rest) = args.split_first().ok_or(USAGE)?;
     match verb.as_str() {
         "create" => {
-            let (mut name, mut branch, mut base) = (None, None, None);
+            let (mut name, mut branch, mut base, mut repos) = (None, None, None, None);
             loop {
                 match rest {
+                    [flag, r, tail @ ..] if flag == "--repos" => {
+                        repos = Some(list(r));
+                        rest = tail;
+                    },
                     [flag, b, tail @ ..] if flag == "--branch" => {
                         branch = Some(b.clone());
                         rest = tail;
@@ -360,7 +424,11 @@ fn parse_worktree(args: &[String]) -> Result<Command, String> {
                     _ => return Err(USAGE.into()),
                 }
             }
-            Ok(Command::WorktreeCreate { name, branch, base })
+            Ok(Command::WorktreeCreate { name, branch, base, repos })
+        },
+        "add" => match rest {
+            [] => Err("name the repositories to add (tern --worktree add [NAME] REPO...)".into()),
+            words => Ok(Command::WorktreeAdd { words: words.iter().flat_map(|w| list(w)).collect() }),
         },
         "ls" => match rest {
             [] => Ok(Command::WorktreeList),
@@ -405,13 +473,30 @@ fn call(ctx: &Context, command: &Command) -> Result<String, String> {
         | Command::TaskList { .. }
         | Command::TaskClose { .. }
         | Command::TaskAnswer { .. } => task_call(ctx, command),
-        Command::WorktreeCreate { name, branch, base } => {
-            let made = make_worktree(ctx, name.as_deref(), branch.as_deref(), base.as_deref())?;
-            Ok(format!("{}\nWork in that folder: cd there, or give it to your tools.", describe_made(&made)))
+        Command::WorktreeCreate { name, branch, base, repos } => {
+            let made = match root_worktree::find_root(&ctx.cwd) {
+                Some((root, _)) => describe_made_root(
+                    &make_root_worktree(ctx, &root, name.as_deref(), repos.as_deref(), branch.as_deref(), base.as_deref())?,
+                    "Made",
+                ),
+                None if repos.is_some() => return Err("--repos is for a folder of repositories (yours is in one repository)".into()),
+                None => describe_made(&make_worktree(ctx, name.as_deref(), branch.as_deref(), base.as_deref())?),
+            };
+            Ok(format!("{made}\nWork in that folder: cd there, or give it to your tools."))
         },
-        Command::WorktreeList => list_worktrees(ctx),
-        Command::WorktreeRemove { name, force } => remove_worktree(ctx, name, *force),
-        Command::WorktreePrune => prune_worktrees(ctx),
+        Command::WorktreeAdd { words } => add_to_root_worktree(ctx, words),
+        Command::WorktreeList => match root_worktree::find_root(&ctx.cwd) {
+            Some((root, here)) => Ok(list_root_worktrees(&root, here.as_ref())),
+            None => list_worktrees(ctx),
+        },
+        Command::WorktreeRemove { name, force } => match root_worktree::find_root(&ctx.cwd) {
+            Some((root, here)) => remove_root_worktree(&root, here.as_ref(), name, *force),
+            None => remove_worktree(ctx, name, *force),
+        },
+        Command::WorktreePrune => match root_worktree::find_root(&ctx.cwd) {
+            Some((root, here)) => Ok(prune_root_worktrees(&root, here.as_ref())),
+            None => prune_worktrees(ctx),
+        },
         _ => services_call(ctx, command),
     }
 }
@@ -448,8 +533,26 @@ fn task_call(ctx: &Context, command: &Command) -> Result<String, String> {
             for agent in &agents {
                 // In a new worktree: its own folder in Tern, the tab there,
                 // named as asked or from the task, and for which agent.
-                let made = match worktree {
-                    Some(name) => {
+                let root = worktree.as_ref().and_then(|_| root_worktree::find_root(&ctx.cwd)).map(|(root, _)| root);
+                let made: Option<(PathBuf, String)> = match (worktree, &root) {
+                    (Some(name), Some(root)) => {
+                        let wanted = name.clone().or_else(|| crate::worktrees::name_from(&prompt));
+                        let wanted = match (wanted, agents.len() > 1) {
+                            (Some(n), true) => Some(format!("{n}-{agent}")),
+                            (n, _) => n,
+                        };
+                        let name = match (wanted, name) {
+                            (Some(n), Some(_)) => Some(n),
+                            (Some(n), None) => {
+                                let repos = crate::worktrees::pick_repos(root, None)?;
+                                Some(crate::worktrees::free_root_name(root, &repos, &n))
+                            },
+                            (None, _) => None,
+                        };
+                        let m = make_root_worktree(ctx, root, name.as_deref(), None, None, None)?;
+                        Some((m.rw.path.clone(), describe_made_root(&m, "Made")))
+                    },
+                    (Some(name), None) => {
                         let wanted = name.clone().or_else(|| crate::worktrees::name_from(&prompt));
                         let wanted = match (wanted, agents.len() > 1) {
                             (Some(n), true) => Some(format!("{n}-{agent}")),
@@ -461,18 +564,19 @@ fn task_call(ctx: &Context, command: &Command) -> Result<String, String> {
                             (Some(n), None) => Some(crate::worktrees::free_name(&ctx.cwd, &n)?),
                             (None, _) => None,
                         };
-                        Some(make_worktree(ctx, name.as_deref(), None, None)?)
+                        let m = make_worktree(ctx, name.as_deref(), None, None)?;
+                        Some((m.path.clone(), describe_made(&m)))
                     },
-                    None => None,
+                    (None, _) => None,
                 };
-                let (folder, exact) = made.as_ref().map_or((&ctx.cwd, false), |m| (&m.path, true));
+                let (folder, exact) = made.as_ref().map_or((&ctx.cwd, false), |(path, _)| (path, true));
                 let a = ask_ui(json!({
                     "op": "task_start", "agent": agent, "prompt": prompt, "folder": folder, "exact": exact, "by": ctx.by,
                 }))?;
                 let id = a.get("id").and_then(Value::as_u64).ok_or("no task ID in Tern's answer")?;
                 let name = a.get("name").and_then(Value::as_str).unwrap_or(agent);
                 let started = match &made {
-                    Some(m) => format!("{}\nStarted {name} there in a new tab (task {id}); the user can watch it there.", describe_made(m)),
+                    Some((_, made)) => format!("{made}\nStarted {name} there in a new tab (task {id}); the user can watch it there."),
                     None => format!("Started {name} in a new tab beside yours (task {id}); the user can watch it there."),
                 };
                 out.push(match wait {
@@ -530,28 +634,205 @@ fn make_worktree(ctx: &Context, name: Option<&str>, branch: Option<&str>, base: 
 
 /// A worktree just made, for reading.
 fn describe_made(m: &crate::worktrees::Made) -> String {
-    use crate::worktrees::{SETUP_FILE, approved, scripts_of};
     let mut out = format!("Made worktree {} on branch {}, of {}.", m.path.display(), m.branch, m.main.display());
     if !m.copied.is_empty() {
         let files: Vec<String> = m.copied.iter().map(|p| p.display().to_string()).collect();
         out.push_str(&format!("\nCopied from the main checkout (.worktreeinclude): {}.", files.join(", ")));
     }
-    match scripts_of(&m.main) {
-        Ok(Some(scripts)) if scripts.setup.is_none() => {},
-        Ok(Some(scripts)) if approved(&scripts) => out.push_str(&format!(
-            "\nIts setup ({SETUP_FILE}: {}) runs in Tern as its service `setup`: `tern --service logs setup` from that folder \
+    out.push_str(&describe_setup(&m.main, ""));
+    out
+}
+
+/// What becomes of the setup the repository at `main` names for a new
+/// worktree, as a line to add (empty: none); `of` says whose, for a root
+/// worktree's repositories.
+fn describe_setup(main: &Path, of: &str) -> String {
+    use crate::worktrees::{SETUP_FILE, approved, scripts_of};
+    match scripts_of(main) {
+        Ok(Some(scripts)) if scripts.setup.is_none() => String::new(),
+        Ok(Some(scripts)) if approved(&scripts) => format!(
+            "\n{of}Its setup ({SETUP_FILE}: {}) runs in Tern as its service `setup`: `tern --service logs setup` from that folder \
 shows how it goes.",
             scripts.setup.unwrap_or_default()
-        )),
-        Ok(Some(scripts)) => out.push_str(&format!(
-            "\nThe repository names a setup for it ({SETUP_FILE}: {}), which runs once the user approves it: Tern asks \
+        ),
+        Ok(Some(scripts)) => format!(
+            "\n{of}The repository names a setup for it ({SETUP_FILE}: {}), which runs once the user approves it: Tern asks \
 them in its window. Tell the user; don't run it yourself.",
             scripts.setup.unwrap_or_default()
-        )),
-        Ok(None) => {},
-        Err(e) => out.push_str(&format!("\nIts setup is not run: {e}")),
+        ),
+        Ok(None) => String::new(),
+        Err(e) => format!("\n{of}Its setup is not run: {e}"),
+    }
+}
+
+/// Make a root worktree of `root` and show it in Tern, under the root.
+fn make_root_worktree(
+    ctx: &Context,
+    root: &Path,
+    name: Option<&str>,
+    repos: Option<&[String]>,
+    branch: Option<&str>,
+    base: Option<&str>,
+) -> Result<crate::worktrees::MadeRoot, String> {
+    let made = crate::worktrees::make_root(root, name, repos, branch, base)?;
+    if let Err(e) = ask_ui(json!({ "op": "worktree_open", "path": made.rw.path, "by": ctx.by })) {
+        log::warn!("worktree {} not opened in Tern: {e}", made.rw.path.display());
+    }
+    Ok(made)
+}
+
+/// A root worktree just made (`done`: "Made") or added to, for reading.
+fn describe_made_root(m: &crate::worktrees::MadeRoot, done: &str) -> String {
+    let repos: Vec<String> = m.rw.repos.iter().map(|(p, _)| p.display().to_string()).collect();
+    let mut out = format!(
+        "{done} worktree {} on branch {}, of the folder {}: a worktree of each of its repositories {} at its place, \
+links to the folder's other files.",
+        m.rw.path.display(),
+        m.rw.branch().unwrap_or("(detached)"),
+        m.rw.root.display(),
+        repos.join(", ")
+    );
+    for (rel, files) in &m.copied {
+        let files: Vec<String> = files.iter().map(|p| p.display().to_string()).collect();
+        out.push_str(&format!("\n{}: copied from its main checkout (.worktreeinclude): {}.", rel.display(), files.join(", ")));
+    }
+    for (rel, _) in &m.rw.repos {
+        out.push_str(&describe_setup(&m.rw.root.join(rel), &format!("{}: ", rel.display())));
     }
     out
+}
+
+/// `add [NAME] REPO...`: add repositories to the root worktree the caller
+/// is in, or (from the root) to root worktree NAME.
+fn add_to_root_worktree(ctx: &Context, words: &[String]) -> Result<String, String> {
+    let (root, here) =
+        root_worktree::find_root(&ctx.cwd).ok_or("add is for a worktree of a folder of repositories (you are in no such folder)")?;
+    let (rw, repos) = match (here, words) {
+        (Some(rw), repos) => (rw, repos),
+        (None, [name, repos @ ..]) if !repos.is_empty() => (crate::worktrees::find_root_worktree(&root, name)?, repos),
+        (None, _) => return Err("from the folder, name the worktree first: tern --worktree add NAME REPO...".into()),
+    };
+    let made = crate::worktrees::add_to_root(&rw, repos)?;
+    let _ = ask_ui(json!({ "op": "worktrees_changed" }));
+    Ok(describe_made_root(&made, "Added to"))
+}
+
+/// The root worktrees of `root`, a line each (folder, branch, its
+/// repositories with their uncommitted changes), then the worktrees of its
+/// repositories of their own.
+fn list_root_worktrees(root: &Path, here: Option<&root_worktree::RootWorktree>) -> String {
+    let mut lines = vec![];
+    for rw in root_worktree::list(root) {
+        let repos: Vec<String> = rw
+            .repos
+            .iter()
+            .map(|(rel, _)| match tern_fs::worktree::changes(&rw.path.join(rel)) {
+                Ok(c) if c.is_empty() => rel.display().to_string(),
+                Ok(c) => format!("{} ({} uncommitted changes)", rel.display(), c.len()),
+                Err(_) => format!("{} (status unknown)", rel.display()),
+            })
+            .collect();
+        let mut notes = vec![repos.join(", ")];
+        let own = root_worktree::own_files(&rw).len();
+        if own > 0 {
+            notes.push(format!("{own} files of its own"));
+        }
+        if here.is_some_and(|h| h.path == rw.path) {
+            notes.push("you are here".into());
+        }
+        lines.push(format!("{}\t{}\t{}", rw.path.display(), rw.branch().unwrap_or("(detached)"), notes.join(", ")));
+    }
+    for rel in root_worktree::repos_of(root) {
+        // Those in a root worktree are told above.
+        let place = root.join(tern_fs::worktree::DIR);
+        for w in
+            tern_fs::worktree::list(&root.join(&rel)).unwrap_or_default().into_iter().filter(|w| !w.main && !w.path.starts_with(&place))
+        {
+            lines.push(format!(
+                "{}\t{}\tworktree of {} alone",
+                w.path.display(),
+                w.branch.as_deref().unwrap_or("(detached)"),
+                rel.display()
+            ));
+        }
+    }
+    if lines.is_empty() { format!("No worktrees of {} yet.", root.display()) } else { lines.join("\n") }
+}
+
+/// Remove root worktree `name` of `root`: closed in Tern first, refused
+/// with uncommitted changes or files of its own unless `force`.
+fn remove_root_worktree(root: &Path, here: Option<&root_worktree::RootWorktree>, name: &str, force: bool) -> Result<String, String> {
+    let rw = crate::worktrees::find_root_worktree(root, name)?;
+    if here.is_some_and(|h| h.path == rw.path) {
+        return Err(format!("you run in {}: remove it from another folder", rw.path.display()));
+    }
+    if !force {
+        let changes = crate::worktrees::root_changes(&rw)?;
+        if !changes.is_empty() {
+            let shown: Vec<&str> = changes.iter().take(10).map(String::as_str).collect();
+            let more = if changes.len() > 10 { format!("\n... and {} more", changes.len() - 10) } else { String::new() };
+            return Err(format!(
+                "{} has work not committed; commit it, or --force removes it and loses it:\n{}{more}",
+                rw.path.display(),
+                shown.join("\n")
+            ));
+        }
+    }
+    match ask_ui(json!({ "op": "worktree_close", "path": rw.path, "force": force })) {
+        Ok(_) => {},
+        Err(e) if e == NOT_RUNNING || e == NOT_OPEN => {},
+        Err(e) => return Err(e),
+    }
+    let done = crate::worktrees::remove_root(&rw, force);
+    let _ = ask_ui(json!({ "op": "worktrees_changed" }));
+    done
+}
+
+/// Remove the root worktrees of `root` that are done with: some branch of
+/// theirs was worked on, every one worked on is merged, nothing is
+/// uncommitted, nothing of their own, nothing running in Tern.
+fn prune_root_worktrees(root: &Path, here: Option<&root_worktree::RootWorktree>) -> String {
+    use tern_fs::worktree;
+    let mut out = vec![];
+    for rw in root_worktree::list(root) {
+        let name = rw.name();
+        let worked: Vec<(PathBuf, String)> = rw
+            .repos
+            .iter()
+            .filter_map(|(rel, b)| b.as_ref().filter(|b| worktree::worked_on(&root.join(rel), b)).map(|b| (rel.clone(), b.clone())))
+            .collect();
+        let keep = if here.is_some_and(|h| h.path == rw.path) {
+            Some("you run in it".to_owned())
+        } else if worked.is_empty() {
+            Some("nothing done on its branch yet".to_owned())
+        } else if let Some((rel, b)) = worked.iter().find(|(rel, b)| !worktree::merged(&root.join(rel), b)) {
+            Some(format!("{b} is not merged in {}", rel.display()))
+        } else {
+            match crate::worktrees::root_changes(&rw) {
+                Ok(c) if c.is_empty() => None,
+                Ok(c) => Some(format!("{} things not committed", c.len())),
+                Err(e) => Some(e),
+            }
+        };
+        if let Some(why) = keep {
+            out.push(format!("kept {name}: {why}"));
+            continue;
+        }
+        match ask_ui(json!({ "op": "worktree_close", "path": rw.path, "force": false })) {
+            Ok(_) => {},
+            Err(e) if e == NOT_RUNNING || e == NOT_OPEN => {},
+            Err(e) => {
+                out.push(format!("kept {name}: {e}"));
+                continue;
+            },
+        }
+        out.push(match crate::worktrees::remove_root(&rw, false) {
+            Ok(done) => done,
+            Err(e) => format!("kept {name}: {e}"),
+        });
+    }
+    let _ = ask_ui(json!({ "op": "worktrees_changed" }));
+    if out.is_empty() { format!("No worktrees of {} yet.", root.display()) } else { out.join("\n") }
 }
 
 /// The caller's repository's worktrees, one a line: folder, branch, what
@@ -1145,12 +1426,18 @@ mod tests {
             name: name.map(str::to_owned),
             branch: branch.map(str::to_owned),
             base: base.map(str::to_owned),
+            repos: None,
         };
         assert_eq!(wt("create"), Ok(create(None, None, None)));
         assert_eq!(wt("create login"), Ok(create(Some("login"), None, None)));
         assert_eq!(wt("create login --base main"), Ok(create(Some("login"), None, Some("main"))));
         assert_eq!(wt("create --branch feat/x"), Ok(create(None, Some("feat/x"), None)));
         assert!(wt("create --nope").unwrap_err().contains("no option --nope"));
+        let with_repos =
+            Command::WorktreeCreate { name: Some("x".into()), branch: None, base: None, repos: Some(vec!["api".into(), "web".into()]) };
+        assert_eq!(wt("create x --repos api,web"), Ok(with_repos));
+        assert_eq!(wt("add api web,e2e"), Ok(Command::WorktreeAdd { words: vec!["api".into(), "web".into(), "e2e".into()] }));
+        assert!(wt("add").unwrap_err().contains("name the repositories"));
         assert!(wt("create a b").unwrap_err().starts_with("usage"));
         assert_eq!(wt("ls"), Ok(Command::WorktreeList));
         assert_eq!(wt("prune"), Ok(Command::WorktreePrune));
@@ -1185,6 +1472,7 @@ mod tests {
             "--task start AGENT",
             "--task wait ID",
             "--worktree create",
+            "--worktree add [NAME] REPO",
             "--worktree rm NAME",
         ] {
             assert!(guide.contains(&format!("'/A pp/tern' {command}")), "{command}");
