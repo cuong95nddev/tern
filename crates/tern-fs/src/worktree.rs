@@ -205,6 +205,22 @@ pub fn branch_exists(repo: &Path, name: &str) -> bool {
     git(repo).args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{name}")]).status().is_ok_and(|s| s.success())
 }
 
+/// Whether `rev` names a commit in the repository at `repo`.
+pub fn resolves(repo: &Path, rev: &str) -> bool {
+    git(repo).args(["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")]).output().is_ok_and(|o| o.status.success())
+}
+
+/// Delete branch `name` whatever it holds (`git branch -D`): only for a
+/// branch the caller just made, holding nothing of anyone's.
+pub fn delete_branch(repo: &Path, name: &str) -> Result<(), String> {
+    run({
+        let mut c = git(repo);
+        c.args(["branch", "-D", name]);
+        c
+    })
+    .map(|_| ())
+}
+
 /// Make a worktree of the repository at `repo` in `dir` (which must not be
 /// there yet), on branch `branch`: that branch when it is there, else a new
 /// one made from `base` (HEAD when None).

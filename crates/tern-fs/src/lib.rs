@@ -6,6 +6,7 @@ pub mod git;
 pub mod git_log;
 pub mod index;
 pub mod ops;
+pub mod root_worktree;
 pub mod search;
 pub mod tree;
 pub mod watch;
