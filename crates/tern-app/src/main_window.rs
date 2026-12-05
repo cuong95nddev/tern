@@ -1122,9 +1122,6 @@ impl MainWindow {
         enum Entry {
             Folder(usize),
             Tab(usize, EntityId),
-            /// A worktree of a group's repository that isn't open: its place
-            /// in `closed`.
-            Closed(usize),
             /// The floating workspace's row, and its agents.
             Floating,
             FloatingTab(EntityId),
@@ -1139,13 +1136,9 @@ impl MainWindow {
         let mut tips: HashMap<EntityId, SharedString> = HashMap::new();
         let mut active_row = 0;
         let mut working = false;
-        let mut closed: Vec<PathBuf> = vec![];
-        // A repository with worktrees (open in this window, or Tern's in its
-        // `.worktrees`) shows as a group:
-        // a header, then a card for its main checkout and one for each
-        // worktree, its agents inside it (no indenting: the card groups).
-        // A worktree whose repository isn't open, but sits in a folder that
-        // is (a folder of several repositories), shows in that folder's group.
+        // An open worktree's agents show under the folder it is of (its
+        // repository, or the open folder holding it: a folder of several
+        // repositories), each tagged with the worktree.
         let (roots, is_worktree) = self.roots_and_worktrees(cx);
         let main_of: Vec<Option<usize>> = self
             .slots
@@ -1183,29 +1176,25 @@ impl MainWindow {
                 }
             }
         }
-        // Indent guides: one a tree level a row is below its folder.
-        let guides = |id: &str, depth: usize| (0..depth).map(|g| template::Scope::new(format!("{id}-guide-{g}"))).collect::<Vec<_>>();
         for i in 0..self.slots.len() {
             if main_of[i].is_some() {
                 continue;
             }
-            let members: Vec<usize> = (0..self.slots.len()).filter(|k| main_of[*k] == Some(i)).collect();
-            // Tern's worktrees of it that aren't open: a row each too.
-            let unopened: Vec<crate::workspace::KnownWorktree> =
-                self.slots[i].ws.read(cx).tern_worktrees().iter().filter(|w| !roots.contains(&w.path)).cloned().collect();
+            let mut members: Vec<usize> = (0..self.slots.len()).filter(|k| main_of[*k] == Some(i)).collect();
             if i == self.active || members.contains(&self.active) {
                 active_row = items.len();
             }
             // The folder's row; under it (unless folded) its agents, then its
-            // worktrees by name, each with its agents under it: a tree.
+            // worktrees' agents, each tagged with its worktree. A worktree has
+            // no row of its own: its agent knows where it works.
             let main_ws = self.slots[i].ws.clone();
             let open = !self.collapsed.contains(&main_ws.entity_id());
             let ws = main_ws.read(cx);
             let tabs = ws.sidebar_tabs(i == self.active, cx);
-            let count = members.len() + unopened.len();
+            let unopened = ws.tern_worktrees().iter().filter(|w| !roots.contains(&w.path)).count();
             // Whether worktrees can be made of it: a repository, or a folder
-            // of repositories.
-            let own = !unopened.is_empty()
+            // of repositories, that has some already.
+            let own = unopened > 0
                 || !ws.repos_below().is_empty()
                 || members.iter().any(|k| self.slots[*k].ws.read(cx).worktree().is_some_and(|(m, _)| m == roots[i]));
             let all: Vec<(EntityId, template::Scope, ActivityStatus)> =
@@ -1218,10 +1207,7 @@ impl MainWindow {
                 .var("open", open)
                 .var("buttons", true)
                 .var("close_key", close_key.clone())
-                .var("new_worktree", own && count > 0);
-            if count > 0 {
-                folder = folder.var("count", format!("{count} worktree{}", if count == 1 { "" } else { "s" }));
-            }
+                .var("new_worktree", own && members.len() + unopened > 0);
             // A worktree whose repository isn't open here.
             if ws.worktree().is_some() {
                 folder = folder.var("worktree", true);
@@ -1232,99 +1218,40 @@ impl MainWindow {
             if !open {
                 continue;
             }
-            let push_tabs = |k: usize,
-                             tabs: Vec<(EntityId, template::Scope, ActivityStatus)>,
-                             depth: usize,
-                             entries: &mut Vec<Entry>,
-                             items: &mut Vec<template::Scope>,
-                             tips: &mut HashMap<EntityId, SharedString>| {
+            let mut push_tabs = |k: usize, tabs: Vec<(EntityId, template::Scope, ActivityStatus)>, wt: Option<&str>| {
                 for (id, scope, _) in tabs {
                     if let Some(tip) = scope.text_var("tip") {
                         tips.insert(id, tip);
                     }
                     entries.push(Entry::Tab(k, id));
-                    let scope = scope.list("guides", guides(&format!("tab-{}", id.as_u64()), depth));
+                    let scope = match wt {
+                        Some(wt) => scope.var("wt_name", wt.to_owned()),
+                        None => scope,
+                    };
                     items.push(scope.at(entries.len() - 1));
                 }
             };
-            push_tabs(i, tabs, 1, &mut entries, &mut items, &mut tips);
-            enum Row {
-                Open(usize),
-                Unopened(crate::workspace::KnownWorktree),
-            }
+            push_tabs(i, tabs, None);
             // A worktree of another repository than the folder: that
-            // repository's name, telling apart worktrees named alike.
-            let repo_of = |k: usize| -> Option<String> {
+            // repository's name too, telling apart worktrees named alike.
+            let tag_of = |k: usize| -> String {
                 let ws = self.slots[k].ws.read(cx);
-                if !ws.worktree_repos().is_empty() {
-                    return None;
+                let name = ws.name();
+                let repo = (ws.worktree_repos().is_empty())
+                    .then(|| ws.worktree())
+                    .flatten()
+                    .filter(|(main, _)| *main != roots[i])
+                    .and_then(|(main, _)| main.file_name().map(|n| n.to_string_lossy().into_owned()));
+                match repo {
+                    Some(repo) => format!("{name} · {repo}"),
+                    None => name.to_string(),
                 }
-                let (main, _) = ws.worktree()?;
-                (main != roots[i]).then(|| main.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
             };
-            let mut order: Vec<((String, String), Row)> = members
-                .iter()
-                .map(|k| ((self.slots[*k].ws.read(cx).name(), repo_of(*k).unwrap_or_default()), Row::Open(*k)))
-                .chain(unopened.into_iter().map(|w| {
-                    let name = w.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    ((name, String::new()), Row::Unopened(w))
-                }))
-                .collect();
-            order.sort_by(|a, b| a.0.cmp(&b.0));
-            // Its branch, when it isn't the one its name tells (`tern/NAME`).
-            let odd_branch = |name: &str, branch: Option<String>| match branch {
-                Some(b) if b == name || b == format!("tern/{name}") => None,
-                Some(b) => Some(b),
-                None => Some("detached".to_owned()),
-            };
-            for ((name, repo), row) in order {
-                let k = match row {
-                    Row::Open(k) => k,
-                    // Not open: its name, nothing running; a click opens it.
-                    Row::Unopened(w) => {
-                        let mut scope = template::Scope::new(format!("side-closed-{}", w.path.display()))
-                            .var("wt", true)
-                            .var("closed", true)
-                            .var("buttons", true)
-                            .var("close_key", close_key.clone())
-                            .list("guides", guides(&format!("closed-{}", closed.len()), 1));
-                        if let Some(b) = odd_branch(&name, w.branch) {
-                            scope = scope.var("branch", b);
-                        }
-                        scope = scope.var("name", name);
-                        entries.push(Entry::Closed(closed.len()));
-                        closed.push(w.path);
-                        items.push(scope.at(entries.len() - 1));
-                        continue;
-                    },
-                };
-                let slot = &self.slots[k];
-                let ws = slot.ws.read(cx);
-                let tabs = ws.sidebar_tabs(k == self.active, cx);
-                let wt_open = !self.collapsed.contains(&slot.ws.entity_id());
-                // A root worktree is no checkout: its branch is its repositories'.
-                let branch = ws.worktree().and_then(|(_, b)| b.map(str::to_owned)).or_else(|| tern_fs::worktree::branch_of(ws.root()));
-                let mut scope = template::Scope::new(format!("side-wt-{}", slot.ws.entity_id().as_u64()))
-                    .var("wt", true)
-                    .var("name", name.clone())
-                    .var("active", k == self.active)
-                    .var("open", wt_open)
-                    .var("toggle", !tabs.is_empty())
-                    .var("buttons", true)
-                    .var("close_key", close_key.clone())
-                    .list("guides", guides(&format!("wt-{k}"), 1));
-                if let Some(b) = odd_branch(&name, branch) {
-                    scope = scope.var("branch", b);
-                }
-                if !repo.is_empty() {
-                    scope = scope.var("repo", repo);
-                }
-                scope = status_vars(scope, &tabs, "needs", cx);
-                entries.push(Entry::Folder(k));
-                items.push(scope.at(entries.len() - 1));
-                if wt_open {
-                    push_tabs(k, tabs, 2, &mut entries, &mut items, &mut tips);
-                }
+            let mut tagged: Vec<(String, usize)> = members.drain(..).map(|k| (tag_of(k), k)).collect();
+            tagged.sort();
+            for (tag, k) in tagged {
+                let tabs = self.slots[k].ws.read(cx).sidebar_tabs(k == self.active, cx);
+                push_tabs(k, tabs, Some(&tag));
             }
         }
         if self.revealed.replace(self.active) != Some(self.active) {
@@ -1452,26 +1379,6 @@ impl MainWindow {
                         }
                     }))
                     .into_any_element(),
-                ("folder", Framed::Box(d), Some(Entry::Closed(c))) => {
-                    let path = closed.get(c).cloned();
-                    d.id(("agents-closed", c))
-                        .on_click(on_main(&me, move |this, _: &ClickEvent, window, cx| {
-                            if let Some(path) = path.clone() {
-                                this.open_folder(path, window, cx);
-                            }
-                        }))
-                        .into_any_element()
-                },
-                ("close", Framed::Button(b), Some(Entry::Closed(c))) => {
-                    let path = closed.get(c).cloned();
-                    b.on_click(on_main(&me, move |this, _: &ClickEvent, window, cx| {
-                        cx.stop_propagation();
-                        if let Some(path) = path.clone() {
-                            this.ask_remove_worktree(path, window, cx);
-                        }
-                    }))
-                    .into_any_element()
-                },
                 ("new_worktree", Framed::Button(b), Some(Entry::Folder(i))) => b
                     .on_click(on_main(&me, move |this, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();

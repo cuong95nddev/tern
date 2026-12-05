@@ -292,31 +292,17 @@ pub const ELEMENTS: &[Element] = &[
         ]],
     },
     Element {
-        name: "agents.group.count",
-        about: "Dim words beside a name in the agents panel: how many worktrees a folder has (\"3 worktrees\"), a worktree's repository, a branch not the one its name tells",
-        groups: &[&[("font_size", Len, "$text_xs"), ("font_weight", Num, "400"), ("text", Color, "$text_muted")]],
-    },
-    Element {
-        name: "agents.wt",
-        about: "A worktree in the agents panel, under the folder it is of (a repository, or a folder of repositories), its agents \
-under it. `closed_*`: one that isn't open",
+        name: "agents.tab.worktree",
+        about: "The worktree an agent works in, beside its name in the agents panel (its repository too, when the folder \
+holds several)",
         groups: &[&[
-            ("height", Len, "$bar_height"),
-            ("padding_left", Len, "4"),
-            ("padding_right", Len, "4"),
-            ("gap", Len, "6"),
-            ("radius", Len, "$radius"),
-            ("font_size", Len, "$text_sm"),
-            ("font_weight", Num, "600"),
-            ("text", Color, "$text"),
-            ("closed_text", Color, "$text_muted"),
-            ("closed_weight", Num, "500"),
+            ("font_size", Len, "$text_xs"),
+            ("font_weight", Num, "400"),
+            ("text", Color, "$text_muted"),
+            ("gap", Len, "3"),
+            ("margin_left", Len, "2"),
+            ("icon_size", Len, "11"),
         ]],
-    },
-    Element {
-        name: "agents.guide",
-        about: "An indent guide in the agents panel: one a tree level, the line at its left",
-        groups: &[&[("width", Len, "9"), ("margin_left", Len, "7"), ("border", Color, "$border")]],
     },
     Element {
         name: "agents.folder.needs",

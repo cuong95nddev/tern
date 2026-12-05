@@ -870,8 +870,7 @@
           "shrink": 0,
           "children": [
             { "when": "folder", "use": "agents.folder" },
-            { "when": "wt", "use": "agents.wt" },
-            { "when": "!folder && !wt", "use": "agents.tab" }
+            { "when": "!folder", "use": "agents.tab" }
           ]
         },
         "children": [{ "frame": "end", "grow": 1, "style": { "min_height": 40 } }]
@@ -890,22 +889,11 @@
       "hover && !active": { "background": "$agents.folder.hover_background" }
     },
     "children": [
-      {
-        "when": "count",
-        "frame": "toggle",
-        "shrink": 0,
-        "children": [
-          { "when": "open", "icon": "chevron-down", "style": { "width": 12, "height": 12, "text": "$agents.folder.icon_text" } },
-          { "when": "!open", "icon": "chevron-right", "style": { "width": 12, "height": 12, "text": "$agents.folder.icon_text" } }
-        ]
-      },
       { "when": "!worktree && !floating", "icon": "folder-open", "style": { "width": 14, "height": 14, "text": "$agents.folder.icon_text" } },
       { "when": "floating", "icon": "square-terminal", "style": { "width": 14, "height": 14, "text": "$agents.folder.icon_text" } },
       { "when": "worktree", "icon": "git-branch", "style": { "width": 14, "height": 14, "text": "$agents.folder.icon_text" } },
       { "shrink": 1, "truncate": true, "text": "{name}" },
-      { "when": "count", "element": "agents.group.count", "shrink": 1000, "truncate": true, "text": "{count}" },
       {
-        "when": "!count",
         "frame": "toggle",
         "shrink": 0,
         "style": { "opacity": 0 },
@@ -967,94 +955,7 @@
       }
     ]
   },
-  "agents.guide": {
-    "element": "agents.guide",
-    "shrink": 0,
-    "style": { "width": "$agents.guide.width", "margin_left": "$agents.guide.margin_left", "border_left_width": 1, "border": "$agents.guide.border" }
-  },
-  "agents.wt": {
-    "layout": "row",
-    "shrink": 0,
-    "children": [
-      { "each": "guides", "layout": "row", "shrink": 0, "item": { "use": "agents.guide" } },
-      {
-        "frame": "folder",
-        "group": "swt",
-        "element": "agents.wt",
-        "grow": 1,
-        "layout": "row",
-        "align": "center",
-        "style": { "min_width": 0 },
-        "states": {
-          "active": { "background": "$agents.folder.active_background", "text": "$agents.folder.active_text" },
-          "hover && !active": { "background": "$agents.folder.hover_background" },
-          "closed": { "text": "$agents.wt.closed_text", "font_weight": "$agents.wt.closed_weight" }
-        },
-        "children": [
-          {
-            "frame": "toggle",
-            "shrink": 0,
-            "style": { "width": 12, "height": 12 },
-            "children": [
-              { "when": "toggle && open", "icon": "chevron-down", "style": { "width": 12, "height": 12, "text": "$agents.folder.icon_text" } },
-              { "when": "toggle && !open", "icon": "chevron-right", "style": { "width": 12, "height": 12, "text": "$agents.folder.icon_text" } }
-            ]
-          },
-          { "icon": "git-branch", "style": { "width": 14, "height": 14, "text": "$agents.folder.icon_text" } },
-          { "shrink": 1, "truncate": true, "text": "{name}" },
-          { "when": "repo", "element": "agents.group.count", "shrink": 1000, "truncate": true, "text": "{repo}" },
-          { "grow": 1 },
-          {
-            "layout": "row",
-            "align": "center",
-            "shrink": 0,
-            "children": [
-              {
-                "when": "buttons",
-                "layout": "row",
-                "align": "center",
-                "style": { "opacity": 0 },
-                "states": { "hover:swt": { "opacity": 1 } },
-                "children": [
-                  { "when": "!closed", "button": "new_tab", "element": "agents.button", "size": "xsmall", "icon": "plus", "tooltip": "New Tab" },
-                  { "button": "close", "element": "agents.button", "size": "xsmall", "icon": "close", "tooltip": "Remove Worktree…" }
-                ]
-              },
-              {
-                "when": "dot || needs",
-                "position": { "top": 0, "right": 0, "bottom": 0 },
-                "layout": "row",
-                "align": "center",
-                "style": { "padding_right": "$agents.status.padding_x" },
-                "states": { "hover:swt": { "opacity": 0 } },
-                "children": [
-                  { "when": "needs", "element": "agents.folder.needs", "text": "{needs}" },
-                  {
-                    "when": "!needs",
-                    "align": "center",
-                    "justify": "center",
-                    "style": { "width": "$agents.ring.width", "height": "$agents.ring.height" },
-                    "children": [
-                      { "style": { "width": "$agents.folder.dot_size", "height": "$agents.folder.dot_size", "radius": 9999, "background": "{dot_color}" } }
-                    ]
-                  }
-                ]
-              }
-            ]
-          }
-        ]
-      }
-    ]
-  },
   "agents.tab": {
-    "layout": "row",
-    "shrink": 0,
-    "children": [
-      { "each": "guides", "layout": "row", "shrink": 0, "item": { "use": "agents.guide" } },
-      { "grow": 1, "style": { "min_width": 0 }, "children": [{ "use": "agents.tab.body" }] }
-    ]
-  },
-  "agents.tab.body": {
     "frame": "tab",
     "group": "stab",
     "element": "agents.tab",
@@ -1077,7 +978,20 @@
         "style": { "gap": "$agents.tab.gap" },
         "children": [
           { "slot": "icon" },
-          { "grow": 1, "truncate": true, "text": "{label}" },
+          { "shrink": 1, "truncate": true, "text": "{label}" },
+          {
+            "when": "wt_name",
+            "element": "agents.tab.worktree",
+            "layout": "row",
+            "align": "center",
+            "shrink": 1000,
+            "style": { "min_width": 0 },
+            "children": [
+              { "icon": "git-branch", "shrink": 0, "style": { "width": "$agents.tab.worktree.icon_size", "height": "$agents.tab.worktree.icon_size" } },
+              { "shrink": 1, "truncate": true, "text": "{wt_name}" }
+            ]
+          },
+          { "grow": 1 },
           {
             "frame": "status",
             "element": "agents.status",
