@@ -2904,7 +2904,24 @@
   },
   "dialog.worktree": {
     "element": "dialog.body",
-    "children": [{ "slot": "field" }, { "element": "dialog.note", "text": "{note}" }]
+    "children": [
+      { "slot": "field" },
+      { "when": "repo_count > 0", "style": { "gap": 2 }, "each": "repos", "item": { "use": "dialog.worktree.repo" } },
+      { "element": "dialog.note", "text": "{note}" }
+    ]
+  },
+  "dialog.worktree.repo": {
+    "frame": "repo",
+    "element": "dialog.pick_account.item",
+    "layout": "row",
+    "align": "center",
+    "style": { "gap": 8 },
+    "states": { "hover": { "background": "$dialog.pick_account.item.hover_background" } },
+    "children": [
+      { "when": "checked", "icon": "square-check", "style": { "width": 14, "height": 14, "text": "$accent.foreground" } },
+      { "when": "!checked", "icon": "square", "style": { "width": 14, "height": 14 } },
+      { "truncate": true, "text": "{name}" }
+    ]
   },
   "dialog.worktree.footer": {
     "element": "dialog.footer",

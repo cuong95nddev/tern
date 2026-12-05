@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -566,7 +566,7 @@ pub fn open_worktree(root: PathBuf, by: Option<u64>, cx: &mut App) {
     if all.iter().any(|(_, m)| m.read(cx).slots.iter().any(|s| s.ws.read(cx).root() == root)) {
         return;
     }
-    let main = tern_fs::worktree::linked(&root).map(|(main, _)| main);
+    let main = tern_fs::root_worktree::owner(&root).map(|(main, _)| main);
     let holds =
         |m: &Entity<MainWindow>, cx: &App, f: &dyn Fn(&Workspace, &App) -> bool| m.read(cx).slots.iter().any(|s| f(s.ws.read(cx), cx));
     let target = all
@@ -903,7 +903,7 @@ impl MainWindow {
     /// Where a workspace for `root` goes when `root` is a git worktree of a
     /// repository open here: after that repository's, and its worktrees'.
     fn place_for(&self, root: &Path, cx: &App) -> Option<usize> {
-        let (main, _) = tern_fs::worktree::linked(root)?;
+        let (main, _) = tern_fs::root_worktree::owner(root)?;
         let (roots, is_worktree) = self.roots_and_worktrees(cx);
         let first = group_for(&main, usize::MAX, &roots, &is_worktree)?;
         let rest = self.slots[first + 1..]
@@ -1196,8 +1196,8 @@ impl MainWindow {
             }
             let members: Vec<usize> = (0..self.slots.len()).filter(|k| main_of[*k] == Some(i)).collect();
             // Tern's worktrees of it that aren't open: a card each too.
-            let unopened: Vec<(PathBuf, Option<String>)> =
-                self.slots[i].ws.read(cx).tern_worktrees().iter().filter(|(p, _)| !roots.contains(p)).cloned().collect();
+            let unopened: Vec<crate::workspace::KnownWorktree> =
+                self.slots[i].ws.read(cx).tern_worktrees().iter().filter(|w| !roots.contains(&w.path)).cloned().collect();
             let top_row = items.len();
             if i == self.active || members.contains(&self.active) {
                 active_row = top_row;
@@ -1241,8 +1241,9 @@ impl MainWindow {
             let count = members.len() + unopened.len();
             // Whether the group's folder is the repository of some of its
             // worktrees (not only the folder their repositories are in).
-            let own =
-                !unopened.is_empty() || members.iter().any(|k| self.slots[*k].ws.read(cx).worktree().is_some_and(|(m, _)| m == roots[i]));
+            let own = !unopened.is_empty()
+                || !self.slots[i].ws.read(cx).repos_below().is_empty()
+                || members.iter().any(|k| self.slots[*k].ws.read(cx).worktree().is_some_and(|(m, _)| m == roots[i]));
             let header = template::Scope::new(format!("side-group-{}", main_ws.entity_id().as_u64()))
                 .var("group", true)
                 .var("new_worktree", own)
@@ -1259,19 +1260,26 @@ impl MainWindow {
             // The main checkout first, then every worktree by name, open or not.
             enum Card {
                 Open(usize),
-                Unopened(PathBuf, Option<String>),
+                Unopened(crate::workspace::KnownWorktree),
             }
             // A worktree of another repository than the group's folder: that
-            // repository's name, telling apart worktrees named alike.
+            // repository's name, telling apart worktrees named alike; a root
+            // worktree: its repositories.
+            let names = |repos: &[PathBuf]| repos.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
             let repo_of = |k: usize| -> Option<String> {
-                let (main, _) = self.slots[k].ws.read(cx).worktree()?;
+                let ws = self.slots[k].ws.read(cx);
+                if !ws.worktree_repos().is_empty() {
+                    return Some(names(ws.worktree_repos()));
+                }
+                let (main, _) = ws.worktree()?;
                 (main != roots[i]).then(|| main.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
             };
             let mut order: Vec<((String, String), Card)> = members
                 .iter()
                 .map(|k| ((self.slots[*k].ws.read(cx).name(), repo_of(*k).unwrap_or_default()), Card::Open(*k)))
-                .chain(unopened.into_iter().map(|(p, b)| {
-                    ((p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), String::new()), Card::Unopened(p, b))
+                .chain(unopened.into_iter().map(|w| {
+                    let name = w.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    ((name, names(&w.repos)), Card::Unopened(w))
                 }))
                 .collect();
             order.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1280,16 +1288,19 @@ impl MainWindow {
                     Card::Open(k) => k,
                     // Not open: its name and branch, nothing running; a
                     // click opens it.
-                    Card::Unopened(path, branch) => {
-                        let card = template::Scope::new(format!("side-closed-{}", path.display()))
+                    Card::Unopened(w) => {
+                        let mut card = template::Scope::new(format!("side-closed-{}", w.path.display()))
                             .var("card", true)
                             .var("closed", true)
                             .var("buttons", true)
                             .var("close_key", close_key.clone())
                             .var("name", name)
-                            .var("branch", branch.unwrap_or_else(|| "detached".to_owned()));
+                            .var("branch", w.branch.unwrap_or_else(|| "detached".to_owned()));
+                        if !w.repos.is_empty() {
+                            card = card.var("repo", names(&w.repos));
+                        }
                         entries.push(Entry::Closed(closed.len()));
-                        closed.push(path);
+                        closed.push(w.path);
                         items.push(card.numbered("tabs", vec![]).at(entries.len() - 1));
                         continue;
                     },
@@ -1298,13 +1309,14 @@ impl MainWindow {
                 let ws = slot.ws.read(cx);
                 let tabs = ws.sidebar_tabs(k == self.active, cx);
                 working |= tabs.iter().any(|(_, _, s)| *s == ActivityStatus::Working);
-                let branch = tern_fs::worktree::branch_of(ws.root());
+                // A root worktree is no checkout: its branch is its repositories'.
+                let branch = ws.worktree().and_then(|(_, b)| b.map(str::to_owned)).or_else(|| tern_fs::worktree::branch_of(ws.root()));
                 let mut card = template::Scope::new(format!("side-card-{}", slot.ws.entity_id().as_u64()))
                     .var("card", true)
                     .var("card_active", k == self.active)
                     .var("buttons", true)
                     .var("close_key", close_key.clone());
-                card = if k == i && own {
+                card = if k == i && own && self.slots[i].ws.read(cx).repos_below().is_empty() {
                     // The main checkout: named by its branch, marked as the main one.
                     card.var("name", branch.unwrap_or_else(|| ws.name())).var("main", true)
                 } else if k == i {
@@ -1594,8 +1606,8 @@ impl MainWindow {
             others.push(handle);
         }
         // Worktrees: of a folder in a git repository, and of one.
-        let worktree = tern_fs::worktree::linked(&root).is_some();
-        let git = worktree || tern_fs::git::repo_for(&root).is_some();
+        let worktree = tern_fs::root_worktree::owner(&root).is_some();
+        let git = worktree || tern_fs::git::repo_for(&root).is_some() || tern_fs::root_worktree::is_root(&root);
         let me = me.clone();
         let items: template::MenuItems = Rc::new(move |name, entry| {
             type Handler = Box<dyn Fn(&mut MainWindow, &mut Window, &mut Context<MainWindow>)>;
@@ -1642,11 +1654,29 @@ impl MainWindow {
     /// Ask for the name of a new worktree of the repository `root` is in
     /// (template `dialog.worktree`), then make it and show it.
     fn ask_new_worktree(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        // A root (no repository, repositories below it): which of them, all
+        // checked unless there are too many.
+        let mut repos =
+            self.slots.iter().find(|s| s.ws.read(cx).root() == root).map(|s| s.ws.read(cx).repos_below().to_vec()).unwrap_or_default();
+        if repos.is_empty() && tern_fs::git::repo_for(&root).is_none() && tern_fs::root_worktree::is_root(&root) {
+            repos = tern_fs::root_worktree::repos_of(&root);
+        }
+        let all = repos.len() <= tern_fs::root_worktree::MAX_DEFAULT_REPOS;
+        let chosen: Rc<RefCell<Vec<(PathBuf, bool)>>> = Rc::new(RefCell::new(repos.into_iter().map(|p| (p, all)).collect()));
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("a name, or none for a made-up one"));
-        let made = Rc::new(move |this: &mut Self, name: String, window: &mut Window, cx: &mut Context<Self>| {
-            this._worktree_input = None;
-            window.close_dialog(cx);
-            this.make_worktree(root.clone(), name, window, cx);
+        let made = Rc::new({
+            let chosen = chosen.clone();
+            move |this: &mut Self, name: String, window: &mut Window, cx: &mut Context<Self>| {
+                let chosen = chosen.borrow();
+                let repos = (!chosen.is_empty())
+                    .then(|| chosen.iter().filter(|(_, on)| *on).map(|(p, _)| p.to_string_lossy().into_owned()).collect::<Vec<_>>());
+                if repos.as_ref().is_some_and(Vec::is_empty) {
+                    return window.push_notification("Check at least one repository.", cx);
+                }
+                this._worktree_input = None;
+                window.close_dialog(cx);
+                this.make_worktree(root.clone(), name, repos, window, cx);
+            }
         });
         let on_enter = made.clone();
         self._worktree_input = Some(cx.subscribe_in(&input, window, move |this, input, ev: &InputEvent, window, cx| {
@@ -1656,7 +1686,15 @@ impl MainWindow {
         }));
         let me = cx.entity().downgrade();
         let first = Cell::new(true);
-        let note = format!("Made in {}/NAME in the repository, on a new branch tern/NAME.", tern_fs::worktree::DIR);
+        let note = if chosen.borrow().is_empty() {
+            format!("Made in {}/NAME in the repository, on a new branch tern/NAME.", tern_fs::worktree::DIR)
+        } else {
+            format!(
+                "Made in {}/NAME in this folder: a worktree of each repository checked, at its place, all on a new branch \
+tern/NAME, and links to the folder's other files.",
+                tern_fs::worktree::DIR
+            )
+        };
         window.open_dialog(cx, move |dialog, window, cx| {
             if first.replace(false) {
                 input.focus_handle(cx).focus(window, cx);
@@ -1679,27 +1717,66 @@ impl MainWindow {
                 },
                 cx,
             );
-            let note = note.clone();
+            let (note, chosen) = (note.clone(), chosen.clone());
             dialog.w(crate::style::dialog_width(false, cx)).title("New Worktree").footer(footer).content(move |c, _, cx| {
-                let scope = template::Scope::new("worktree").slot("field", Input::new(&field)).var("note", note.clone());
-                c.child(template::render_plain("dialog.worktree", scope, cx))
+                let items = chosen
+                    .borrow()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (p, on))| {
+                        template::Scope::new(format!("wt-repo-{i}")).var("name", p.display().to_string()).var("checked", *on)
+                    })
+                    .collect();
+                let scope = template::Scope::new("worktree")
+                    .slot("field", Input::new(&field))
+                    .var("note", note.clone())
+                    .var("repo_count", chosen.borrow().len())
+                    .list("repos", items);
+                let chosen = chosen.clone();
+                c.child(template::render(
+                    "dialog.worktree",
+                    scope,
+                    &mut |n, ix, f| match (n, f, ix) {
+                        ("repo", Framed::Box(d), Some(i)) => {
+                            let chosen = chosen.clone();
+                            d.id(("wt-repo", i))
+                                .cursor_pointer()
+                                .on_click(move |_, window, _| {
+                                    if let Some((_, on)) = chosen.borrow_mut().get_mut(i) {
+                                        *on = !*on;
+                                    }
+                                    window.refresh();
+                                })
+                                .into_any_element()
+                        },
+                        (_, f, _) => f.into_any_element(),
+                    },
+                    cx,
+                ))
             })
         });
     }
 
     /// Make a worktree named `name` of the repository `root` is in, away
     /// from the window (git checks out every file), then show it here.
-    fn make_worktree(&mut self, root: PathBuf, name: String, window: &mut Window, cx: &mut Context<Self>) {
+    fn make_worktree(&mut self, root: PathBuf, name: String, repos: Option<Vec<String>>, window: &mut Window, cx: &mut Context<Self>) {
         let name = name.trim().to_owned();
-        let task =
-            cx.background_spawn(async move { crate::worktrees::make(&root, (!name.is_empty()).then_some(name.as_str()), None, None) });
+        let task = cx.background_spawn(async move {
+            let name = (!name.is_empty()).then_some(name.as_str());
+            match repos {
+                // A root worktree, of the repositories checked.
+                Some(repos) => crate::worktrees::make_root(&root, name, Some(&repos), None, None).map(|m| m.rw.path),
+                None => crate::worktrees::make(&root, name, None, None).map(|m| m.path),
+            }
+        });
         cx.spawn_in(window, async move |this, cx| {
             let made = task.await;
+            // Every window's cards, read outside any of them being updated.
+            let _ = cx.update(|_, cx| refresh_worktrees(cx));
             let _ = this.update_in(cx, |this, window, cx| match made {
-                Ok(m) => {
-                    refresh_worktrees(cx);
-                    this.open_folder(m.path.clone(), window, cx);
-                    this.offer_setup(m.path, window, cx);
+                Ok(path) => {
+                    this.open_folder(path.clone(), window, cx);
+                    this.offer_setup(path, window, cx);
                 },
                 Err(e) => window.push_notification(format!("Could not make the worktree: {e}"), cx),
             });
@@ -1712,37 +1789,63 @@ impl MainWindow {
     /// they are, else after asking them (see `worktrees`).
     fn offer_setup(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         use crate::worktrees::{SETUP_FILE, Scripts, approve, approved, run_setup, scripts_of};
-        let Some((main, _)) = tern_fs::worktree::linked(&root) else { return };
-        let scripts = match scripts_of(&main) {
-            Ok(Some(scripts)) => scripts,
-            Ok(None) => return,
-            Err(e) => return window.push_notification(format!("The worktree's scripts are not run: {e}"), cx),
+        // Each repository's worktree in it: one for a repository's worktree,
+        // one a repository for a root worktree.
+        let targets: Vec<(String, PathBuf, PathBuf)> = match tern_fs::root_worktree::of(&root) {
+            Some(rw) => rw.repos.iter().map(|(rel, _)| (rel.display().to_string(), rw.root.join(rel), rw.path.join(rel))).collect(),
+            None => match tern_fs::worktree::linked(&root) {
+                Some((main, _)) => vec![(String::new(), main, root.clone())],
+                None => return,
+            },
         };
-        let run = move |scripts: Scripts, window: &mut Window, cx: &mut App| {
+        let mut asked: Vec<(String, Scripts, PathBuf)> = vec![];
+        for (label, main, path) in targets {
+            let scripts = match scripts_of(&main) {
+                Ok(Some(scripts)) => scripts,
+                Ok(None) => continue,
+                Err(e) => {
+                    window.push_notification(format!("The worktree's scripts are not run: {e}"), cx);
+                    continue;
+                },
+            };
+            if approved(&scripts) {
+                run_one(&scripts, &path, window, cx);
+            } else {
+                asked.push((label, scripts, path));
+            }
+        }
+        fn run_one(scripts: &Scripts, path: &Path, window: &mut Window, cx: &mut App) {
             if let Some(command) = &scripts.setup
-                && let Err(e) = run_setup(&root, command)
+                && let Err(e) = run_setup(path, command)
             {
                 window.push_notification(format!("Could not start the worktree's setup: {e}"), cx);
             }
-        };
-        if approved(&scripts) {
-            return run(scripts, window, cx);
         }
+        if asked.is_empty() {
+            return;
+        }
+        let described: Vec<String> =
+            asked.iter().map(|(label, s, _)| if label.is_empty() { s.describe() } else { format!("{label}:\n{}", s.describe()) }).collect();
+        let whose = if asked.len() == 1 { "the repository's" } else { "each repository's" };
         let detail = format!(
-            "{}\n\nFrom the repository's {SETUP_FILE}. Tern runs its setup in each new worktree as its service \"setup\", \
+            "{}\n\nFrom {whose} {SETUP_FILE}. Tern runs its setup in each new worktree as its service \"setup\", \
 and its archive in a worktree before removing it, from now on without asking, until that file changes. Run them only \
 if you trust what the repository runs.",
-            scripts.describe()
+            described.join("\n\n")
         );
-        let answer =
-            window.prompt(PromptLevel::Warning, "Run this repository's worktree scripts?", Some(&detail), &["Run", "Don't Run"], cx);
+        let title = if asked.len() == 1 { "Run this repository's worktree scripts?" } else { "Run these repositories' worktree scripts?" };
+        let answer = window.prompt(PromptLevel::Warning, title, Some(&detail), &["Run", "Don't Run"], cx);
         cx.spawn_in(window, async move |_, cx| {
             if answer.await != Ok(0) {
                 return;
             }
-            let _ = cx.update(|window, cx| match approve(&scripts) {
-                Ok(()) => run(scripts, window, cx),
-                Err(e) => window.push_notification(format!("Could not keep the approval: {e}"), cx),
+            let _ = cx.update(|window, cx| {
+                for (_, scripts, path) in &asked {
+                    match approve(scripts) {
+                        Ok(()) => run_one(scripts, path, window, cx),
+                        Err(e) => window.push_notification(format!("Could not keep the approval: {e}"), cx),
+                    }
+                }
             });
         })
         .detach();
@@ -1763,6 +1866,9 @@ if you trust what the repository runs.",
     /// Ask whether to remove worktree `root` (saying what that loses), then
     /// close its folder and remove it.
     fn ask_remove_worktree(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if tern_fs::root_worktree::of(&root).is_some() {
+            return self.ask_remove_root_worktree(root, window, cx);
+        }
         // What it has that removing loses, read away from the window.
         let found = cx.background_spawn({
             let root = root.clone();
@@ -1810,12 +1916,76 @@ if you trust what the repository runs.",
             });
             let force = !changes.is_empty();
             let removed = cx.background_spawn(async move { crate::worktrees::remove(&main, &w, force) }).await;
-            let _ = this.update_in(cx, |_, window, cx| {
-                refresh_worktrees(cx);
-                match removed {
-                    Ok(done) => window.push_notification(done, cx),
-                    Err(e) => window.push_notification(format!("Could not remove the worktree: {e}"), cx),
+            // Every window's cards, read outside any of them being updated.
+            let _ = cx.update(|_, cx| refresh_worktrees(cx));
+            let _ = this.update_in(cx, |_, window, cx| match removed {
+                Ok(done) => window.push_notification(done, cx),
+                Err(e) => window.push_notification(format!("Could not remove the worktree: {e}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    /// [`Self::ask_remove_worktree`] for root worktree `root`: what each of
+    /// its repositories loses, and its own files.
+    fn ask_remove_root_worktree(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let found = cx.background_spawn({
+            let root = root.clone();
+            async move {
+                let rw = tern_fs::root_worktree::of(&root).ok_or_else(|| format!("{} is no worktree any more", root.display()))?;
+                let changes = crate::worktrees::root_changes(&rw)?;
+                Ok::<_, String>((rw, changes))
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (rw, changes) = match found.await {
+                Ok(found) => found,
+                Err(e) => {
+                    let _ = this.update_in(cx, |_, window, cx| window.push_notification(e, cx));
+                    return;
+                },
+            };
+            let Ok(answer) = this.update_in(cx, |this, window, cx| {
+                let jobs: Vec<String> =
+                    this.slots.iter().filter(|s| s.ws.read(cx).root() == rw.path).flat_map(|s| s.ws.read(cx).running(cx)).collect();
+                let repos: Vec<String> = rw.repos.iter().map(|(p, _)| p.display().to_string()).collect();
+                let mut detail = vec![format!("Its folder is deleted, with the worktrees of {}.", repos.join(", "))];
+                if let Some(b) = rw.branch() {
+                    detail.push(format!("Branch {b} goes too where it is merged; else it is kept."));
                 }
+                if !changes.is_empty() {
+                    let shown: Vec<&str> = changes.iter().take(6).map(String::as_str).collect();
+                    let more = if changes.len() > 6 { format!(", and {} more", changes.len() - 6) } else { String::new() };
+                    detail.push(format!("Lost, not committed: {}{more}.", shown.join("; ")));
+                }
+                if !jobs.is_empty() {
+                    detail.push(format!("Still running there, ended: {}.", jobs.join(", ")));
+                }
+                window.prompt(
+                    PromptLevel::Warning,
+                    &format!("Remove worktree {}?", rw.name()),
+                    Some(&detail.join(" ")),
+                    &["Remove", "Cancel"],
+                    cx,
+                )
+            }) else {
+                return;
+            };
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some(ix) = this.slots.iter().position(|s| s.ws.read(cx).root() == rw.path) {
+                    this.close(ix, window, cx);
+                }
+            });
+            let force = !changes.is_empty();
+            let removed = cx.background_spawn(async move { crate::worktrees::remove_root(&rw, force) }).await;
+            // Every window's cards, read outside any of them being updated.
+            let _ = cx.update(|_, cx| refresh_worktrees(cx));
+            let _ = this.update_in(cx, |_, window, cx| match removed {
+                Ok(done) => window.push_notification(done, cx),
+                Err(e) => window.push_notification(format!("Could not remove the worktree: {e}"), cx),
             });
         })
         .detach();

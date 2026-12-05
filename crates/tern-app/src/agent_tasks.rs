@@ -487,12 +487,12 @@ fn home(request: &Value, cx: &mut App) -> Option<(AnyWindowHandle, Entity<Worksp
         // another folder's workspace.
         let folder = folder?;
         let folder = dunce::canonicalize(&folder).unwrap_or(folder);
-        let (main, _) = tern_fs::worktree::linked(&folder)?;
+        let (main, _) = tern_fs::root_worktree::owner(&folder)?;
         let main = dunce::canonicalize(&main).unwrap_or(main);
         let ok = match &mine {
             Some((_, ws)) => {
                 related(ws.read(cx).root(), &main)
-                    || tern_fs::worktree::linked(ws.read(cx).root()).is_some_and(|(m, _)| dunce::canonicalize(&m).unwrap_or(m) == main)
+                    || tern_fs::root_worktree::owner(ws.read(cx).root()).is_some_and(|(m, _)| dunce::canonicalize(&m).unwrap_or(m) == main)
             },
             None => by_of(request).is_none() && all.iter().any(|(_, ws)| ws.read(cx).root() == main),
         };
@@ -512,7 +512,7 @@ fn home(request: &Value, cx: &mut App) -> Option<(AnyWindowHandle, Entity<Worksp
 pub fn asker_repo(by: u64, cx: &mut App) -> Option<PathBuf> {
     let (_, ws) = main_window::workspaces(cx).into_iter().find(|(_, ws)| ws.read(cx).mux_ids(cx).contains(&Some(by)))?;
     let root = ws.read(cx).root().to_owned();
-    let main = tern_fs::worktree::linked(&root).map_or(root, |(m, _)| m);
+    let main = tern_fs::root_worktree::owner(&root).map_or(root, |(m, _)| m);
     Some(dunce::canonicalize(&main).unwrap_or(main))
 }
 

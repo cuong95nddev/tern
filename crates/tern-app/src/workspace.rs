@@ -457,11 +457,17 @@ pub struct Workspace {
     /// so nothing reads, watches or indexes `root`, and only its center shows.
     floating: bool,
     /// When the folder is a git worktree: its repository's main checkout
-    /// and the branch it has checked out (kept up as git changes).
+    /// and the branch it has checked out (kept up as git changes); for a
+    /// root worktree (`tern_fs::root_worktree`), its root.
     worktree: Option<(PathBuf, Option<String>)>,
-    /// When the folder is a repository's main checkout: the worktrees Tern
-    /// made of it (in its `.worktrees`), each with its branch, open or not.
-    tern_worktrees: Vec<(PathBuf, Option<String>)>,
+    /// When the folder is a root worktree: its repositories, relative to it.
+    worktree_repos: Vec<PathBuf>,
+    /// When the folder is a root (no repository, repositories below it):
+    /// those repositories, relative to it.
+    repos_below: Vec<PathBuf>,
+    /// When the folder is a repository's main checkout, or a root: the
+    /// worktrees Tern made of it (in its `.worktrees`), open or not.
+    tern_worktrees: Vec<KnownWorktree>,
     /// Definitions in the workspace's files, for go to definition in file tabs.
     symbols: Arc<crate::symbols::Index>,
     /// The language servers of file tabs.
@@ -778,7 +784,7 @@ impl Workspace {
                 // A checkout in a worktree changes the branch it shows.
                 if !batch.git_repos.is_empty() || batch.rescan {
                     if this.worktree.is_some() {
-                        this.worktree = tern_fs::worktree::linked(&this.root);
+                        this.read_worktree();
                     } else {
                         this.tern_worktrees = tern_worktrees_of(&this.root);
                     }
@@ -863,7 +869,9 @@ impl Workspace {
         });
         let mut this = Self {
             floating,
-            worktree: if project { tern_fs::worktree::linked(&root) } else { None },
+            worktree: None,
+            worktree_repos: vec![],
+            repos_below: vec![],
             tern_worktrees: if project { tern_worktrees_of(&root) } else { vec![] },
             symbols: if project { crate::symbols::Index::new(root.clone()) } else { crate::symbols::Index::inert(root.clone()) },
             lsp,
@@ -993,6 +1001,12 @@ impl Workspace {
                 && let Some(&g) = saved.tab_groups.get(i).copied().flatten().and_then(|g| groups.get(g))
             {
                 this.tab_group.insert(this.tabs[before].entity_id(), g);
+            }
+        }
+        if project {
+            this.read_worktree();
+            if this.worktree.is_none() {
+                this.repos_below = repos_below(&this.root);
             }
         }
         this.regroup();
@@ -5960,35 +5974,89 @@ impl Workspace {
         self.worktree.as_ref().map(|(main, branch)| (main.as_path(), branch.as_deref()))
     }
 
-    /// When the folder is a repository's main checkout: the worktrees Tern
-    /// made of it, each with its branch, by folder name.
-    pub fn tern_worktrees(&self) -> &[(PathBuf, Option<String>)] {
+    /// When the folder is a repository's main checkout, or a root: the
+    /// worktrees Tern made of it, by folder name.
+    pub fn tern_worktrees(&self) -> &[KnownWorktree] {
         &self.tern_worktrees
+    }
+
+    /// When the folder is a root worktree: its repositories.
+    pub fn worktree_repos(&self) -> &[PathBuf] {
+        &self.worktree_repos
+    }
+
+    /// When the folder is a root: its repositories.
+    pub fn repos_below(&self) -> &[PathBuf] {
+        &self.repos_below
+    }
+
+    /// Read what the folder is a worktree of, and of what repositories.
+    fn read_worktree(&mut self) {
+        match tern_fs::root_worktree::of(&self.root) {
+            Some(rw) => {
+                self.worktree = Some((rw.root.clone(), rw.branch().map(str::to_owned)));
+                self.worktree_repos = rw.repos.into_iter().map(|(p, _)| p).collect();
+            },
+            None => {
+                self.worktree = tern_fs::worktree::linked(&self.root);
+                self.worktree_repos.clear();
+            },
+        }
     }
 
     /// Read [`Self::tern_worktrees`] again (one was made or removed).
     pub fn refresh_worktrees(&mut self, cx: &mut Context<Self>) {
         if self.worktree.is_none() {
             self.tern_worktrees = tern_worktrees_of(&self.root);
+            self.repos_below = repos_below(&self.root);
+            cx.notify();
+        } else {
+            self.read_worktree();
             cx.notify();
         }
     }
 }
 
-/// The worktrees in `root`'s `.worktrees` that git says are `root`'s, with
-/// their branches, by folder name: a few small files read, no git run.
-fn tern_worktrees_of(root: &Path) -> Vec<(PathBuf, Option<String>)> {
+/// A worktree Tern made of a repository or a root, open or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownWorktree {
+    pub path: PathBuf,
+    pub branch: Option<String>,
+    /// For a root worktree: its repositories.
+    pub repos: Vec<PathBuf>,
+}
+
+/// The repositories of `root` when it is a root (see
+/// `tern_fs::root_worktree`).
+fn repos_below(root: &Path) -> Vec<PathBuf> {
+    if tern_fs::root_worktree::is_root(root) { tern_fs::root_worktree::repos_of(root) } else { vec![] }
+}
+
+/// The worktrees in `root`'s `.worktrees` that git says are `root`'s, or
+/// the root worktrees of `root` when it is a root, by folder name: a few
+/// small files read, no git run.
+fn tern_worktrees_of(root: &Path) -> Vec<KnownWorktree> {
     let Ok(dir) = std::fs::read_dir(root.join(tern_fs::worktree::DIR)) else { return vec![] };
-    let mut out: Vec<(PathBuf, Option<String>)> = dir
+    let mut out: Vec<KnownWorktree> = dir
         .flatten()
         .map(|e| e.path())
         .filter_map(|p| {
             let (main, branch) = tern_fs::worktree::linked(&p)?;
             let same = |a: &Path, b: &Path| dunce::canonicalize(a).ok() == dunce::canonicalize(b).ok();
-            same(&main, root).then_some((dunce::canonicalize(&p).unwrap_or(p), branch))
+            same(&main, root).then_some(KnownWorktree { path: dunce::canonicalize(&p).unwrap_or(p), branch, repos: vec![] })
         })
         .collect();
-    out.sort();
+    if out.is_empty() && tern_fs::root_worktree::is_root(root) {
+        out = tern_fs::root_worktree::list(root)
+            .into_iter()
+            .map(|rw| KnownWorktree {
+                branch: rw.branch().map(str::to_owned),
+                repos: rw.repos.into_iter().map(|(p, _)| p).collect(),
+                path: rw.path,
+            })
+            .collect();
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
     out
 }
 

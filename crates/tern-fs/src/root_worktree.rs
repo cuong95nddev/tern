@@ -145,6 +145,13 @@ pub fn find_root(cwd: &Path) -> Option<(PathBuf, Option<RootWorktree>)> {
     is_root(&cwd).then_some((cwd, None))
 }
 
+/// When `dir` is a worktree, Tern's or not: what it is a worktree of (a
+/// repository's main checkout, or a root for a root worktree) and the
+/// branch it has checked out.
+pub fn owner(dir: &Path) -> Option<(PathBuf, Option<String>)> {
+    worktree::linked(dir).or_else(|| of(dir).map(|rw| (rw.root.clone(), rw.branch().map(str::to_owned))))
+}
+
 /// The root worktrees of `root`, by name.
 pub fn list(root: &Path) -> Vec<RootWorktree> {
     sorted_dir(&root.join(DIR)).iter().filter_map(|e| of(&e.path())).collect()

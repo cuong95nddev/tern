@@ -33,7 +33,7 @@ fn closable(path: &Path, request: &Value, cx: &mut App) -> bool {
         None => None,
     };
     let main = if path.exists() {
-        match tern_fs::worktree::linked(path) {
+        match tern_fs::root_worktree::owner(path) {
             Some((main, _)) => dunce::canonicalize(&main).unwrap_or(main),
             None => return false,
         }
