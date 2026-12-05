@@ -1162,8 +1162,7 @@ impl MainWindow {
                     .var("floating", true)
                     .var("name", "Floating")
                     .var("active", shown_here)
-                    .var("open", open)
-                    .var("toggle", true);
+                    .var("open", open);
                 entries.push(Entry::Floating);
                 items.push(status_vars(row, &tabs, "needs", cx).at(entries.len() - 1));
                 if open {
@@ -1211,8 +1210,7 @@ impl MainWindow {
                 .var("open", open)
                 .var("buttons", true)
                 .var("close_key", close_key.clone())
-                .var("new_worktree", own && members.len() + unopened > 0)
-                .var("toggle", !all.is_empty());
+                .var("new_worktree", own && members.len() + unopened > 0);
             // A worktree whose repository isn't open here.
             if ws.worktree().is_some() {
                 folder = folder.var("worktree", true);
