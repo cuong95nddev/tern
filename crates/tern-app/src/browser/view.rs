@@ -3,6 +3,7 @@
 //! page's native view.
 
 use super::*;
+#[cfg(any(target_os = "macos", windows))]
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -31,6 +32,7 @@ pub enum BrowserEvent {
     /// Its title or address changed: the tab bar redraws.
     Changed,
     /// The page asked for `.0` in a new window: a new tab.
+    #[cfg(any(target_os = "macos", windows))]
     OpenTab(String),
     /// The page opened a popup, linked to it: a new tab that takes it.
     #[cfg(target_os = "macos")]
@@ -39,6 +41,7 @@ pub enum BrowserEvent {
     #[cfg(target_os = "macos")]
     Pressed,
     /// The page's script closed it.
+    #[cfg(any(target_os = "macos", windows))]
     Close,
 }
 
@@ -51,6 +54,7 @@ pub struct BrowserView {
     loading: bool,
     /// Loads started, so a check for a load that failed is about the load
     /// it was started for.
+    #[cfg(any(target_os = "macos", windows))]
     loads: u64,
     /// The page could not be made, or its address not reached: shown in
     /// its place, with Retry.
@@ -62,6 +66,7 @@ pub struct BrowserView {
     shown: bool,
     zoom: usize,
     /// The page reports light or dark as Tern's theme is.
+    #[cfg(any(target_os = "macos", windows))]
     light: Option<bool>,
     address: Entity<InputState>,
     focus: FocusHandle,
@@ -184,12 +189,14 @@ impl BrowserView {
             url,
             title: String::new(),
             loading: false,
+            #[cfg(any(target_os = "macos", windows))]
             loads: 0,
             error: None,
             #[cfg(any(target_os = "macos", windows))]
             inbox: None,
             shown: false,
             zoom: ZOOMS.iter().position(|z| *z == 1.).unwrap_or_default(),
+            #[cfg(any(target_os = "macos", windows))]
             light: None,
             address,
             focus,
@@ -322,6 +329,7 @@ impl BrowserView {
 
     /// Shows `url` as the page's address; the field keeps what is typed in
     /// it while it has focus.
+    #[cfg(any(target_os = "macos", windows))]
     fn set_url(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
         if url.is_empty() || url == self.url {
             return;
@@ -379,6 +387,8 @@ impl BrowserView {
             },
             None => self.build(window, cx),
         }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        self.build(window, cx);
         cx.emit(BrowserEvent::Changed);
         cx.notify();
     }
@@ -398,10 +408,9 @@ impl BrowserView {
     /// Shows the page while the tab shows without an error in its place,
     /// else hides it: a page not laid out must not take clicks.
     fn sync_page(&mut self, cx: &App) {
-        let shown = self.shown && self.error.is_none();
         #[cfg(any(target_os = "macos", windows))]
         if let Some(page) = &self.page {
-            if shown {
+            if self.shown && self.error.is_none() {
                 page.show();
                 let light = !cx.theme().mode.is_dark();
                 if self.light != Some(light) {
@@ -450,11 +459,11 @@ impl BrowserView {
     }
 
     fn reload(&mut self, _: &Reload, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(any(target_os = "macos", windows))]
         if self.error.is_some() {
             self.retry(window, cx);
             return;
         }
+        #[cfg(any(target_os = "macos", windows))]
         if let Some(page) = &self.page {
             if self.loading {
                 self.script("window.stop()");

@@ -28,6 +28,8 @@ use gpui_kit::*;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
+/// What a page's native calls give (no page is made on Linux).
+#[cfg(any(target_os = "macos", windows))]
 pub type Result<T> = std::result::Result<T, String>;
 
 /// Open `.0` in a browser tab of the workspace the action reaches, or in

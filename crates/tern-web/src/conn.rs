@@ -204,40 +204,17 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
 
-    /// A self-signed certificate for `localhost` and its key, as PEM, made
-    /// by `openssl`; `None` where there is none.
-    fn self_signed() -> Option<Vec<u8>> {
-        let dir = tempfile::tempdir().ok()?;
-        let (key, cert) = (dir.path().join("k.pem"), dir.path().join("c.pem"));
-        let ok = std::process::Command::new("openssl")
-            .args(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1"])
-            .args([
-                "-subj",
-                "/CN=localhost",
-                "-addext",
-                "subjectAltName=DNS:localhost",
-                "-addext",
-                "basicConstraints=critical,CA:FALSE",
-                "-keyout",
-            ])
-            .arg(&key)
-            .arg("-out")
-            .arg(&cert)
-            .stderr(std::process::Stdio::null())
-            .status()
-            .ok()?
-            .success();
-        if !ok {
-            return None;
-        }
-        let mut pem = std::fs::read(cert).ok()?;
-        pem.extend(std::fs::read(key).ok()?);
-        Some(pem)
+    /// A self-signed certificate for `localhost` and its key, as PEM. Made
+    /// here, not by `openssl`: LibreSSL and OpenSSL write different keys and
+    /// extensions, which rustls reads differently.
+    fn self_signed() -> Vec<u8> {
+        let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        format!("{}{}", made.cert.pem(), made.signing_key.serialize_pem()).into_bytes()
     }
 
     #[test]
     fn tls_and_plain_share_a_port() {
-        let Some(pem) = self_signed() else { return eprintln!("no openssl: skipped") };
+        let pem = self_signed();
         let config = server_config(&pem).unwrap();
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = l.local_addr().unwrap().port();

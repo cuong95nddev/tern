@@ -580,7 +580,9 @@ mod tests {
         assert_eq!(super::start_line(&codex, "--search"), "codex --search {tern-settings}");
         let args = |a: &str, m, e| super::model_args(&tern_agent::AgentId::new(a), m, e);
         assert_eq!(args("claude", Some("opus"), Some("high")), "--model opus --effort high");
-        assert_eq!(args("codex", None, Some("low")), "-c model_reasoning_effort=low");
+        // PowerShell takes no `=` unquoted (see `shell_word_for`).
+        let effort = if cfg!(windows) { "-c 'model_reasoning_effort=low'" } else { "-c model_reasoning_effort=low" };
+        assert_eq!(args("codex", None, Some("low")), effort);
         assert_eq!(args("gemini", Some("x"), None), "");
     }
 

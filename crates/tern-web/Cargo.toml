@@ -25,4 +25,5 @@ tern-term = { version = "0.1.0", path = "../tern-term" }
 windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
 
 [dev-dependencies]
+rcgen = { version = "0.14.12", default-features = false, features = ["ring", "pem"] }
 tempfile = "3.27.0"

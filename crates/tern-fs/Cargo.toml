@@ -4,6 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 
 [dependencies]
+dunce = "1"
 ignore = "0.4.33"
 log = "0.4.34"
 notify = "8.2.0"
@@ -17,5 +18,4 @@ objc2-foundation = "0.3.2"
 trash = "5"
 
 [dev-dependencies]
-dunce = "1"
 tempfile = "3.27.0"

@@ -297,9 +297,13 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         make_private(&dir).unwrap();
         let sddl = Descriptor::of_path(&dir, DACL_SECURITY_INFORMATION).unwrap().to_sddl(DACL_SECURITY_INFORMATION).unwrap();
+        // The account as SDDL writes it: a well-known one by its alias
+        // (the built-in Administrator, as on CI, is `LA`).
         let sid = Identity::current().unwrap().sid_string().unwrap();
+        let written = Descriptor::parse(&format!("D:(A;;FA;;;{sid})")).unwrap().to_sddl(DACL_SECURITY_INFORMATION).unwrap();
+        let account = written.trim_end_matches(')').rsplit(';').next().unwrap().to_owned();
         assert!(sddl.starts_with("D:P"), "{sddl}");
-        assert!(sddl.contains(";;;SY)") && sddl.contains(&format!(";;;{sid})")), "{sddl}");
+        assert!(sddl.contains(";;;SY)") && sddl.contains(&format!(";;;{account})")), "{sddl} ({sid} is {account})");
         assert_eq!(sddl.matches('(').count(), 2, "{sddl}");
         // What it holds inherits that.
         std::fs::write(dir.join("f"), "").unwrap();

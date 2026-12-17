@@ -43,8 +43,11 @@ impl RootWorktree {
     }
 }
 
+/// `p` with its links resolved. On Windows as git writes paths (`C:\…`),
+/// not in the `\\?\` form `std::fs::canonicalize` gives, which no path git
+/// reports would equal.
 fn real(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    dunce::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 /// A folder entry worth looking into for repositories: a real folder (no

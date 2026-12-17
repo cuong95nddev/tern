@@ -33,7 +33,8 @@ after it. Tern's browser tabs put the page's WKWebView beneath GPUI's view
 around the page, as herdr-gpui does, would need every template's cooperation.
 The renderers draw holes with the quad shaders and blending off (Metal); the
 DirectX renderer skips them, as a page there is a child window above the
-surface. Test: `browser::tests::holes_batch_in_paint_order` in tern-app.
+surface, and so does the wgpu renderer (Linux), where no page is put beneath
+it. Test: `browser::tests::holes_batch_in_paint_order` in tern-app.
 
 ## gpui-pre-apple 0.3.9 and gpui-pre-windows 0.3.9
 
@@ -47,6 +48,13 @@ few half-transparent backgrounds over each other came out fully opaque: a
 panel at 30% over the window at 30% over the workspace at 30% was solid. The
 destination's alpha now goes by `OneMinusSourceAlpha`, the usual "over", as
 the wgpu renderer (Linux) already does with `PREMULTIPLIED_ALPHA_BLENDING`.
+
+## gpui-pre-wgpu 0.3.9
+
+Left out: `Cargo.lock`.
+
+`src/wgpu_renderer.rs`: the draw loop matches every `PrimitiveBatch`, so the
+`Holes` batch `gpui-pre` gains here (see above) needs an arm; it draws nothing.
 
 ## gpui-pre-macos 0.3.9
 

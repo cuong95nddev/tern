@@ -6785,6 +6785,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         use crate::browser::BrowserEvent;
+        // No page is made on Linux: a tab only changes there.
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let _ = (view, window);
         match ev {
             BrowserEvent::Changed => cx.notify(),
             #[cfg(target_os = "macos")]
@@ -6794,6 +6797,7 @@ impl Workspace {
                     self.focus_pane(pane, window, cx);
                 }
             },
+            #[cfg(any(target_os = "macos", windows))]
             BrowserEvent::OpenTab(url) => self.add_browser(url.clone(), window, cx),
             #[cfg(target_os = "macos")]
             BrowserEvent::Popup(popup) => {
@@ -6802,6 +6806,7 @@ impl Workspace {
                     self.push_browser(view, window, cx);
                 }
             },
+            #[cfg(any(target_os = "macos", windows))]
             BrowserEvent::Close => {
                 if let Some(ix) = self.tabs.iter().position(|t| t.entity_id() == view.entity_id()) {
                     self.close_tab(ix, window, cx);
