@@ -218,6 +218,12 @@ impl Folder<'_> {
     /// Fold in one frame. Returns the reply a control request needs when
     /// the chat doesn't answer it itself (one it doesn't handle).
     pub(crate) fn apply(&mut self, v: &Value) -> Option<Value> {
+        // A long command's heartbeat (every 30 s): its `parent_tool_use_id`
+        // names the command's own call, not a subagent's. It tells nothing
+        // the call's line doesn't.
+        if v.get("type").and_then(Value::as_str) == Some("tool_progress") {
+            return None;
+        }
         // A subagent's own messages go to its conversation.
         if let Some(parent) = v.get("parent_tool_use_id").and_then(Value::as_str) {
             if !self.f.child {
@@ -1463,6 +1469,21 @@ mod tests {
         assert_eq!((title.as_str(), text.as_str()), ("Thinking, redacted", "Hi"));
         assert!(body.contains("redacted_thinking"));
         assert!(frame.contains("some_future_frame"));
+    }
+
+    #[test]
+    fn a_long_commands_heartbeat_is_no_subagent() {
+        let mut t = Transcript::default();
+        feed(
+            &mut t,
+            &[
+                json!({"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"sleep 40"}}]}}),
+                // As Claude Code 2.x sends it, 30 s into a foreground command.
+                json!({"type":"tool_progress","tool_use_id":"tu1-heartbeat-0","tool_name":"Bash","parent_tool_use_id":"tu1","elapsed_time_seconds":30,"heartbeat":true,"description":"Sleep 40 seconds"}),
+            ],
+        );
+        assert!(t.agents.is_empty(), "{:?}", t.agents);
+        let [Entry::Tool(_)] = &t.entries[..] else { panic!("{:?}", t.entries) };
     }
 
     #[test]

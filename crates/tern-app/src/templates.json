@@ -6293,7 +6293,7 @@
         "children": [
           { "when": "background_commands_only", "icon": "square-terminal", "element": "chat.tool.icon" },
           { "when": "!background_commands_only", "icon": "circle-dashed", "element": "chat.tool.icon" },
-          { "shrink": 0, "text": "{background_title}" },
+          { "shrink": 1, "truncate": true, "text": "{background_title}" },
           { "when": "background_detail", "grow": 1, "shrink": 1, "truncate": true, "element": "chat.run.latest", "text": "{background_detail}" },
           { "when": "!background_detail", "grow": 1 },
           { "when": "background_elapsed", "shrink": 0, "text": "{background_elapsed}" },
