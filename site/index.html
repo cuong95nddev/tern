@@ -165,188 +165,188 @@
   .also a:hover { color: var(--ink); }
   .also a + a::before { content: "·"; color: var(--faint); margin: 0 8px; }
   .also a[hidden] { display: none; }
+  .also a[hidden] + a::before { content: none; }
 
-  /* window mock, laid out as the app: title bar, agents over the explorer
-     on the left, a Claude tab with the usage and system rows under it,
-     Changes (with commit) and Services on the right */
-  .shot { padding: 16px 0 96px; }
+  /* window mock: the app as it draws at the default text size, with the
+     Dark and Light themes' own colors and the templates' own sizes (see
+     crates/tern-app/src/themes/default.json and reference/elements.md):
+     the threads of every project on the left under the merged title bar,
+     the chat of the thread shown with its composer, the project's details
+     card over the chat's top right */
   .win {
-    border: 1px solid var(--line); border-radius: 12px; overflow: hidden;
-    background: var(--win);
+    --side: #232323; --main: #212121; --fg: #ececec; --fg90: rgba(236,236,236,.9); --fg80: rgba(236,236,236,.8);
+    --mut: #8f8f8f; --border: #303030; --muted: #2f2f2f; --sel: #373737; --pop: #2a2a2a; --input: #3d3d3d;
+    --l8: rgba(255,255,255,.08); --l10: rgba(255,255,255,.1); --l5: rgba(255,255,255,.05);
+    --info: #3b82f6; --warn: #e5a54b; --ok: #40c977; --danger: #ff6b6b; --agent: #d97757; --dot: #3a3a3a;
+  }
+  :root[data-shown="light"] .win {
+    --side: #f9f9f9; --main: #ffffff; --fg: #0d0d0d; --fg90: rgba(13,13,13,.9); --fg80: rgba(13,13,13,.8);
+    --mut: #8f8f8f; --border: #e8e8e8; --muted: #f2f2f2; --sel: #ebebeb; --pop: #ffffff; --input: #dedede;
+    --l8: rgba(0,0,0,.08); --l10: rgba(0,0,0,.1); --l5: rgba(0,0,0,.05);
+    --info: #2563eb; --warn: #c27a0e; --ok: #1f9d55; --danger: #e5484d; --agent: #c15f3c; --dot: #dcdcdc;
+  }
+  :root .win[data-look="sepia"] {
+    --side: #1f1812; --main: #1b150f; --fg: #f3e5cf; --fg90: rgba(243,229,207,.9); --fg80: rgba(243,229,207,.8);
+    --mut: #a08a6c; --border: #3e3226; --muted: #352a1e; --sel: #3a2e21; --pop: #2a2117; --input: #4a3b2c;
+    --l8: rgba(243,229,207,.08); --l10: rgba(243,229,207,.1); --l5: rgba(243,229,207,.05);
+    --info: #f0a050; --warn: #f2c35b; --ok: #b6cf7a; --agent: #ee7d45; --dot: #4a3b2c;
+  }
+  :root .win[data-look][data-fix] { --mut: #cdb592; }
+  .shot { position: relative; left: 50%; width: min(1392px, calc(100vw - 48px)); transform: translateX(-50%); padding: 16px 0 96px; }
+  .win {
+    position: relative; overflow: hidden;
+    border: 1px solid var(--border); border-radius: 12px;
+    background: var(--main); color: var(--fg);
     box-shadow: 0 40px 120px -40px var(--glow);
-    font: 400 13px/1.5 var(--sans);
-    text-align: left;
+    font: 400 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; text-align: left;
   }
-  .ic { display: inline-flex; flex: none; width: 15px; height: 15px; }
-  .ic svg { width: 100%; height: 100%; }
-  .titlebar { display: flex; align-items: center; gap: 14px; height: 38px; padding: 0 12px; color: var(--dim); }
-  .lights { display: flex; gap: 8px; }
-  .lights b { width: 12px; height: 12px; border-radius: 50%; background: var(--light-dot); }
-  .titlebar .title { flex: 1; color: var(--dim); }
-  .tb-btns { display: flex; gap: 2px; }
-  .tb-btns .ic { width: 24px; height: 22px; padding: 4px 5px; border-radius: 5px; }
-  .tb-btns .ic.on { background: var(--raise); color: var(--ink); }
-  .body { display: grid; grid-template-columns: 260px minmax(0,1fr) 290px; height: 540px; }
-  .head { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 12px; font-size: 12.5px; color: var(--dim); }
-  .head .t { flex: 1; }
-  .head .t b { color: var(--ink); font-weight: 600; font-size: 15px; }
-  .head .n { color: var(--faint); margin-left: 6px; }
-  .head .ic { width: 13px; height: 13px; }
-
-  .left { display: flex; flex-direction: column; min-height: 0; }
-  .alist { list-style: none; margin: 0; padding: 4px 6px; display: flex; flex-direction: column; gap: 1px; }
-  .alist li { display: flex; align-items: center; gap: 6px; min-height: 28px; padding: 0 8px 0 6px; border-radius: 6px; white-space: nowrap; }
-  .alist li.folder { margin-top: 6px; color: var(--ink); }
-  .alist li.folder:first-child { margin-top: 0; }
-  .alist li.two { flex-wrap: wrap; padding: 4px 8px 5px 6px; row-gap: 0; }
-  .alist li.on { background: var(--raise); }
-  .alist .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .alist .folder .name { flex: 0 1 auto; }
-  .alist .fill { flex: 1; }
-  .alist .sub { flex-basis: 100%; padding-left: 21px; font-size: 12px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; line-height: 1.45; }
-  .ic.muted { color: var(--dim); }
-  .ic.agent { color: var(--agent); }
-  .dot { width: 6px; height: 6px; border-radius: 50%; flex: none; }
-  .status { display: inline-flex; align-items: center; gap: 4px; flex: none; font-size: 12px; color: var(--faint); }
-  .status .ic { width: 12px; height: 12px; }
-  .Working { color: var(--working); } .dot.Working { background: var(--working); }
-  .Blocked { color: var(--blocked); } .dot.Blocked { background: var(--blocked); }
-  .Done { color: var(--done); }
-  .spin { animation: spin 3s linear infinite; }
-  @keyframes spin { to { transform: rotate(360deg); } }
-  .left .explorer { margin-top: auto; border-top: 1px solid var(--line); }
-
-  .tree { padding: 0 0 8px; }
-  .tree div { display: flex; align-items: center; gap: 6px; height: 24px; padding: 0 12px; white-space: nowrap; color: var(--ink); }
-  .tree .ic { width: 14px; height: 14px; color: var(--dim); }
-  .tree .chev { width: 10px; height: 10px; }
-  .tree .in { padding-left: 28px; }
-  .tree .sel { border-radius: 6px; margin: 0 6px; padding-left: 22px; }
-  .tree .mod { color: var(--blocked); }
-
-  .main { display: flex; flex-direction: column; min-width: 0; }
-  .tabs { display: flex; align-items: center; height: 34px; padding: 0 6px; font-size: 13px; white-space: nowrap; color: var(--dim); gap: 2px; }
-  .tabs > span { display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: 6px; }
-  .tabs > span.on { color: var(--ink); background: var(--raise); }
-  .tabs .x { width: 10px; height: 10px; color: var(--faint); }
-  .tabs .fill { flex: 1; padding: 0; }
-  .tabs .tools { gap: 10px; }
-  .tabs .ic { width: 13px; height: 13px; }
-  .term { flex: 1; background: var(--bg); padding: 14px 18px; color: var(--term-text); overflow: hidden; font: 400 12.5px/1.6 var(--mono); border-radius: 8px 8px 0 0; }
-  .term p { margin: 0; white-space: pre-wrap; }
-  .term .p, .term .mut { color: var(--faint); }
-  .term .you { color: var(--ink); background: var(--raise); margin: 0 -6px; padding: 0 6px; }
-  .term .tool { color: var(--ink); font-weight: 500; }
-  .term .ok { color: var(--add); }
-  .term .lnk { color: var(--working); }
-  .term .gap { height: 12px; }
-  .term .line { border-top: 1px solid var(--line); margin: 10px 0 6px; }
-  .term .model { color: var(--working); }
-  .cursor { display: inline-block; width: 8px; height: 15px; background: var(--ink); vertical-align: -2px; animation: blink 1.1s steps(1) infinite; }
-  @keyframes blink { 50% { opacity: 0; } }
-  .bars { background: var(--bg); padding: 4px 18px 10px; font-size: 12.5px; color: var(--faint); display: flex; flex-direction: column; gap: 6px; }
-  .bar { display: flex; align-items: center; gap: 8px; white-space: nowrap; overflow: hidden; }
-  .bar b { color: var(--ink); font-weight: 500; }
-  .bar .ic { width: 13px; height: 13px; }
-  .meter { display: inline-block; width: 18px; height: 5px; border-radius: 3px; background: var(--raise); overflow: hidden; vertical-align: 1px; }
-  .meter i { display: block; height: 100%; background: var(--working); border-radius: 3px; }
-  .meter.hot i { background: var(--blocked); }
-  .ring { width: 12px; height: 12px; border-radius: 50%; background: conic-gradient(var(--working) 0 22%, var(--raise) 22% 100%); -webkit-mask: radial-gradient(circle, transparent 3px, #000 3.5px); mask: radial-gradient(circle, transparent 3px, #000 3.5px); }
-
-  /* the demo: an agent restyles Tern from its config files; the mock
-     takes the theme it sets */
-  .term { display: flex; flex-direction: column; min-height: 0; }
-  .main, .left, .right { min-height: 0; overflow: hidden; }
-  .term .log { flex: 1; min-height: 0; overflow: hidden; }
-  .term.playing .s:not(.shown) { display: none; }
-  .tree .sel { background: var(--raise); }
-  .win[data-look][data-fix] { --dim: #d8c4a4; --faint: #b29c7e; }
-  .win { position: relative; }
-  .hit { background: var(--raise); color: var(--ink); border-radius: 4px; }
-  /* the capture: the window dims around a growing selection, a box marks
-     the row, then the tray takes it with a prompt */
-  .capture { position: absolute; inset: 0; z-index: 3; pointer-events: none; opacity: 0; transition: opacity .15s; }
-  .capture.on { opacity: 1; }
-  .sel-rect { position: absolute; border: 1px solid #fff; box-shadow: 0 0 0 3000px rgba(0,0,0,.5); transition: width .45s ease-out, height .45s ease-out; }
-  .sel-rect span { position: absolute; left: -1px; top: -22px; font: 500 11px var(--mono); color: #fff; background: rgba(0,0,0,.7); padding: 1px 6px; border-radius: 4px; white-space: nowrap; }
-  .mark-box { position: absolute; border: 2px solid #ff5a4f; border-radius: 3px; opacity: 0; transform: scale(.7); transition: opacity .15s, transform .25s ease-out; }
-  .mark-box.on { opacity: 1; transform: none; }
-  .tray { position: absolute; z-index: 4; left: 50%; bottom: 78px; width: 360px; padding: 6px 8px 8px; transform: translate(-50%, 10px); opacity: 0; pointer-events: none;
-    background: var(--win); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 24px 60px -16px rgba(0,0,0,.7);
-    transition: opacity .2s, transform .2s; }
-  .tray.on { opacity: 1; transform: translate(-50%, 0); }
-  .fhead { display: flex; align-items: center; gap: 2px; height: 28px; padding: 0 0 0 4px; color: var(--dim); font-size: 12px; }
-  .fhead .t { flex: 1; color: var(--ink); }
-  .fhead .ic { width: 22px; height: 22px; padding: 5px; }
-  .fhead .sep { width: 1px; height: 14px; background: var(--line); margin: 0 3px; }
-  .thumbs { display: flex; gap: 4px; margin: 4px 0 6px; }
-  .thumb { position: relative; width: 84px; height: 54px; border-radius: 6px; border: 1px solid var(--line); overflow: hidden;
-    background: repeating-linear-gradient(180deg, transparent 0 8px, var(--raise) 8px 9px), var(--bg); }
-  .thumb i { position: absolute; left: 12%; top: 44%; width: 62%; height: 20%; border: 1.5px solid #ff5a4f; border-radius: 2px; }
-  .thumb b { position: absolute; top: 2px; right: 2px; width: 14px; height: 14px; border-radius: 4px; background: var(--raise); color: var(--dim); font: 600 9px/14px var(--sans); text-align: center; }
-  .send-row { display: flex; align-items: center; gap: 6px; }
-  .prompt { flex: 1; min-width: 0; height: 28px; border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; color: var(--ink); white-space: nowrap; overflow: hidden; font-size: 12.5px; }
-  .prompt .cursor { width: 1.5px; height: 14px; vertical-align: -3px; }
-  .send { display: inline-flex; align-items: center; gap: 6px; flex: none; background: var(--ink); color: var(--on-ink); font-weight: 600; border-radius: 6px; padding: 4px 10px; transition: transform .1s; }
-  .send.press { transform: scale(.92); }
-  .send .ic { width: 13px; height: 13px; }
-  .term .s { transition: opacity .15s; }
-  .status .st-work, .status.Working .st-done { display: none; }
-  .status.Working .st-work { display: inline-flex; }
   .win, .win * { transition: background-color .5s, color .5s, border-color .5s; }
-  .win[data-look="sepia"] {
-    --win: #231b13; --bg: #1b150f; --raise: #352a1e; --line: #3e3226;
-    --ink: #f3e5cf; --dim: #bba486; --faint: #8c785f; --term-text: #e4d3b6;
-    --working: #f0a050; --blocked: #f2c35b; --done: #b6cf7a; --add: #b6cf7a;
-    --agent: #ee7d45; --on-ink: #1b150f;
-  }
-  .right { display: flex; flex-direction: column; color: var(--dim); min-height: 0; }
-  .right section + section { border-top: 1px solid var(--line); }
-  .changes { flex: 1; display: flex; flex-direction: column; }
-  .cb { display: inline-block; flex: none; width: 11px; height: 11px; border: 1.5px solid var(--dim); border-radius: 3px; position: relative; }
-  .cb.on::after { content: ""; position: absolute; left: 2.5px; top: 0; width: 3px; height: 6px; border: solid var(--ink); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
-  .repo, .file { display: flex; align-items: center; gap: 6px; height: 24px; padding: 0 12px; white-space: nowrap; }
-  .repo .chev { width: 10px; height: 10px; }
-  .repo b { color: var(--ink); font-weight: 600; }
-  .repo .br { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 12px; color: var(--faint); }
-  .repo .k { font-size: 12px; color: var(--faint); }
-  .file { padding-left: 34px; }
-  .file .ic { width: 13px; height: 13px; }
-  .file .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .file .st { font: 500 12px var(--mono); }
-  .file.M .nm, .file.M .st, .file.M .ic { color: var(--blocked); }
-  .file.A .nm, .file.A .st, .file.A .ic { color: var(--add); }
-  .file.sel { background: var(--raise); border-radius: 6px; margin: 0 6px; padding-left: 28px; }
-  .commit { margin: auto 10px 10px; }
-  .msg { border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; height: 48px; color: var(--faint); font-size: 12.5px; }
-  .crow { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 12px; }
-  .crow .fill { flex: 1; }
-  .cbtn { background: var(--ink); color: var(--on-ink); font-weight: 600; border-radius: 6px; padding: 2px 10px; }
-  .svc { display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 12px; white-space: nowrap; }
-  .svc .ic { width: 13px; height: 13px; }
-  .svc .up { color: var(--add); }
-  .svc b { color: var(--ink); font-weight: 500; }
-  .svc .cmd { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--faint); }
-  .svc .port { color: var(--working); font-size: 12px; }
-  .svc .k { font-size: 12px; color: var(--faint); }
+  .ic { display: inline-flex; flex: none; width: 16px; height: 16px; }
+  .ic svg { width: 100%; height: 100%; }
+  .ic.agent { color: var(--agent); }
+  .body { display: grid; grid-template-columns: 280px minmax(0,1fr); height: 720px; }
+  .side, .main { min-height: 0; min-width: 0; overflow: hidden; }
 
-  /* features */
-  .features { display: grid; grid-template-columns: repeat(3, 1fr); gap: 40px 48px; padding: 8px 0 96px; }
-  .features h3 { font-size: 18px; font-weight: 600; letter-spacing: -0.01em; margin: 0 0 6px; }
-  .features p { margin: 0; color: var(--dim); font-size: 16px; }
-  .tag { display: inline-block; vertical-align: 2px; margin-left: 8px; font: 500 11px var(--mono); color: var(--dim); border: 1px solid var(--line); border-radius: 5px; padding: 0 6px; }
-  .features code { font: 400 14px var(--mono); color: var(--ink); }
+  /* the threads */
+  .side { display: flex; flex-direction: column; background: var(--side); border-right: 1px solid var(--border); }
+  .bar-top { display: flex; align-items: center; gap: 12px; height: 38px; padding: 0 12px 0 14px; color: var(--mut); white-space: nowrap; flex: none; }
+  .lights { display: flex; gap: 8px; width: 62px; }
+  .lights b { width: 12px; height: 12px; border-radius: 50%; background: var(--dot); }
+  .bar-top .title { color: var(--fg); font-weight: 500; }
+  .bar-top .ic { color: var(--fg80); }
+  .bar-top .ic.off { color: var(--mut); opacity: .6; }
+  .search { display: flex; align-items: center; gap: 4px; padding: 8px; flex: none; }
+  .search .box { flex: 1; display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px; border-radius: 8px; color: var(--mut); font-weight: 500; }
+  .btn24 { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 8px; color: var(--fg80); flex: none; }
+  .avs { display: flex; }
+  .mark { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: 50%; font: 700 7.5px/1 var(--sans); flex: none; letter-spacing: 0; }
+  .avs .mark + .mark { margin-left: -6px; box-shadow: 0 0 0 1.5px var(--side); }
+  .mark { color: #1b1b1b; }
+  .mark.tn { background: #e2b340; } .mark.as { background: #6fb8e8; } .mark.gp { background: #4caf6e; }
+  .threads { list-style: none; margin: 0; padding: 4px 10px; display: flex; flex-direction: column; gap: 2px; flex: 1; min-height: 0; }
+  .threads li { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px 9px; border-radius: 8px; }
+  .threads li.on { background: var(--sel); }
+  .threads .r1 { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .threads .name { flex: 1; min-width: 0; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .threads .sub { font-size: 13px; color: var(--mut); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-height: 16px; }
+  .threads .meta { display: flex; align-items: center; gap: 6px; margin-top: 2px; min-height: 18px; font-size: 13px; color: var(--mut); white-space: nowrap; min-width: 0; }
+  .threads .meta .wt { display: inline-flex; align-items: center; gap: 3px; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .threads .meta .wt .ic { width: 11px; height: 11px; }
+  .threads .meta .fill { flex: 1; }
+  .threads .meta .agent { width: 14px; height: 14px; }
+  .status { display: inline-flex; align-items: center; gap: 6px; padding: 0 0 0 4px; font-size: 13px; color: var(--mut); white-space: nowrap; flex: none; }
+  .status b { font-weight: 500; }
+  .status .w { color: var(--info); } .status .n { color: var(--warn); } .status .d { color: var(--ok); }
+  .state { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; flex: none; }
+  .done-glyph { width: 15px; height: 15px; border-radius: 50%; background: var(--fg); color: var(--side); display: inline-flex; align-items: center; justify-content: center; }
+  .done-glyph svg { width: 9px; height: 9px; }
+  .needs-glyph { color: var(--warn); width: 15px; height: 15px; }
+  .ring-glyph { width: 13.3px; height: 13.3px; animation: spin 1s linear infinite; }
+  .ring-glyph circle { fill: none; stroke-width: 1.7; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .status.Working .is-done, .status.Done .is-work { display: none; }
+  .foot { display: flex; align-items: center; gap: 2px; padding: 4px 8px 8px; color: var(--fg80); font-size: 13px; white-space: nowrap; flex: none; }
+  .foot .fill { flex: 1; }
+  .foot .sys { display: flex; gap: 10px; padding: 0 6px; color: var(--mut); }
+
+  /* the thread's tabs and its chat */
+  .main { position: relative; display: flex; flex-direction: column; background: var(--main); }
+  .tabs { display: flex; align-items: center; gap: 4px; height: 38px; padding: 0 8px 0 6px; white-space: nowrap; color: var(--mut); flex: none; }
+  .tabs .lead { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 6px 0 8px; }
+  .tabs .tab { display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 8px; min-width: 0; }
+  .tabs .tab .ic { width: 14px; height: 14px; }
+  .tabs .tab.on { background: var(--muted); color: var(--fg); }
+  .tabs .fill { flex: 1; }
+  .tabs .tools { display: flex; gap: 2px; }
+  .tabs .tools .btn24 { color: var(--mut); }
+  .tabs .tools .btn24.on { color: var(--fg); background: var(--l8); }
+  .chat { flex: 1; display: flex; flex-direction: column; min-height: 0; padding: 0 256px 0 24px; }
+  .lane { width: 100%; max-width: 784px; margin: 0 auto; }
+  .log { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
+  .log > .lane { display: flex; flex-direction: column; gap: 10px; padding-bottom: 6px; }
+  .reply { margin: 0; color: var(--fg90); line-height: 1.6; }
+  .reply b { color: var(--fg); font-weight: 600; }
+  .reply code { font: 400 12.5px var(--mono); background: var(--l8); padding: 1px 5px; border-radius: 5px; }
+  .user { align-self: flex-end; max-width: 588px; background: var(--muted); border-radius: 16px; padding: 12px; color: var(--fg); margin-top: 6px; }
+  .chip { display: inline-flex; align-items: center; gap: 4px; margin-right: 6px; padding: 0 6px; border-radius: 6px; background: var(--l5); font-size: 13px; line-height: 20px; vertical-align: 1px; }
+  .chip .ic { width: 12px; height: 12px; color: var(--mut); }
+  .worked { display: flex; flex-direction: column; color: var(--mut); margin-top: 8px; }
+  .worked span { height: 24px; line-height: 24px; }
+  .worked i { height: 1px; margin-top: 6px; background: var(--border); }
+  .run { display: flex; align-items: center; gap: 6px; height: 26px; color: var(--mut); white-space: nowrap; min-width: 0; }
+  .run .ic { width: 14px; height: 14px; }
+  .run .tgt { color: var(--fg90); overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .run .add, .run .del { font-size: 13px; }
+  .run .ok { width: 12px; height: 12px; }
+  .add { color: var(--ok); } .del { color: var(--danger); }
+  .diffs { border: 1px solid var(--l10); border-radius: 8px; padding: 8px; font-size: 13px; color: var(--mut); margin-top: 4px; }
+  .diffs .h { display: flex; gap: 6px; padding: 0 4px 4px; }
+  .diffs .f { display: flex; align-items: center; gap: 6px; height: 24px; padding: 0 4px; white-space: nowrap; }
+  .diffs .f .ic { width: 14px; height: 14px; color: var(--agent); }
+  .diffs .f .nm { color: var(--fg); }
+  .diffs .f .dir { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  .diffs .f .chev { width: 12px; height: 12px; }
+  .stamp { display: flex; align-items: center; gap: 14px; height: 24px; color: var(--mut); font-size: 13px; }
+  .stamp .ic { width: 14px; height: 14px; }
+  .composer-row { padding: 8px 0 16px; flex: none; }
+  .composer { border: 1px solid var(--input); border-radius: 16px; background: var(--muted); padding: 12px; }
+  .composer .input { height: 22px; padding: 0 4px; color: var(--fg); white-space: nowrap; overflow: hidden; }
+  .composer .input .ph { color: var(--mut); }
+  .cursor { display: inline-block; width: 1.5px; height: 16px; background: var(--fg); vertical-align: -3px; animation: blink 1.1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  .composer .bar { display: flex; align-items: center; gap: 2px; padding-top: 14px; white-space: nowrap; overflow: hidden; }
+  .composer .bar .btn24 { color: var(--mut); }
+  .usage { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px; font-size: 13px; color: var(--mut); }
+  .usage .nm { color: var(--fg); font-weight: 500; }
+  .meter { display: inline-block; width: 40px; height: 4px; border-radius: 3px; background: var(--l10); overflow: hidden; }
+  .meter i { display: block; height: 100%; background: var(--info); border-radius: 3px; }
+  .composer .bar .fill { flex: 1; }
+  .model { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px; color: var(--fg80); font-weight: 500; }
+  .model .ic { width: 14px; height: 14px; }
+  .model .eff { color: var(--mut); font-weight: 500; }
+  .model .caret { width: 12px; height: 12px; color: var(--mut); }
+  .ctx { position: relative; width: 18px; height: 18px; margin: 0 4px; font: 600 8px/18px var(--sans); text-align: center; color: var(--fg); }
+  .ctx svg { position: absolute; inset: 0; transform: rotate(-90deg); }
+  .ctx circle { fill: none; stroke-width: 1.25; }
+  .send { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; margin-left: 4px; border-radius: 50%; background: var(--fg); color: var(--main); transition: transform .1s; }
+  .send .ic { width: 16px; height: 16px; }
+  .send.press { transform: scale(.88); }
+
+  /* the project's details card */
+  .details { position: absolute; top: 42px; right: 12px; width: 220px; border: 1px solid var(--l10); border-radius: 12px; background: var(--pop); color: var(--fg80); font-size: 13px; font-weight: 500; line-height: 18px; }
+  .details .sec { padding: 5px; }
+  .details .ln { height: 1px; background: var(--l8); }
+  .details .row { display: flex; align-items: flex-start; gap: 8px; min-height: 28px; padding: 5px 4px 5px 6px; border-radius: 8px; white-space: nowrap; }
+  .details .row .ic { width: 15px; height: 15px; margin-top: 1.5px; color: var(--mut); }
+  .details .row .grow { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .details .row .num { display: flex; gap: 8px; font-size: 12px; font-weight: 400; line-height: 17px; }
+  .details .row .chev { width: 14px; height: 14px; margin-top: 2px; color: var(--mut); }
+  .details .row .muted { color: var(--mut); font-size: 12px; font-weight: 400; }
+  .details .row .gdot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); margin: 5.5px 4px 0; flex: none; }
+
+  /* the demo */
+  .chat.playing .s:not(.shown) { display: none; }
+  .status .ic.spin { animation: spin 1s linear infinite; }
+
+  @media (max-width: 1100px) {
+    .details { display: none; }
+    .chat { padding-right: 24px; }
+  }
+  @media (max-width: 760px) {
+    .body { grid-template-columns: minmax(0,1fr); height: auto; }
+    .main { display: none; }
+    .side { border-right: 0; min-height: 420px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .win, .win * { transition: none; }
+    .cursor, .ring-glyph { animation: none; }
+  }
 
   footer { border-top: 1px solid var(--line); }
   footer .wrap { display: flex; justify-content: space-between; align-items: center; height: 72px; font-size: 14px; color: var(--faint); }
   footer a { color: var(--dim); text-decoration: none; }
   footer a:hover { color: var(--ink); }
 
-  @media (max-width: 960px) {
-    .body { grid-template-columns: 230px minmax(0,1fr); }
-    .right { display: none; }
-    .features { grid-template-columns: 1fr 1fr; gap: 32px; }
-  }
   @media (max-width: 640px) {
     .wrap { padding: 0 16px; }
     .hero { padding: 40px 0 36px; }
@@ -354,16 +354,7 @@
     .nav-links a.hide-sm { display: none; }
     .btn { width: 100%; justify-content: center; }
     .shot { padding-bottom: 64px; }
-    .body { grid-template-columns: minmax(0,1fr); height: auto; }
-    .main { display: none; }
-    .features { grid-template-columns: 1fr; padding-bottom: 64px; }
-    .left .explorer { display: none; }
-    .tb-btns { display: none; }
     footer .wrap { flex-direction: column; justify-content: center; gap: 6px; height: auto; padding: 28px 16px; }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .win, .win * { transition: none; }
-    .cursor, .spin { animation: none; }
   }
 </style>
 </head>
@@ -399,6 +390,26 @@
     <symbol id="i-pen" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.38 3.62a1 1 0 0 1 3 3L7.37 18.64a2 2 0 0 1-.85.5l-2.87.84a.5.5 0 0 1-.62-.62l.84-2.87a2 2 0 0 1 .5-.85z"/></symbol>
     <symbol id="i-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></symbol>
     <symbol id="i-send" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.54 21.69a.5.5 0 0 0 .93-.02l6.5-19a.5.5 0 0 0-.63-.63l-19 6.5a.5.5 0 0 0-.03.93l7.93 3.18a2 2 0 0 1 1.11 1.11z"/><path d="m21.85 2.15-10.94 10.93"/></symbol>
+    <symbol id="i-sidebar" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18M15 9l-3 3 3 3"/></symbol>
+    <symbol id="i-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M12 19l-7-7 7-7"/></symbol>
+    <symbol id="i-fwd" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5l7 7-7 7"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+    <symbol id="i-compose" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.4 2.6a2.1 2.1 0 0 1 3 3L12 15l-4 1 1-4Z"/></symbol>
+    <symbol id="i-ext" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></symbol>
+    <symbol id="i-commit" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M3 12h6M15 12h6"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-clip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21.4 11.1-9.2 9.2a6 6 0 0 1-8.5-8.5l8.6-8.6a4 4 0 0 1 5.7 5.7l-8.6 8.6a2 2 0 0 1-2.8-2.8l8.5-8.5"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.7 9a1 1 0 0 1-.6 0C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.2-2.7a1.2 1.2 0 0 1 1.6 0C14.5 3.8 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M12 8v4M12 16h.01"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24" fill="currentColor"><rect width="14" height="14" x="5" y="5" rx="2"/></symbol>
+    <symbol id="i-panel-r" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/></symbol>
+    <symbol id="i-panel-b" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 15h18"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24" fill="currentColor"><path d="M7 4v16l13-8z"/></symbol>
+    <symbol id="i-codex" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.5 20.5 7v10L12 21.5 3.5 17V7Z"/><path d="m8.5 10 2.5 2-2.5 2M13 14.5h3"/></symbol>
+    <symbol id="i-term-sq" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="m7 11 2-2-2-2M11 13h4"/></symbol>
+    <symbol id="i-needs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v4M12 16h.01"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/></symbol>
   </defs>
 </svg>
 <div class="wrap">
@@ -416,7 +427,7 @@
 
   <header class="hero">
     <h1>The terminal for coding agents</h1>
-    <p class="lede">Claude Code, Codex, OpenCode or any CLI agent in a native GPU-rendered terminal, with every agent of every folder in one list, and the changes, servers and limits they touch beside them.</p>
+    <p class="lede">Claude Code, Codex, OpenCode or any CLI agent in a native app: every thread of every project in one list, a chat for each, and the changes, worktrees and limits they touch beside them.</p>
     <div class="ctas">
       <a class="btn btn-primary js-download" href="https://github.com/cuong95nddev/tern/releases/latest">
         <span class="js-icon"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M16.37 12.6c.02 2.43 2.13 3.24 2.15 3.25-.02.06-.34 1.15-1.11 2.28-.67.98-1.36 1.95-2.45 1.97-1.07.02-1.42-.63-2.64-.63-1.23 0-1.61.61-2.62.65-1.05.04-1.85-1.06-2.52-2.04-1.38-1.99-2.43-5.63-1.02-8.08.7-1.22 1.95-1.99 3.31-2.01 1.03-.02 2.01.7 2.64.7.63 0 1.81-.86 3.06-.73.52.02 1.98.21 2.92 1.59-.08.05-1.74 1.02-1.72 3.05zM14.35 5.04c.56-.68.94-1.62.83-2.56-.81.03-1.79.54-2.37 1.21-.52.6-.98 1.56-.85 2.48.9.07 1.82-.46 2.39-1.13z"/></svg></span>
@@ -429,209 +440,63 @@
 
   <section class="shot" aria-label="Tern window">
     <div class="win">
-      <div class="titlebar">
-        <div class="lights"><b></b><b></b><b></b></div>
-        <span class="title">tern</span>
-        <div class="tb-btns">
-          <span class="ic on"><svg><use href="#i-bot"/></svg></span>
-          <span class="ic on"><svg><use href="#i-folder"/></svg></span>
-          <span class="ic"><svg><use href="#i-gauge"/></svg></span>
-          <span class="ic"><svg><use href="#i-cpu"/></svg></span>
-          <span class="ic on"><svg><use href="#i-branch"/></svg></span>
-          <span class="ic on"><svg><use href="#i-file"/></svg></span>
-          <span class="ic"><svg><use href="#i-term"/></svg></span>
-          <span class="ic on"><svg><use href="#i-server"/></svg></span>
-          <span class="ic"><svg><use href="#i-cup"/></svg></span>
-          <span class="ic"><svg><use href="#i-gear"/></svg></span>
-        </div>
-      </div>
       <div class="body">
-        <aside class="left">
-          <section>
-            <div class="head"><span class="t"><b>Agents</b></span>
-              <span class="ic"><svg><use href="#i-bot"/></svg></span>
-              <span class="ic" id="demo-cam"><svg><use href="#i-camera"/></svg></span>
-              <span class="ic"><svg><use href="#i-folder-plus"/></svg></span>
-            </div>
-            <ul class="alist">
-              <li class="folder"><span class="ic muted"><svg><use href="#i-folder"/></svg></span><span class="name">tern</span><span class="fill"></span><span class="dot Blocked"></span></li>
-              <li class="two on" id="demo-agent"><span class="ic agent"><svg><use href="#i-claude"/></svg></span><span class="name">Warmer theme</span><span class="status Done"><span class="t">now</span> <span class="ic st-done"><svg><use href="#i-check"/></svg></span><span class="ic spin st-work"><svg><use href="#i-spin"/></svg></span></span><span class="sub">Tern is on Sepia now.</span></li>
-              <li class="two"><span class="ic agent"><svg><use href="#i-claude"/></svg></span><span class="name">Review daemon</span><span class="status Blocked">1m <span class="ic"><svg><use href="#i-ask"/></svg></span></span><span class="sub">Should I also drop the old socket path?</span></li>
-              <li class="folder"><span class="ic muted"><svg><use href="#i-folder"/></svg></span><span class="name">api-server</span><span class="fill"></span><span class="dot Working"></span></li>
-              <li class="two"><span class="ic agent"><svg><use href="#i-claude"/></svg></span><span class="name">Rate limit</span><span class="status Working">3m <span class="ic spin"><svg><use href="#i-spin"/></svg></span></span><span class="sub">Ran npm test -- routes</span></li>
-              <li class="two"><span class="ic muted"><svg><use href="#i-term"/></svg></span><span class="name">codex</span><span class="status Done">now <span class="ic"><svg><use href="#i-check"/></svg></span></span><span class="sub">The route tests pass now.</span></li>
-            </ul>
-          </section>
-          <section class="explorer">
-            <div class="head"><span class="t">tern</span>
-              <span class="ic"><svg><use href="#i-file"/></svg></span>
-              <span class="ic"><svg><use href="#i-folder-plus"/></svg></span>
-            </div>
-            <div class="tree">
-              <div><span class="ic chev"><svg><use href="#i-down"/></svg></span><span class="ic"><svg><use href="#i-folder"/></svg></span>crates</div>
-              <div class="in"><span class="ic"><svg><use href="#i-file"/></svg></span><span class="mod">main_window.rs</span></div>
-              <div class="in sel"><span class="ic"><svg><use href="#i-file"/></svg></span><span class="mod">update.rs</span></div>
-              <div><span class="ic chev"><svg><use href="#i-right"/></svg></span><span class="ic"><svg><use href="#i-folder"/></svg></span>docs</div>
-              <div><span class="ic chev"><svg><use href="#i-right"/></svg></span><span class="ic"><svg><use href="#i-folder"/></svg></span>site</div>
-              <div class="in"><span class="ic"><svg><use href="#i-file"/></svg></span>Cargo.toml</div>
-              <div class="in"><span class="ic"><svg><use href="#i-file"/></svg></span>README.md</div>
-            </div>
-          </section>
+        <aside class="side">
+          <div class="bar-top"><div class="lights"><b></b><b></b><b></b></div><span class="ic"><svg><use href="#i-sidebar"/></svg></span><span class="title">Tern</span><span class="ic"><svg><use href="#i-left"/></svg></span><span class="ic off"><svg><use href="#i-fwd"/></svg></span></div>
+          <div class="search"><div class="box"><span class="ic"><svg><use href="#i-search"/></svg></span>Search</div><span class="btn24"><span class="avs"><span class="mark tn">TN</span><span class="mark as">AS</span></span></span><span class="btn24"><span class="ic"><svg><use href="#i-compose"/></svg></span></span></div>
+          <ul class="threads">
+            <li class="on"><div class="r1"><span class="name">Warmer theme</span><span class="status Done" id="demo-status"><b class="w is-work">Working</b><b class="d is-done">Done</b><span class="t">1m</span><span class="state is-work"><svg class="ring-glyph" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.5" stroke="var(--l10)"/><circle cx="8" cy="8" r="6.5" stroke="var(--fg)" stroke-dasharray="30.6 40.8" stroke-linecap="round"/></svg></span><span class="state is-done"><span class="done-glyph"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg></span></span></span></div><span class="sub" id="demo-sub">Waiting for you</span><div class="meta"><span class="mark tn">TN</span>tern<span class="fill"></span><span class="ic agent"><svg><use href="#i-claude"/></svg></span></div></li>
+            <li><div class="r1"><span class="name">Review the daemon port</span><span class="status"><b class="n">Needs input</b>4m<span class="state"><span class="ic needs-glyph"><svg><use href="#i-needs"/></svg></span></span></span></div><span class="sub">Should I also drop the old socket path?</span><div class="meta"><span class="mark tn">TN</span>tern<span class="wt"><span class="ic"><svg><use href="#i-branch"/></svg></span>tern/daemon</span><span class="fill"></span><span class="ic agent"><svg><use href="#i-claude"/></svg></span></div></li>
+            <li><div class="r1"><span class="name">Rate limit per route</span><span class="status"><b class="w">Working</b>3m<span class="state"><svg class="ring-glyph" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.5" stroke="var(--l10)"/><circle cx="8" cy="8" r="6.5" stroke="var(--fg)" stroke-dasharray="30.6 40.8" stroke-linecap="round"/></svg></span></span></div><span class="sub">Running npm test -- routes</span><div class="meta"><span class="mark as">AS</span>api-server<span class="wt"><span class="ic"><svg><use href="#i-branch"/></svg></span>fix/rate-limit</span><span class="fill"></span><span class="ic agent"><svg><use href="#i-codex"/></svg></span></div></li>
+            <li><div class="r1"><span class="name">Release notes for 0.13</span><span class="status"><b class="d">Done</b>2h<span class="state"><span class="done-glyph"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg></span></span></span></div><span class="sub">The notes are in CHANGELOG.md, grouped by area.</span><div class="meta"><span class="mark tn">TN</span>tern<span class="fill"></span><span class="ic agent"><svg><use href="#i-claude"/></svg></span></div></li>
+          </ul>
+          <div class="foot"><span class="btn24"><span class="ic"><svg><use href="#i-gear"/></svg></span></span><span class="btn24"><span class="ic"><svg><use href="#i-cup"/></svg></span></span><span class="fill"></span><span class="sys"><span>CPU 21%</span><span>MEM 58%</span></span></div>
         </aside>
 
         <div class="main">
           <div class="tabs">
-            <span class="on"><span class="ic agent"><svg><use href="#i-claude"/></svg></span>Warmer theme<span class="ic x"><svg><use href="#i-x"/></svg></span></span>
-            <span><span class="ic"><svg><use href="#i-term"/></svg></span>zsh</span>
-            <span><span class="ic"><svg><use href="#i-file"/></svg></span>update.rs</span>
-            <span>+</span>
+            <span class="lead"><span class="mark tn">TN</span>tern<span>/</span></span>
+            <span class="tab on"><span class="ic agent"><svg><use href="#i-claude"/></svg></span>Warmer theme</span>
+            <span class="tab"><span class="ic agent"><svg><use href="#i-claude"/></svg></span>Review the daemon port</span>
+            <span class="btn24"><span class="ic"><svg><use href="#i-plus"/></svg></span></span>
             <span class="fill"></span>
-            <span class="tools">
-              <span class="ic"><svg><use href="#i-chat"/></svg></span>
-              <span class="ic"><svg><use href="#i-split"/></svg></span>
-              <span class="ic"><svg><use href="#i-grid"/></svg></span>
-            </span>
+            <span class="tools"><span class="btn24"><span class="ic"><svg><use href="#i-term-sq"/></svg></span></span><span class="btn24 on"><span class="ic"><svg><use href="#i-panel-b"/></svg></span></span><span class="btn24"><span class="ic"><svg><use href="#i-panel-r"/></svg></span></span></span>
           </div>
-          <div class="term" id="demo">
-            <div class="log">
-              <p class="you s">&gt; make Tern warmer: a sepia theme with orange accents</p>
-              <div class="gap"></div>
-              <p class="mut s" data-sub="Reading Tern's config README…">  Thought for 3s</p>
-              <p class="s" data-sub="Ran Read ~/.config/tern/README.md"><span class="ok">●</span> <span class="tool">Read</span>(<span class="mut">~/.config/tern/README.md</span>)</p>
-              <p class="s" data-sub="Ran Write themes/sepia.json"><span class="ok">●</span> <span class="tool">Write</span>(<span class="mut">~/.config/tern/themes/sepia.json</span>)</p>
-              <p class="mut s">  ⎿ Wrote 48 lines</p>
-              <p class="s" data-sub="Ran tern set_theme" data-apply><span class="ok">●</span> <span class="tool">tern - set_theme</span> <span class="mut">(MCP)(name: "Sepia")</span></p>
-              <p class="mut s">  ⎿ Sepia (dark), no problems in the files</p>
-              <p class="s" data-sub="Ran tern window_shot"><span class="ok">●</span> <span class="tool">tern - window_shot</span> <span class="mut">(MCP)</span></p>
-              <p class="mut s">  ⎿ Saved the window as shot.png</p>
-              <div class="gap"></div>
-              <p class="s" data-sub="Tern is on Sepia now." data-done>● Tern is on Sepia now: a warm background and orange</p>
-              <p class="s" data-end>  accents, and the screenshot looks right.</p>
-              <div class="gap s"></div>
-              <p class="you s">&gt; [Image #1] the dim text in here is hard to read</p>
-              <div class="gap s"></div>
-              <p class="s" data-sub="Ran Read image #1"><span class="ok">●</span> <span class="tool">Read</span>(<span class="mut">image #1</span>)</p>
-              <p class="s" data-sub="Ran Update themes/sepia.json" data-fix><span class="ok">●</span> <span class="tool">Update</span>(<span class="mut">~/.config/tern/themes/sepia.json</span>)</p>
-              <p class="mut s">  ⎿ muted_foreground: two steps lighter</p>
-              <p class="s" data-sub="Ran tern window_shot"><span class="ok">●</span> <span class="tool">tern - window_shot</span> <span class="mut">(MCP)</span></p>
-              <div class="gap s"></div>
-              <p class="s" data-sub="Muted text is lighter now." data-done>● Muted text is lighter now, everywhere it is used.</p>
-            </div>
-            <div class="line"></div>
-            <p>&gt; <span class="typed"></span><span class="cursor"></span></p>
-            <div class="line"></div>
-            <p class="mut">~/ws/tern | <span class="model">Opus 5.5</span> | 22% 44k/200k</p>
+          <div class="chat" id="demo">
+            <div class="log"><div class="lane">
+              <div class="user s">Make Tern warmer: a sepia theme with orange accents</div>
+              <div class="worked s"><span>Worked for 12s</span><i></i></div>
+              <div class="run s" data-sub="Read README.md"><span class="ic"><svg><use href="#i-file"/></svg></span>Read <span class="tgt">~/.config/tern/README.md</span></div>
+              <div class="run s" data-sub="Wrote themes/sepia.json"><span class="ic"><svg><use href="#i-pen"/></svg></span>Wrote <span class="tgt">themes/sepia.json</span><span class="add">+24</span></div>
+              <div class="run s" data-sub="Ran tern --theme Sepia" data-apply><span class="ic"><svg><use href="#i-term-sq"/></svg></span>Ran 2 commands<span class="ic ok"><svg><use href="#i-check"/></svg></span></div>
+              <p class="reply s" data-sub="Tern is on Sepia now." data-done>Tern is on <b>Sepia</b> now: a theme of its own that starts from Dark with <code>"base": "Dark"</code>, a warm background and orange accents. The screenshot looks right.</p>
+              <div class="user s" data-end><span class="chip"><span class="ic"><svg><use href="#i-image"/></svg></span>shot.png</span>the dim text is hard to read</div>
+              <div class="worked s"><span>Worked for 6s</span><i></i></div>
+              <div class="run s" data-sub="Edited themes/sepia.json" data-fix><span class="ic"><svg><use href="#i-pen"/></svg></span>Edited <span class="tgt">themes/sepia.json</span><span class="add">+2</span><span class="del">-2</span></div>
+              <p class="reply s" data-sub="Muted text is lighter now." data-done>Muted text is two steps lighter now, everywhere it is used.</p>
+              <div class="diffs s"><div class="h">1 changed file <span class="add">+2</span><span class="del">-2</span></div><div class="f"><span class="ic"><svg><use href="#i-file"/></svg></span><span class="nm">sepia.json</span><span class="dir">~/.config/tern/themes</span><span class="add">+2</span><span class="del">-2</span><span class="ic chev"><svg><use href="#i-right"/></svg></span></div></div>
+              <div class="stamp s"><span class="ic"><svg><use href="#i-copy"/></svg></span><span class="ic"><svg><use href="#i-up"/></svg></span>11:56 AM</div>
+            </div></div>
+            <div class="composer-row"><div class="lane"><div class="composer">
+              <div class="input"><span class="typed"></span><span class="ph">Ask anything. @ files, / commands</span></div>
+              <div class="bar"><span class="btn24"><span class="ic"><svg><use href="#i-clip"/></svg></span></span><span class="btn24"><span class="ic"><svg><use href="#i-shield"/></svg></span></span><span class="usage"><span class="nm">you@example.com</span>5h 16% <span class="meter"><i style="width:16%"></i></span> 3h 18m</span><span class="fill"></span><span class="model"><span class="ic agent"><svg><use href="#i-claude"/></svg></span>Opus 5.5 <span class="eff">Medium</span><span class="ic caret"><svg><use href="#i-down"/></svg></span></span><span class="ctx"><svg viewBox="0 0 18 18"><circle cx="9" cy="9" r="8.2" stroke="var(--l10)"/><circle cx="9" cy="9" r="8.2" stroke="var(--mut)" stroke-dasharray="11.3 51.5"/></svg>22</span><span class="send" id="demo-send"><span class="ic"><svg><use href="#i-up"/></svg></span></span></div>
+            </div></div></div>
           </div>
-          <div class="bars">
-            <div class="bar"><span class="ic agent"><svg><use href="#i-claude"/></svg></span><b>you@example.com</b> 5h <b>12%</b> <span class="meter"><i style="width:12%"></i></span> 4h 8m · W <b>34%</b> <span class="meter"><i style="width:34%"></i></span> 4d 23h · <span class="ring"></span> 22%</div>
-            <div class="bar">CPU <b>20%</b> <span class="meter"><i style="width:20%"></i></span> · MEM <b>63%</b> <span class="meter hot"><i style="width:63%"></i></span></div>
-          </div>
-        </div>
-
-        <aside class="right">
-          <section class="changes">
-            <div class="head"><span class="t">Changes<span class="n">4</span></span>
-              <span class="ic"><svg><use href="#i-refresh"/></svg></span>
-              <span class="ic"><svg><use href="#i-x"/></svg></span>
+          <aside class="details">
+            <div class="sec">
+              <div class="row"><span class="ic"><svg><use href="#i-folder"/></svg></span><span class="grow">tern</span><span class="ic chev"><svg><use href="#i-ext"/></svg></span></div>
+              <div class="row"><span class="ic"><svg><use href="#i-branch"/></svg></span><span class="grow">main<span class="num"><span class="add">+142</span><span class="del">-20</span></span></span><span class="ic chev"><svg><use href="#i-down"/></svg></span></div>
+              <div class="row"><span class="ic"><svg><use href="#i-commit"/></svg></span><span class="grow">Commit…</span><span class="ic chev"><svg><use href="#i-down"/></svg></span></div>
             </div>
-            <div class="repo"><span class="ic chev"><svg><use href="#i-down"/></svg></span><span class="cb on"></span><b>tern</b><span class="br">main</span><span class="k">3</span></div>
-            <div class="file M"><span class="cb on"></span><span class="ic"><svg><use href="#i-file"/></svg></span><span class="nm">update.rs</span><span class="st">M</span></div>
-            <div class="file M sel"><span class="cb on"></span><span class="ic"><svg><use href="#i-file"/></svg></span><span class="nm">main_window.rs</span><span class="st">M</span></div>
-            <div class="file A"><span class="cb"></span><span class="ic"><svg><use href="#i-file"/></svg></span><span class="nm">update_badge.svg</span><span class="st">A</span></div>
-            <div class="repo"><span class="ic chev"><svg><use href="#i-right"/></svg></span><span class="cb on"></span><b>api-server</b><span class="br">fix/rate-limit</span><span class="k">1</span></div>
-            <div class="commit">
-              <div class="msg">Commit message (⌘↩ commits)</div>
-              <div class="crow"><span class="cb"></span>Amend<span class="fill"></span>3 files<span class="cbtn">Commit</span></div>
+            <div class="ln"></div>
+            <div class="sec">
+              <div class="row"><span class="gdot"></span><span class="grow" style="flex-direction:row;gap:6px">dev <span class="muted">:5173</span></span></div>
+              <div class="row"><span class="ic"><svg><use href="#i-play"/></svg></span><span class="grow">test</span></div>
+              <div class="row"><span class="ic"><svg><use href="#i-plus"/></svg></span><span class="grow">Add script</span></div>
             </div>
-          </section>
-          <section>
-            <div class="head"><span class="t">Services<span class="n">2</span></span><span class="ic"><svg><use href="#i-x"/></svg></span></div>
-            <div class="svc"><span class="ic up"><svg><use href="#i-server"/></svg></span><b>web</b><span class="cmd">npm run dev</span><span class="port">:5173</span><span class="k">8m</span></div>
-            <div class="svc"><span class="ic up"><svg><use href="#i-server"/></svg></span><b>api</b><span class="cmd">cargo run</span><span class="port">:8080</span><span class="k">3m</span></div>
-            <div style="height:8px"></div>
-          </section>
-        </aside>
-      </div>
-      <div class="capture" aria-hidden="true"><i class="sel-rect"><span></span></i><i class="mark-box"></i></div>
-      <div class="tray" aria-hidden="true">
-        <div class="fhead"><span class="t">Screenshots (1)</span>
-          <span class="ic"><svg><use href="#i-region"/></svg></span>
-          <span class="ic"><svg><use href="#i-window"/></svg></span>
-          <span class="ic"><svg><use href="#i-monitor"/></svg></span>
-          <span class="sep"></span>
-          <span class="ic"><svg><use href="#i-pen"/></svg></span>
-          <span class="ic"><svg><use href="#i-trash"/></svg></span>
-          <span class="ic"><svg><use href="#i-x"/></svg></span>
-        </div>
-        <div class="thumbs"><div class="thumb"><i></i><b>✕</b></div></div>
-        <div class="send-row">
-          <div class="prompt"><span class="ptext"></span><span class="cursor"></span></div>
-          <div class="send"><span class="ic"><svg><use href="#i-send"/></svg></span>Send</div>
+          </aside>
         </div>
       </div>
-    </div>
-  </section>
-
-  <section class="features" aria-label="Features">
-    <div>
-      <h3>Every agent in one list</h3>
-      <p>Claude Code, Codex and OpenCode tabs of every open folder: Working, Needs input or Done, with each agent's latest sentence and tool.</p>
-    </div>
-    <div>
-      <h3>Terminal or chat</h3>
-      <p>Switch a Claude tab between its terminal and a chat view of the same conversation, and back.</p>
-    </div>
-    <div>
-      <h3>Context limits and handoffs</h3>
-      <p>A ring shows how full each Claude tab's context is. Past a limit you set, Claude writes a handoff and goes on in a fresh conversation.</p>
-    </div>
-    <div>
-      <h3>Usage at a glance</h3>
-      <p>Your Claude plan's 5-hour and weekly limits, per account, and the CPU and memory each terminal takes.</p>
-    </div>
-    <div>
-      <h3>Screenshots for agents<span class="tag">macOS, Windows</span></h3>
-      <p>Capture a region, a window or the screen, mark it up, and send a few with a prompt to an agent.</p>
-    </div>
-    <div>
-      <h3>Sessions that outlive the app</h3>
-      <p>Terminals keep running after you quit, update or crash, and come back attached with their scrollback.</p>
-    </div>
-    <div>
-      <h3>Changes, commit and log</h3>
-      <p>The git changes of every repo under the folder, a diff on click, a review of them all, commit and the log.</p>
-    </div>
-    <div>
-      <h3>Code navigation</h3>
-      <p>File tabs go to definition, implementations and super method through language servers, with gutter icons.</p>
-    </div>
-    <div>
-      <h3>Palette and search</h3>
-      <p>Commands and files in one palette (<code>⌘P</code>), and a search in files over an index, fast on big repos.</p>
-    </div>
-    <div>
-      <h3>Services for agents</h3>
-      <p>Agents start dev servers through <code>tern --mcp</code>; the Services panel shows their ports, logs and a stop button.</p>
-    </div>
-    <div>
-      <h3>A fast terminal</h3>
-      <p>GPU-rendered, drawn at the display's rate, scrolled by pixels, with find, OSC 52 and kitty images.</p>
-    </div>
-    <div>
-      <h3>Panels where you want them</h3>
-      <p>Edit the layout: dock panels on either side, in groups, among the panes or in a window of their own. Split panes in a grid.</p>
-    </div>
-    <div>
-      <h3>From your phone</h3>
-      <p><code>tern --web</code> serves your terminals over Tailscale. Allow a device to type, and take the session back when you are at the desk.</p>
-    </div>
-    <div>
-      <h3>Themes agents can change</h3>
-      <p>Themes, fonts and layout are plain files applied as you save. Ask an agent to restyle Tern and it sees the result.</p>
-    </div>
-    <div>
-      <h3>macOS, Windows, Linux</h3>
-      <p>Native on all three, written in Rust, with updates that install themselves and keep your session.</p>
     </div>
   </section>
 </div>
@@ -681,125 +546,70 @@
     sync();
   });
 
-  // The demo in the window, on a loop: an agent restyles Tern from its
-  // config files (the mock takes the theme it sets); as the theme lands, a
-  // screenshot of a spot in it goes to the agent with a prompt, and the
-  // agent fixes that spot next. Without JS, or with reduced motion, the
-  // finished conversation stays as it is.
+  // The demo in the window, on a loop: a prompt typed in the composer asks
+  // an agent to restyle Tern; it writes a theme of its own (the mock takes
+  // it), then a screenshot goes with a second prompt and it fixes that spot.
+  // Without JS, or with reduced motion, the finished conversation stays.
   (() => {
-    const term = document.getElementById("demo");
-    if (!term || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-    const win = term.closest(".win");
-    const log = term.querySelector(".log");
-    const steps = [...log.querySelectorAll(".s")];
-    const cut = steps.findIndex(p => "end" in p.dataset) + 1;
-    const typed = term.querySelector(".typed");
-    const row = document.getElementById("demo-agent");
-    const status = row.querySelector(".status");
-    const sub = row.querySelector(".sub");
+    const chat = document.getElementById("demo");
+    if (!chat || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const win = chat.closest(".win");
+    const steps = [...chat.querySelectorAll(".log .s")];
+    const cut = steps.findIndex(p => "end" in p.dataset);
+    const typed = chat.querySelector(".typed");
+    const ph = chat.querySelector(".ph");
+    const send = document.getElementById("demo-send");
+    const status = document.getElementById("demo-status");
     const age = status.querySelector(".t");
-    const cam = document.getElementById("demo-cam");
-    const cap = win.querySelector(".capture");
-    const rect = cap.querySelector(".sel-rect");
-    const size = rect.querySelector("span");
-    const mark = cap.querySelector(".mark-box");
-    const tray = win.querySelector(".tray");
-    const ptext = tray.querySelector(".ptext");
-    const send = tray.querySelector(".send");
-    const thumbMark = tray.querySelector(".thumb i");
-    const rand = (a, b) => a + Math.random() * (b - a);
+    const sub = document.getElementById("demo-sub");
     const wait = ms => new Promise(r => setTimeout(r, ms));
     let visible = false;
     const seen = () => new Promise(r => { const t = () => visible ? r() : setTimeout(t, 400); t(); });
     new IntersectionObserver(e => { visible = e[0].isIntersecting; }).observe(win);
-    const type = async (el, text) => { for (let i = 1; i <= text.length; i++) { el.textContent = text.slice(0, i); await wait(14); } };
-    const place = (el, b) => Object.assign(el.style, { left: b.x + "px", top: b.y + "px", width: b.w + "px", height: b.h + "px" });
-    const idle = (t, s) => { status.className = "status Done"; age.textContent = t; sub.textContent = s; };
+    const idle = (t, text) => { status.className = "status Done"; age.textContent = t; sub.textContent = text; };
 
-    // An asked turn: its prompt line, then the agent's lines one by one.
-    async function turn(lines, onApply) {
-      let side = null;
+    // Types `text` in the composer and sends it.
+    async function ask(text) {
+      ph.hidden = true;
+      for (let i = 1; i <= text.length; i++) { typed.textContent = text.slice(0, i); await wait(22); }
+      await wait(300);
+      send.classList.add("press"); await wait(140); send.classList.remove("press");
+      typed.textContent = ""; ph.hidden = false;
+    }
+
+    // A turn: its prompt, then the agent's rows one by one.
+    async function turn(lines) {
       lines[0].classList.add("shown");
       status.className = "status Working"; age.textContent = "0s"; sub.textContent = "Thinking…";
-      let secs = 0, done = false;
+      let secs = 0;
       for (const p of lines.slice(1)) {
-        if (!p.matches(".gap")) await wait(p.classList.contains("mut") ? 200 : 420);
+        await wait(p.matches(".worked") ? 900 : 650);
         p.classList.add("shown");
-        log.scrollTop = log.scrollHeight;
-        if (!done) { secs += 2; age.textContent = secs + "s"; }
+        secs += 2; if (status.classList.contains("Working")) age.textContent = secs + "s";
         if (p.dataset.sub) sub.textContent = p.dataset.sub;
-        if ("apply" in p.dataset) { win.dataset.look = "sepia"; if (onApply) side = onApply(); }
+        if ("apply" in p.dataset) win.dataset.look = "sepia";
         if ("fix" in p.dataset) win.dataset.fix = "";
-        if ("done" in p.dataset) { done = true; status.className = "status Done"; age.textContent = "now"; }
-      }
-      return side;
-    }
-
-    async function theme() {
-      const ask = steps[0];
-      await wait(400);
-      await type(typed, ask.textContent.replace(/^>\s*/, ""));
-      await wait(250);
-      typed.textContent = "";
-      // The capture starts as the theme lands, while the agent still works;
-      // its prompt waits in the queue until the turn ends.
-      // (A promise returned from turn is awaited with it.)
-      if (await turn(steps.slice(0, cut), capture)) {
-        steps[cut].classList.add("shown");
-        await turn(steps.slice(cut + 1));
+        if ("done" in p.dataset) { status.className = "status Done"; age.textContent = "now"; }
       }
     }
 
-    async function capture() {
-      await wait(150);
-      cam.classList.add("hit"); await wait(250); cam.classList.remove("hit");
-      // A region somewhere in the middle of the window, a new one each time,
-      // and a mark inside it.
-      const W = win.clientWidth, H = win.clientHeight;
-      const b = { w: W * rand(.24, .36), h: H * rand(.26, .38) };
-      b.x = W * rand(.18, .82) - b.w / 2; b.y = H * rand(.32, .68) - b.h / 2;
-      const m = { w: b.w * rand(.35, .55), h: b.h * rand(.18, .3) };
-      m.x = b.x + rand(.08, .92 - m.w / b.w) * b.w; m.y = b.y + rand(.15, .85 - m.h / b.h) * b.h;
-      Object.assign(thumbMark.style, { left: (m.x - b.x) / b.w * 100 + "%", top: (m.y - b.y) / b.h * 100 + "%", width: m.w / b.w * 100 + "%", height: m.h / b.h * 100 + "%" });
-      rect.style.transition = "none";
-      place(rect, { x: b.x, y: b.y, w: 0, h: 0 });
-      size.textContent = "";
-      mark.classList.remove("on");
-      cap.classList.add("on");
-      await wait(300);
-      rect.offsetWidth;
-      rect.style.transition = "";
-      place(rect, b);
-      size.textContent = Math.round(b.w * 2) + " × " + Math.round(b.h * 2);
-      await wait(650);
-      place(mark, m);
-      mark.classList.add("on");
-      await wait(700);
-      cap.classList.remove("on");
-      ptext.textContent = "";
-      tray.classList.add("on");
-      await wait(350);
-      const ask = steps[cut + 1];
-      await type(ptext, ask.textContent.replace(/^>\s*\[Image #1\]\s*/, ""));
-      await wait(300);
-      send.classList.add("press"); await wait(150); send.classList.remove("press");
-      tray.classList.remove("on");
-      await wait(200);
-      return true;
-    }
-
+    const prompt = el => el.textContent.replace(/^shot\.png/, "").trim();
     async function play() {
       for (;;) {
         await seen();
-        term.classList.add("playing");
+        chat.classList.add("playing");
         steps.forEach(p => p.classList.remove("shown"));
-        log.scrollTop = 0;
         idle("1m", "Waiting for you");
-        await theme();
-        await wait(4000);
+        await wait(500);
+        await ask(prompt(steps[0]));
+        await turn(steps.slice(0, cut));
+        await wait(1400);
+        await ask(prompt(steps[cut]));
+        await turn(steps.slice(cut));
+        await wait(4500);
         delete win.dataset.look;
         delete win.dataset.fix;
-        await wait(800);
+        await wait(900);
       }
     }
     play();
