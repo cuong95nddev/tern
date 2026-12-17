@@ -2496,9 +2496,13 @@ impl ChatView {
                 } else {
                     again = true;
                 }
-                // Signing in belongs in the user's browser, where their accounts are.
-                if let Some(url) = url {
-                    cx.open_url(&url);
+                // Signing in belongs in the user's browser, where their accounts
+                // are. The address is the MCP server's: only a web page opens,
+                // never a file or another app's link.
+                match url {
+                    Some(url) if web_url(&url) => cx.open_url(&url),
+                    Some(url) => log::warn!("chat: an MCP sign-in address isn't a web page: {url}"),
+                    None => {},
                 }
             },
             ControlReply::Usage(usage) if t.kind == TrayKind::Usage => {
