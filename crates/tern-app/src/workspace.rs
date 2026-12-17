@@ -1864,7 +1864,7 @@ impl Workspace {
                 cx.emit(WorkspaceEvent::TabsChanged);
                 cx.notify();
             },
-            ChatEvent::Context => cx.notify(),
+            ChatEvent::Context | ChatEvent::Background => cx.notify(),
             ChatEvent::Work { cwd, paths } => {
                 if let Some(ix) = this.tabs.iter().position(|t| t.entity_id() == view.entity_id()) {
                     this.follow_work(ix, cwd.as_ref(), paths, window, cx);

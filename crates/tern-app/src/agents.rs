@@ -214,7 +214,12 @@ pub fn chat_ring_vars(scope: crate::template::Scope, view: &crate::chat_view::Ch
     if subagents > 0 {
         tip += &format!(" · {subagents} subagent{} running", if subagents == 1 { "" } else { "s" });
     }
-    let monitoring = subagents > 0 && status != ActivityStatus::Working && status != ActivityStatus::Blocked;
+    // Its commands in the background too, as Orca's "Monitoring" tells them.
+    let commands = view.background_commands();
+    if commands > 0 {
+        tip += &format!(" · {commands} background command{} running", if commands == 1 { "" } else { "s" });
+    }
+    let monitoring = (subagents > 0 || commands > 0) && status != ActivityStatus::Working && status != ActivityStatus::Blocked;
     let time = match status {
         ActivityStatus::Working => working_label(since),
         _ => ago_label(since),

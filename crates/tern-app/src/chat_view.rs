@@ -132,6 +132,8 @@ pub enum ChatEvent {
     Status,
     /// How full its context window is changed.
     Context,
+    /// How many subagents or background commands it runs changed.
+    Background,
     /// Its handoff changed, or the conversation it is in: the session
     /// should be saved.
     Conversation,
@@ -421,6 +423,8 @@ pub struct ChatView {
     /// Redraws each second while a subagent or background work runs after
     /// its turn: their times go on.
     _bg_ticker: Option<Task<()>>,
+    /// The subagents and background commands it ran when last told.
+    told_background: (usize, usize),
     /// The limit it keeps.
     guard: ContextGuard,
     /// The handoff it can go on from.
@@ -598,6 +602,7 @@ impl ChatView {
             stopping: HashSet::new(),
             background_open: false,
             _bg_ticker: None,
+            told_background: (0, 0),
             guard: ContextGuard::new_tab(cx),
             handoff: Handoff::default(),
             waiting_for_start: None,
@@ -878,6 +883,11 @@ impl ChatView {
     /// The subagents it started that still run, at any depth.
     pub fn running_subagents(&self) -> usize {
         self.t.running_agents()
+    }
+
+    /// The commands (shells, monitors) it runs in the background.
+    pub fn background_commands(&self) -> usize {
+        self.t.background.iter().filter(|b| !b.is_agent()).count()
     }
 
     pub fn recent(&self) -> tern_chat::Recent {
@@ -3971,6 +3981,11 @@ impl ChatView {
         }
         if self.background_open && self.t.background.is_empty() {
             self.background_open = false;
+        }
+        let now = (self.running_subagents(), self.background_commands());
+        if now != self.told_background {
+            self.told_background = now;
+            cx.emit(ChatEvent::Background);
         }
     }
 
