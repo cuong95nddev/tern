@@ -694,11 +694,6 @@ impl ContextCard {
         self.shown = Some(shown);
     }
 
-    /// The limit is being typed.
-    pub fn typing(&self, window: &Window, cx: &App) -> bool {
-        self.input.as_ref().is_some_and(|(i, _)| i.read(cx).focus_handle(cx).is_focused(window))
-    }
-
     /// The limit field, made once, showing the limit while it isn't typed in.
     fn input(&mut self, limit: u8, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
         let input = match &self.input {

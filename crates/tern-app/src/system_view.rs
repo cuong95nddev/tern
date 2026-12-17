@@ -1,5 +1,4 @@
-//! How busy the machine is, in the agents panel's foot (template
-//! `agents.system`) and as a widget (template `system`): the CPU's load as a sparkline of its last samples and the
+//! How busy the machine is, as a widget (template `system`): the CPU's load as a sparkline of its last samples and the
 //! memory in use as a bar. The numbers come from the app's one store
 //! ([`crate::system`]). A click opens the Resources card over it: what
 //! each terminal uses ([`crate::resources_view`]).
@@ -13,8 +12,6 @@ use crate::template::{self, Framed};
 use crate::usage_view::Trigger;
 
 pub struct SystemView {
-    /// In the agents panel's foot, not a widget.
-    foot: bool,
     store: Entity<SystemStore>,
     card: Entity<ResourcesView>,
     /// The card is open.
@@ -30,7 +27,7 @@ impl Focusable for SystemView {
 }
 
 impl SystemView {
-    pub fn new(foot: bool, cx: &mut Context<Self>) -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         let store = system::store(cx);
         let card = cx.new(ResourcesView::new);
         let subs = vec![
@@ -40,7 +37,7 @@ impl SystemView {
                 cx.notify();
             }),
         ];
-        Self { foot, store, card, open: false, focus: cx.focus_handle(), _subs: subs }
+        Self { store, card, open: false, focus: cx.focus_handle(), _subs: subs }
     }
 
     /// Open the Resources card (Show Resources).
@@ -91,7 +88,7 @@ impl Render for SystemView {
         let focus = &self.focus;
         let (me, card, open) = (cx.entity().downgrade(), self.card.clone(), self.open);
         template::render(
-            if self.foot { "agents.system" } else { "system" },
+            "system",
             scope,
             &mut |name, _, f| match (name, f) {
                 ("panel", Framed::Box(d)) => d.track_focus(focus).into_any_element(),

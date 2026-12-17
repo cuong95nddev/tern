@@ -320,27 +320,10 @@ pub const ELEMENTS: &[Element] = &[
     },
     Element {
         name: "agents.footer",
-        about: "The agents panel's foot: Settings, Keep Awake, the CPU and memory, and an update when there is one over them",
+        about: "The agents panel's foot: Settings, Keep Awake, and an update when there is one over them",
         groups: &[&[("padding_x", Len, "8"), ("padding_top", Len, "4"), ("padding_bottom", Len, "8"), ("gap", Len, "2")]],
     },
     simple!("agents.footer.button", "A button in the agents panel's foot"),
-    Element {
-        name: "agents.system",
-        about: "The CPU and memory in the agents panel's foot, in words. A click opens the Resources card",
-        groups: &[&[
-            ("height", Len, "$row_height"),
-            ("padding_x", Len, "6"),
-            ("gap", Len, "10"),
-            ("label_gap", Len, "4"),
-            ("font_size", Len, "$text_xs"),
-            ("text", Color, "$text_muted"),
-        ]],
-    },
-    Element {
-        name: "agents.system.number",
-        about: "A percent there; `critical` is its color from 95%",
-        groups: &[&[("critical", Color, "$danger.background")]],
-    },
     Element { name: "agents.footer.update", about: "The agents panel's update pill", groups: &[&[("radius", Len, "9999")]] },
     Element {
         name: "details",
@@ -444,6 +427,53 @@ pub const ELEMENTS: &[Element] = &[
         about: "A running service's dot",
         groups: &[&[("width", Len, "7"), ("height", Len, "7"), ("radius", Len, "4"), ("background", Color, "$success.background")]],
     },
+    Element {
+        name: "details.meter",
+        about: "A line of numbers with a bar, as T3 Code's: the context window, CPU, memory, disk",
+        groups: &[&[
+            ("height", Len, "1.5rem"),
+            ("padding_x", Len, "0.375rem"),
+            ("gap", Len, "0.5rem"),
+            ("radius", Len, "8"),
+            ("font_size", Len, "0.75rem"),
+        ]],
+    },
+    Element {
+        name: "details.meter.label",
+        about: "Its name; the names of a part line up",
+        groups: &[&[("font_size", Len, "0.75rem"), ("font_weight", Num, "400"), ("text", Color, "$text_muted")]],
+    },
+    Element {
+        name: "details.meter.bar",
+        about: "Its bar's room: as tall as the mark on it",
+        groups: &[&[("height", Len, "9"), ("min_width", Len, "2rem")]],
+    },
+    Element {
+        name: "details.meter.mark",
+        about: "Where the context hands off, on its bar",
+        groups: &[&[("width", Len, "2"), ("height", Len, "9"), ("radius", Len, "1"), ("background", Color, "$warning.background")]],
+    },
+    Element {
+        name: "details.meter.track",
+        about: "Its bar; `details.meter.fill` is the part in use",
+        groups: &[&[("height", Len, "3"), ("radius", Len, "2"), ("background", Color, "$text_muted/25")]],
+    },
+    Element {
+        name: "details.meter.fill",
+        about: "The part in use on its bar; `warning` and `critical` are its colors, and its value's, when it runs high",
+        groups: &[&[
+            ("min_width", Len, "6"),
+            ("radius", Len, "2"),
+            ("background", Color, "$text_muted"),
+            ("warning", Color, "$warning.background"),
+            ("critical", Color, "$danger.background"),
+        ]],
+    },
+    Element {
+        name: "details.meter.value",
+        about: "Its numbers; the numbers of a part line up at their end",
+        groups: &[&[("font_size", Len, "0.75rem"), ("font_weight", Num, "500"), ("text", Color, "$foreground/80")]],
+    },
     simple!("details.button", "A small button in a line of the details card"),
     Element {
         name: "details.menu",
@@ -539,9 +569,14 @@ pub const ELEMENTS: &[Element] = &[
         groups: &[&[("space", Len, "8"), ("pad", Len, "4")]],
     },
     Element {
+        name: "agents.folder.icon",
+        about: "The open folder before a workspace's name heading its group in the agents panel",
+        groups: &[&[("size", Len, "15"), ("text", Color, "$text_muted")]],
+    },
+    Element {
         name: "agents.folder.mark",
         about: "A workspace's name heading its group in the agents panel",
-        groups: &[&[("height", Len, "22"), ("font_size", Len, "$text_sm"), ("font_weight", Num, "600"), ("text", Color, "$text")]],
+        groups: &[&[("height", Len, "22"), ("font_size", Len, "$text_sm"), ("font_weight", Num, "500"), ("text", Color, "$text")]],
     },
     Element {
         name: "agents.folder",
@@ -563,16 +598,6 @@ pub const ELEMENTS: &[Element] = &[
             ("active_background", Color, ""),
             ("active_text", Color, ""),
             ("removing_opacity", Num, "0.55"),
-        ]],
-    },
-    Element {
-        name: "agents.folder.caption",
-        about: "A workspace's name in the agents panel, heading its card",
-        groups: &[&[
-            ("font_size", Len, "$text_sm"),
-            ("font_weight", Num, "600"),
-            ("text", Color, "$text"),
-            ("text_transform", Text, "none"),
         ]],
     },
     Element {
@@ -600,11 +625,11 @@ the folder holds several)",
             ("font_size", Len, "$text_xs"),
             ("font_weight", Num, "400"),
             ("text", Color, "$text_muted"),
-            ("gap", Len, "3"),
-            ("padding_x", Len, "5"),
-            ("radius", Len, "4"),
-            ("background", Color, "$foreground/6"),
-            ("icon_size", Len, "10"),
+            ("gap", Len, "4"),
+            ("padding_x", Len, "0"),
+            ("radius", Len, "0"),
+            ("background", Color, ""),
+            ("icon_size", Len, "12"),
             ("max_width", Len, "160"),
         ]],
     },
@@ -664,11 +689,6 @@ the folder holds several)",
         groups: &[&[("padding_x", Len, "8"), ("padding_y", Len, "12"), ("font_size", Len, "$text_sm"), ("text", Color, "$text_muted")]],
     },
     Element {
-        name: "agents.thread.working",
-        about: "\"Working\" on a thread's card",
-        groups: &[&[("font_weight", Num, "500"), ("text", Color, "$info.background")]],
-    },
-    Element {
         name: "agents.thread.wakes",
         about: "When a snoozed thread wakes, on its card, and its clock",
         groups: &[&[("text", Color, "$info.background"), ("gap", Len, "4"), ("icon_size", Len, "12")]],
@@ -677,16 +697,6 @@ the folder holds several)",
         name: "agents.thread.woke",
         about: "\"Woke\" on the card of a thread back from a snooze",
         groups: &[&[("font_weight", Num, "500"), ("text", Color, "$warning"), ("gap", Len, "4")]],
-    },
-    Element {
-        name: "agents.thread.needs",
-        about: "\"Approval\" on a thread's card",
-        groups: &[&[("font_weight", Num, "500"), ("text", Color, "$warning.background")]],
-    },
-    Element {
-        name: "agents.thread.done",
-        about: "\"Done\" on a thread's card",
-        groups: &[&[("font_weight", Num, "500"), ("text", Color, "$success.background")]],
     },
     Element {
         name: "agents.thread.line",
@@ -737,7 +747,6 @@ the folder holds several)",
         about: "The branch mark on a thread card's last line",
         groups: &[&[("size", Len, "14"), ("text", Color, "$text_muted")]],
     },
-    Element { name: "agents.thread.agent", about: "The agent's icon at a thread card's right", groups: &[&[("opacity", Num, "0.6")]] },
     Element {
         name: "agents.thread.project",
         about: "A thread card's folder name: whole up to `max_width`, then cut; the branch after it gives way first",
@@ -898,6 +907,29 @@ the folder holds several)",
         groups: &[&[("width", Len, "280"), ("gap", Len, "0")]],
     },
     Element {
+        name: "agents.pick.group",
+        about: "The Projects menu's first row: how the agents panel groups its agents (Threads or Folders), a line under it",
+        groups: &[&[
+            ("height", Len, "36"),
+            ("padding_x", Len, "8"),
+            ("margin_bottom", Len, "4"),
+            ("font_size", Len, "$text_sm"),
+            ("text", Color, "$text_muted"),
+            ("border_bottom_width", Len, "1"),
+            ("border", Color, "$border"),
+        ]],
+    },
+    Element {
+        name: "agents.pick.group.switch",
+        about: "The Threads / Folders switch in that row",
+        groups: &[&[("gap", Len, "2"), ("padding", Len, "2"), ("radius", Len, "6"), ("background", Color, "$foreground/6")]],
+    },
+    Element {
+        name: "agents.pick.group.item",
+        about: "Threads or Folders in that switch",
+        groups: &[&[("height", Len, "22"), ("padding_x", Len, "8")]],
+    },
+    Element {
         name: "agents.pick.marks",
         about: "The marks of the projects the agents panel is filtered to, on its Projects button: stacked like avatars, +N for the rest",
         // What the last mark runs on past its slot: mark width less slot width.
@@ -972,11 +1004,6 @@ the folder holds several)",
         name: "agents.guide",
         about: "An indent guide in the agents panel: one a tree level, the line at its left",
         groups: &[&[("width", Len, "9"), ("margin_left", Len, "7"), ("border", Color, "$border")]],
-    },
-    Element {
-        name: "agents.folder.needs",
-        about: "How many of a workspace's agents wait for you (\"1 needs you\"), in place of its dot",
-        groups: &[&[("font_weight", Num, "400"), ("text", Color, "$warning.background")]],
     },
     Element {
         name: "agents.tab",
@@ -1609,6 +1636,138 @@ the folder holds several)",
     Element { name: "chat.diffs.name", about: "A changed file's name", groups: &[&[("text", Color, "$foreground")]] },
     Element { name: "chat.diffs.dir", about: "A changed file's folder, dim", groups: &[&[("text", Color, "$muted.foreground")]] },
     Element { name: "chat.diffs.patches", about: "A changed file's edits, opened: a diff each", groups: &[&[("padding_left", Len, "8")]] },
+    Element {
+        name: "chat.agent",
+        about: "A subagent's card, as T3 Code draws it: its mark, title, what it does or found, how long it ran; click to open its conversation",
+        groups: &[&[
+            ("gap", Len, "10"),
+            ("padding_x", Len, "8"),
+            ("padding_y", Len, "6"),
+            ("radius", Len, "8"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$foreground/9"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$muted.foreground"),
+            ("hover_background", Color, "$foreground/4"),
+        ]],
+    },
+    Element {
+        name: "chat.agent.avatar",
+        about: "A subagent's round mark, its state's dot at its corner",
+        groups: &[&[("width", Len, "24"), ("height", Len, "24"), ("radius", Len, "12"), ("background", Color, "$foreground/7")]],
+    },
+    Element {
+        name: "chat.agent.bot",
+        about: "The bot in a subagent's mark",
+        groups: &[&[("width", Len, "0.875rem"), ("height", Len, "0.875rem"), ("text", Color, "$foreground")]],
+    },
+    Element {
+        name: "chat.agent.dot",
+        about: "A subagent's state on its mark: running, done, failed, stopped",
+        groups: &[&[
+            ("width", Len, "8"),
+            ("height", Len, "8"),
+            ("radius", Len, "4"),
+            ("border_width", Len, "1.5"),
+            ("border", Color, "$background"),
+            ("background", Color, "$base.cyan"),
+            ("done_background", Color, "$success"),
+            ("failed_background", Color, "$danger"),
+            ("stopped_background", Color, "$muted.foreground"),
+            ("waiting_background", Color, "$warning"),
+        ]],
+    },
+    Element { name: "chat.agent.head", about: "A subagent card's title line", groups: &[&[("gap", Len, "6")]] },
+    Element {
+        name: "chat.agent.title",
+        about: "A subagent's title",
+        groups: &[&[("font_size", Len, "$text_xs"), ("font_weight", Num, "500"), ("text", Color, "$foreground")]],
+    },
+    Element {
+        name: "chat.agent.detail",
+        about: "What a subagent does now, or what it found",
+        groups: &[&[("font_size", Len, "0.6875rem"), ("text", Color, "$muted.foreground"), ("failed_text", Color, "$danger")]],
+    },
+    Element {
+        name: "chat.agent.meta",
+        about: "A subagent's kind, model, tokens and time",
+        groups: &[&[("font_size", Len, "0.6875rem"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "chat.agent.tag",
+        about: "A subagent's Background mark, and its news (Finished, Failed)",
+        groups: &[&[
+            ("font_size", Len, "0.625rem"),
+            ("padding_x", Len, "5"),
+            ("radius", Len, "4"),
+            ("background", Color, "$foreground/7"),
+            ("text", Color, "$muted.foreground"),
+            ("failed_text", Color, "$danger"),
+        ]],
+    },
+    Element {
+        name: "chat.agents",
+        about: "Subagents started together, as one line: their marks, how many, how they stand; click to list them",
+        groups: &[&[
+            ("height", Len, "1.75rem"),
+            ("gap", Len, "8"),
+            ("font_size", Len, "$text_sm"),
+            ("text", Color, "$muted.foreground"),
+            ("hover_text", Color, "$foreground"),
+            ("live_text", Color, "$base.cyan"),
+            ("failed_text", Color, "$danger"),
+        ]],
+    },
+    Element {
+        name: "chat.agent_head",
+        about: "Over a subagent's conversation: back to the one that started it, its title, how it stands, Stop",
+        groups: &[&[
+            ("gap", Len, "8"),
+            ("padding_x", Len, "12"),
+            ("padding_y", Len, "6"),
+            ("border_bottom_width", Len, "1"),
+            ("border", Color, "$border"),
+            ("background", Color, "$background"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$muted.foreground"),
+        ]],
+    },
+    Element {
+        name: "chat.agent_foot",
+        about: "In the message box's place under a subagent's conversation: it runs on its own",
+        groups: &[&[
+            ("gap", Len, "8"),
+            ("padding_x", Len, "12"),
+            ("padding_y", Len, "8"),
+            ("radius", Len, "10"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$foreground/9"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$muted.foreground"),
+        ]],
+    },
+    Element {
+        name: "chat.background",
+        about: "Over the message box: the work running in the background (subagents, commands), Details and Stop",
+        groups: &[&[
+            ("gap", Len, "6"),
+            ("padding_x", Len, "10"),
+            ("padding_y", Len, "4"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$muted.foreground"),
+        ]],
+    },
+    Element {
+        name: "chat.background.row",
+        about: "A piece of background work, listed: its kind, its name; it opens a subagent",
+        groups: &[&[
+            ("gap", Len, "6"),
+            ("height", Len, "1.5rem"),
+            ("padding_x", Len, "6"),
+            ("radius", Len, "6"),
+            ("hover_background", Color, "$foreground/5"),
+        ]],
+    },
     Element {
         name: "chat.find",
         about: "Find in chat (⌘F): the bar over the chat's top right corner, and the matches it marks in replies",
@@ -2618,34 +2777,6 @@ the folder holds several)",
         groups: &[&[("gap", Len, "6"), ("padding_x", Len, "8"), ("font_size", Len, "$text_sm"), ("text", Color, "$muted.foreground")]],
     },
     Element {
-        name: "chat.context",
-        about: "How full the context window is, by the send button: the percent in a ring. With a limit the ring is full where \
-                it hands off; `near_text` colors both close to that, `critical_text` in a nearly full window",
-        groups: &[&[
-            ("width", Len, "18"),
-            ("height", Len, "18"),
-            ("margin_x", Len, "4"),
-            ("font_size", Len, "8"),
-            ("font_weight", Num, "600"),
-            ("line_height", Len, "10"),
-            ("text", Color, "$foreground"),
-            ("near_text", Color, "$warning.background"),
-            ("critical_text", Color, "$danger.background"),
-        ]],
-    },
-    Element {
-        name: "chat.context.ring",
-        about: "The ring around the context's percent",
-        groups: &[&[
-            ("width", Len, "18"),
-            ("height", Len, "18"),
-            ("stroke_width", Len, "1.25"),
-            ("text", Color, "$muted.foreground"),
-            ("track", Color, "$muted.foreground/25"),
-            ("spin", Num, "0"),
-        ]],
-    },
-    Element {
         name: "chat.usage",
         about: "The account's limits in a chat's message box (the usage bar's numbers). Clicking them opens `usage.card`",
         groups: &[&[
@@ -2663,13 +2794,10 @@ the folder holds several)",
         about: "The account's name before its limits in a chat's message box",
         groups: &[&[("text", Color, "$foreground"), ("font_weight", Num, "500")]],
     },
-    Element { name: "chat.context.anchor", about: "Holds the context ring and, while the pointer is on it, its card", groups: &[&[]] },
     Element {
         name: "chat.context.card",
-        about: "How full the context window is, its limit and its handoff, over the ring while the pointer is on either",
+        about: "How full the context window is, its limit and its handoff: under the details card's Context line, once clicked",
         groups: &[&[
-            ("bottom", Len, "28"),
-            ("right", Len, "-8"),
             ("width", Len, "288"),
             ("padding", Len, "16"),
             ("gap", Len, "8"),
@@ -4425,6 +4553,13 @@ pub struct LooksData {
     base: Option<Hsla>,
 }
 
+impl LooksData {
+    /// Element `name`'s properties that have a value.
+    pub fn props_of<'a>(&'a self, name: &'a str) -> impl Iterator<Item = (&'static str, &'a Val)> + 'a {
+        self.props.iter().filter(move |((el, _), _)| *el == name).map(|((_, prop), v)| (*prop, v))
+    }
+}
+
 /// [`LooksData`], cheap to clone, so an [`El`] holds it without borrowing
 /// the app.
 #[derive(Clone, Default)]
@@ -4779,7 +4914,7 @@ pub fn parse_color(raw: &str) -> Option<Hsla> {
 }
 
 /// The theme's colors by field name (`muted_foreground`, `tab_bar`).
-fn theme_colors(theme: &ThemeColor) -> HashMap<String, Hsla> {
+pub fn theme_colors(theme: &ThemeColor) -> HashMap<String, Hsla> {
     let Ok(serde_json::Value::Object(m)) = serde_json::to_value(theme) else { return HashMap::new() };
     m.into_iter().filter_map(|(k, v)| Some((k, serde_json::from_value(v).ok()?))).collect()
 }

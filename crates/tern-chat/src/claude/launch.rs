@@ -154,6 +154,7 @@ pub mod wire {
             Control::TitleFor { about } => json!({ "subtype": "generate_session_title", "description": about, "persist": false }),
             Control::Settings => json!({ "subtype": "get_settings" }),
             Control::Rename { title } => json!({ "subtype": "rename_session", "title": title, "source": "host" }),
+            Control::StopTask { task_id } => json!({ "subtype": "stop_task", "task_id": task_id }),
         };
         let id = new_session_id();
         (id.clone(), json!({ "type": "control_request", "request_id": id, "request": request }).to_string())
@@ -395,6 +396,7 @@ mod tests {
             input: serde_json::json!({}),
             suggestions: serde_json::Value::Null,
             answer: None,
+            agent: None,
         };
         let line: serde_json::Value = serde_json::from_str(&wire::answer(&ask, &Answer::DenyWith("use y".into()))).unwrap();
         let response = &line["response"]["response"];

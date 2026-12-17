@@ -462,6 +462,11 @@ pub fn line(tool: &Tool, cwd: Option<&Path>) -> (String, String) {
     }
 }
 
+/// Tool `name` starts a subagent (Claude's Agent, once Task).
+pub fn is_agent_tool(name: &str) -> bool {
+    matches!(name, "Task" | "Agent")
+}
+
 /// The argument a call of an unknown tool is best told by.
 fn primary_arg(input: &Value) -> String {
     let arg = ["query", "pattern", "directory", "command", "cmd", "url", "description"]

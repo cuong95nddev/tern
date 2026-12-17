@@ -257,6 +257,7 @@ impl OpenCodeDriver {
             input,
             suggestions: Value::Null,
             answer: None,
+            agent: None,
         }));
         None
     }

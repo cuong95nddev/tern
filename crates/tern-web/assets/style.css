@@ -467,38 +467,130 @@ button.danger { color: var(--bad); }
 .form-help { font-size: 12px; color: var(--muted); }
 .link { color: var(--accent); }
 
-#chat-compose {
+/* ---- The app's templates (template.js) -----------------------------------
+   Boxes as gpui lays them out: flex, a column unless said, each the place
+   its absolute children sit in. Sizes in rems are the app's UI font size. */
+
+#chat-view {
+  background: var(--chat-bg, var(--bg));
+  color: var(--chat-fg, var(--fg));
+  font-family: var(--chat-font, inherit);
+  font-size: var(--chat-size, 15px);
+}
+#chat-view #chat-list { display: block; max-width: none; gap: 0; line-height: 1.618; }
+#chat-view #chat-scroll { padding: 0 14px; }
+/* gpui's text keeps its line breaks and wraps at the box's width. */
+.tpl { display: flex; position: relative; box-sizing: border-box; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tpl-trunc { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.tpl-clamp { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: var(--clamp); overflow: hidden; }
+.tpl-icon {
   flex: none;
-  display: flex;
-  gap: 6px;
-  padding: 8px;
-  padding-bottom: max(8px, env(safe-area-inset-bottom));
-  border-top: 1px solid var(--line);
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  background-color: currentColor;
+  -webkit-mask: var(--icon) center / contain no-repeat;
+  mask: var(--icon) center / contain no-repeat;
 }
-#chat-compose[hidden] { display: none; }
-html.keyboard #chat-compose { background: var(--dock); }
-#chat-text {
-  flex: 1;
+.tpl-logo { flex: none; width: 1em; height: 1em; }
+.tpl-ring { flex: none; width: 1em; height: 1em; }
+.tpl-press { cursor: pointer; }
+.tpl-scroll { overflow: auto !important; }
+.tpl-output { margin: 0; font: var(--chat-mono-size, 12px)/1.45 var(--chat-mono, Menlo, monospace); white-space: pre-wrap; overflow-wrap: anywhere; }
+.tpl-shimmer {
+  background: linear-gradient(90deg, currentColor 40%, var(--chat-fg, #fff) 50%, currentColor 60%) 0 0 / 300% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: tpl-shimmer 2s linear infinite;
+}
+@keyframes tpl-shimmer { from { background-position: 100% 0; } to { background-position: 0 0; } }
+.tpl-spin { animation: spin 0.8s linear infinite; }
+
+/* gpui-kit's Button: its variant's colors, its size's room. */
+.tpl-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: calc(var(--tpl-rem) * 0.5);
   min-width: 0;
-  resize: none;
-  max-height: 35vh;
+  margin: 0;
+  padding: 0;
   font: inherit;
-  font-size: 16px;
+  line-height: 1.25;
+  white-space: nowrap;
+  cursor: default;
+  background: var(--bg);
   color: var(--fg);
-  background: var(--raised);
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 8px 12px;
+  border: 0 solid var(--bd);
+  border-radius: var(--tpl-radius);
 }
-#chat-text:focus { outline: none; border-color: var(--accent); }
-#chat-send { padding: 0 16px; font-weight: 600; }
-#chat-send:disabled { color: var(--muted); cursor: default; }
-body.view-only #chat-compose { display: none; }
+.tpl-btn.tpl-bordered { border-width: 1px; }
+@media (hover: hover) { .tpl-btn:not(:disabled):hover { background: var(--bg-h); color: var(--fg-h); } }
+.tpl-btn:not(:disabled):active { background: var(--bg-a); }
+.tpl-btn.tpl-xsmall { height: calc(var(--tpl-rem) * 1.25); padding: 0 calc(var(--tpl-rem) * 0.25); font-size: calc(var(--tpl-rem) * 0.75); gap: calc(var(--tpl-rem) * 0.25); }
+.tpl-btn.tpl-small { height: calc(var(--tpl-rem) * 1.5); padding: 0 calc(var(--tpl-rem) * 0.5); font-size: calc(var(--tpl-rem) * 0.875); gap: calc(var(--tpl-rem) * 0.25); }
+.tpl-btn.tpl-medium { height: calc(var(--tpl-rem) * 2); padding: 0 calc(var(--tpl-rem) * 0.625); font-size: calc(var(--tpl-rem) * 0.875); }
+.tpl-btn.tpl-large { height: calc(var(--tpl-rem) * 2); padding: 0 calc(var(--tpl-rem) * 0.75); font-size: var(--tpl-rem); }
+.tpl-btn.tpl-icon-only { padding: 0; }
+.tpl-btn.tpl-icon-only.tpl-xsmall { width: calc(var(--tpl-rem) * 1.25); }
+.tpl-btn.tpl-icon-only.tpl-small { width: calc(var(--tpl-rem) * 1.5); }
+.tpl-btn.tpl-icon-only.tpl-medium, .tpl-btn.tpl-icon-only.tpl-large { width: calc(var(--tpl-rem) * 2); }
+.tpl-btn.tpl-text { padding: 0; height: auto; }
+.tpl-btn .tpl-icon { font-size: var(--tpl-rem); }
+.tpl-btn.tpl-xsmall .tpl-icon { font-size: calc(var(--tpl-rem) * 0.75); }
+.tpl-btn.tpl-small .tpl-icon { font-size: calc(var(--tpl-rem) * 0.875); }
+.tpl-btn.tpl-large .tpl-icon { font-size: calc(var(--tpl-rem) * 1.5); }
+.tpl-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tpl-hint { font-size: calc(var(--tpl-rem) * 0.625); font-weight: 500; opacity: 0.7; }
+#chat-view .diff { background: var(--tpl-diff-bg, transparent); border-color: var(--tpl-diff-line, var(--line)); max-height: none; }
+#chat-view .diff span { display: block; margin: 0 -10px; padding: 0 10px; }
+#chat-view .diff .add { background: var(--tpl-add-bg); color: inherit; }
+#chat-view .diff .del { background: var(--tpl-del-bg); color: inherit; }
+#chat-view .diff .hunk { color: var(--chat-muted, var(--muted)); }
+/* The message box's place, drawn from the chat template's foot. */
+#chat-head { flex: none; }
+#chat-head[hidden] { display: none; }
+#chat-foot { flex: none; padding-bottom: env(safe-area-inset-bottom); }
+#chat-foot:empty { display: none; }
+/* gpui's text boxes as the cards draw them: no look of their own. */
+.tpl-textarea {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  resize: none;
+  overflow-y: hidden;
+  font: inherit;
+  line-height: 1.5;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  outline: none;
+}
+.tpl-textarea::placeholder, .tpl-field::placeholder { color: var(--chat-muted, var(--muted)); }
+/* A phone zooms into a box with text under 16px. */
+@media (pointer: coarse) { .tpl-textarea, .tpl-field { font-size: max(16px, 1em); } }
+/* gpui-kit's Input: the theme's input border and radius, 2rem tall. */
+.tpl-field {
+  box-sizing: border-box;
+  width: 100%;
+  height: calc(var(--tpl-rem) * 2);
+  padding: 0 calc(var(--tpl-rem) * 0.75);
+  font: inherit;
+  font-size: calc(var(--tpl-rem) * 0.875);
+  color: inherit;
+  background: var(--chat-bg, transparent);
+  border: 1px solid var(--tpl-input, var(--line));
+  border-radius: var(--tpl-radius);
+  outline: none;
+}
+.tpl-field:focus { border-color: var(--tpl-ring, var(--accent)); }
 
 @media (pointer: coarse) {
   .row-head { font-size: 15px; padding: 8px 6px; }
   .actions button, .options button { padding: 10px 16px; font-size: 16px; }
-  #chat-send { padding: 0 18px; }
   #bar .bell { width: 44px; height: 44px; padding: 9px; }
 }
 #chat-view-only { flex: none; border-top: 1px solid var(--line); padding-bottom: max(12px, env(safe-area-inset-bottom)); }

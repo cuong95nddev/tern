@@ -3,11 +3,12 @@
 // notifications the server pushes (see push.rs) while the page is closed.
 "use strict";
 
-const CACHE = "tern-shell-1";
+const CACHE = "tern-shell-2";
 const SHELL = [
   "/",
   "/app.js",
   "/chat.js",
+  "/template.js",
   "/style.css",
   "/manifest.json",
   "/icon-192.png",

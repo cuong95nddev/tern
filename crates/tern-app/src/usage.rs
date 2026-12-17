@@ -9,6 +9,9 @@
 //! off when the service says no. Each account's last answer and when to
 //! ask next are kept in the cache folder, shared by every Tern running, so
 //! a restart or a second Tern doesn't ask again before it is due.
+//!
+//! Between reads, a Claude Code tab's status line brings its account's
+//! session and weekly numbers as they change (see [`Live`]), as in Orca.
 
 use std::collections::HashMap;
 #[cfg(not(windows))]
@@ -31,8 +34,9 @@ const AGENT: &str = "claude-code/2.1.0";
 pub const DASHBOARD: &str = "https://claude.ai/settings/usage";
 pub const STATUS_PAGE: &str = "https://status.anthropic.com";
 
-/// The service rate limits the endpoint, and the numbers move slowly.
-const REFRESH: Duration = Duration::from_secs(10 * 60);
+/// The service rate limits the endpoint; T3 Code asks it every 5 minutes
+/// too.
+const REFRESH: Duration = Duration::from_secs(5 * 60);
 const RATE_LIMITED: Duration = Duration::from_secs(30 * 60);
 /// A read that failed (offline, the service down) is tried again sooner.
 const ERROR_BACKOFF: Duration = Duration::from_secs(5 * 60);
@@ -125,6 +129,61 @@ pub struct Report {
     pub limits: Vec<Limit>,
     /// Usage credits past the plan's limits: `Off`, `$1.20`, `$1.20 of $50.00`.
     pub extra: Option<String>,
+}
+
+/// The session and weekly numbers a Claude Code status line's input
+/// carries (`rate_limits`, Claude Code 2.1.80 on), from the answers to its
+/// own requests: fresher than a read, but without the per-model limits
+/// and the credits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Live {
+    pub session: Option<LiveLimit>,
+    pub weekly: Option<LiveLimit>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveLimit {
+    /// Percent, 0 to 100.
+    pub used: f32,
+    pub resets_at: Option<SystemTime>,
+}
+
+impl Live {
+    /// The numbers in status line input `line`; none without any.
+    pub fn read(line: &serde_json::Value) -> Option<Self> {
+        let limits = line.get("rate_limits")?;
+        let window = |key: &str| {
+            let w = limits.get(key)?;
+            // `utilization` is the endpoint's name for it: taken should
+            // the status line's change.
+            let used = w.get("used_percentage").or_else(|| w.get("utilization")).and_then(serde_json::Value::as_f64)?;
+            let resets_at = match w.get("resets_at") {
+                Some(serde_json::Value::Number(n)) => n.as_f64().filter(|s| *s > 0.).map(|s| UNIX_EPOCH + Duration::from_secs_f64(s)),
+                Some(serde_json::Value::String(t)) => timestamp(t),
+                _ => None,
+            };
+            Some(LiveLimit { used: used.clamp(0., 100.) as f32, resets_at })
+        };
+        let live = Self { session: window("five_hour"), weekly: window("seven_day") };
+        (live.session.is_some() || live.weekly.is_some()).then_some(live)
+    }
+
+    /// `report` with these numbers for its session and weekly limits; the
+    /// others as they were.
+    fn apply(&self, report: &mut Report) {
+        for (name, short, length, l) in [("Session", "5h", SESSION, self.session), ("Weekly", "W", WEEK, self.weekly)] {
+            let Some(l) = l else { continue };
+            let limit = Limit { name: name.into(), short: short.into(), used: l.used, resets_at: l.resets_at, length };
+            match report.limits.iter_mut().find(|x| x.name == name) {
+                Some(x) => *x = limit,
+                // Before the endpoint's other limits, as it orders them.
+                None => {
+                    let at = if name == "Session" { 0 } else { report.limits.iter().take_while(|x| x.name == "Session").count() };
+                    report.limits.insert(at, limit);
+                },
+            }
+        }
+    }
 }
 
 /// Where an agent's account quota comes from, for the usage monitor: one
@@ -337,6 +396,9 @@ pub struct AccountUsage {
     /// A click asked for this read.
     forced: bool,
     manual: Option<Instant>,
+    /// The last numbers a status line brought, and when: a read answered
+    /// before them doesn't take them back.
+    live: Option<(SystemTime, Live)>,
 }
 
 impl AccountUsage {
@@ -352,6 +414,7 @@ impl AccountUsage {
             due: Instant::now(),
             forced: false,
             manual: None,
+            live: None,
         }
     }
 
@@ -369,6 +432,7 @@ impl AccountUsage {
             due: Instant::now(),
             forced: false,
             manual: None,
+            live: None,
         }
     }
 }
@@ -517,6 +581,28 @@ impl UsageStore {
         cx.notify();
     }
 
+    /// A status line of a tab running as account `id` brought `live`.
+    /// Its input comes several times a second while Claude works: only a
+    /// change, or a minute gone, redraws.
+    pub fn live(&mut self, id: &str, live: Live, cx: &mut Context<Self>) {
+        let now = SystemTime::now();
+        let a = self.account(id);
+        let changed = a.live.is_none_or(|(at, l)| l != live || now.duration_since(at).unwrap_or_default() >= Duration::from_secs(60));
+        if !changed {
+            return;
+        }
+        a.live = Some((now, live));
+        live.apply(a.report.get_or_insert_with(Report::default));
+        a.updated = Some(now);
+        a.checked = true;
+        // The numbers are fresh again: no "Out of date". A sign-in the
+        // service rejected still says so.
+        if !a.rejected {
+            a.error = None;
+        }
+        cx.notify();
+    }
+
     fn take(&mut self, id: &str, o: Outcome, cx: &mut Context<Self>) {
         // Removed meanwhile.
         let Some(a) = self.accounts.get_mut(id) else { return };
@@ -526,6 +612,10 @@ impl UsageStore {
         a.error = o.error;
         a.updated = o.read_at;
         a.rejected = o.rejected;
+        if let Some((at, live)) = a.live.filter(|(at, _)| o.read_at.is_none_or(|r| r < *at)) {
+            live.apply(a.report.get_or_insert_with(Report::default));
+            a.updated = Some(at);
+        }
         let mut wait = o.next_at.duration_since(SystemTime::now()).unwrap_or_default();
         // A rejected sign-in waits long to ask the service again, but
         // signing in again (here or in another Tab) is seen sooner: `read`
@@ -951,7 +1041,7 @@ mod tests {
 
     use std::time::{Duration, UNIX_EPOCH};
 
-    use super::{Cached, Limit, WEEK, countdown, parse, plan, timestamp, usage_source};
+    use super::{Cached, Limit, Live, LiveLimit, Report, WEEK, countdown, parse, plan, timestamp, usage_source};
 
     #[test]
     fn claude_and_codex_have_a_usage_source() {
@@ -979,6 +1069,29 @@ mod tests {
         let names: Vec<_> = r.limits.iter().map(|l| (l.name.as_str(), l.short.as_str(), l.used)).collect();
         assert_eq!(names, [("Session", "5h", 27.), ("Weekly", "W", 8.), ("Fable weekly", "Fable", 0.)]);
         assert_eq!(r.extra.as_deref(), Some("$1.20"));
+    }
+
+    #[test]
+    fn live_numbers_take_the_place_of_session_and_weekly() {
+        let line = serde_json::json!({"rate_limits": {
+            "five_hour": {"used_percentage": 41.6, "resets_at": 1_795_000_000},
+            "seven_day": {"used_percentage": 12}
+        }});
+        let live = Live::read(&line).unwrap();
+        assert_eq!(live.session, Some(LiveLimit { used: 41.6, resets_at: Some(UNIX_EPOCH + Duration::from_secs(1_795_000_000)) }));
+        assert_eq!(live.weekly.map(|w| w.used), Some(12.));
+        let mut r = parse(ANSWER).unwrap();
+        live.apply(&mut r);
+        let names: Vec<_> = r.limits.iter().map(|l| (l.name.as_str(), l.used)).collect();
+        assert_eq!(names, [("Session", 41.6), ("Weekly", 12.), ("Fable weekly", 0.)]);
+        assert_eq!(r.extra.as_deref(), Some("$1.20"));
+        // Nothing read yet: the two it knows, in order.
+        let mut empty = Report::default();
+        Live { session: live.weekly, weekly: live.session }.apply(&mut empty);
+        assert_eq!(empty.limits.iter().map(|l| l.short.as_str()).collect::<Vec<_>>(), ["5h", "W"]);
+        // An older Claude Code, or an API key: no numbers.
+        assert!(Live::read(&serde_json::json!({"model": {}})).is_none());
+        assert!(Live::read(&serde_json::json!({"rate_limits": {}})).is_none());
     }
 
     #[test]

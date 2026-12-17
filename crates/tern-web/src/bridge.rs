@@ -34,7 +34,7 @@ use tern_term::vt::vte::ansi::Rgb;
 
 use crate::Hooks;
 use crate::access::Role;
-use crate::chat::ChatView;
+use crate::chat::{ChatView, QuestionAct};
 use crate::ws::{self, Message, Sender};
 
 #[derive(Deserialize)]
@@ -78,20 +78,58 @@ enum FromPage {
         values: Option<Value>,
     },
     Stop,
+    /// Stop work running in the background: task `task`, or all of it.
+    StopTask {
+        #[serde(default)]
+        task: Option<String>,
+    },
+    /// Open or close what a row's `toggle` names (a run, a folded turn):
+    /// this page's view only.
+    Toggle {
+        what: String,
+    },
+    /// On the question card: one of these.
+    Question {
+        #[serde(default)]
+        pick: Option<usize>,
+        #[serde(default)]
+        typed: Option<String>,
+        #[serde(default)]
+        go: Option<usize>,
+        #[serde(default)]
+        fold: Option<bool>,
+        #[serde(default)]
+        advance: bool,
+        #[serde(default)]
+        confirm: bool,
+    },
+    /// On the form of entry `entry`: a pick, words typed, or its answer.
+    Form {
+        entry: usize,
+        #[serde(default)]
+        pick: Option<(usize, Value)>,
+        #[serde(default)]
+        text: Option<(usize, String)>,
+        #[serde(default)]
+        submit: Option<bool>,
+    },
 }
 
 /// Whether a device with `role` may send `msg`: one that only watches
 /// can't type, take a session or change its size.
 fn allowed(msg: &FromPage, role: Role) -> bool {
     match msg {
-        FromPage::View { .. } | FromPage::Leave | FromPage::Chat { .. } => true,
+        FromPage::View { .. } | FromPage::Leave | FromPage::Chat { .. } | FromPage::Toggle { .. } => true,
         FromPage::Drive
         | FromPage::Input { .. }
         | FromPage::Resize { .. }
         | FromPage::Say { .. }
         | FromPage::Answer { .. }
         | FromPage::Elicit { .. }
-        | FromPage::Stop => role.may_type(),
+        | FromPage::Question { .. }
+        | FromPage::Form { .. }
+        | FromPage::Stop
+        | FromPage::StopTask { .. } => role.may_type(),
     }
 }
 
@@ -236,11 +274,62 @@ pub fn serve(mut reader: BufReader<crate::http::Deadline>, sender: Arc<Sender>, 
                     let _ = sender.text(&m.to_string());
                 }
             },
+            FromPage::Question { pick, typed, go, fold, advance, confirm } => {
+                let Some(c) = st.chat.as_mut() else { continue };
+                let act = match (pick, typed, go, fold) {
+                    (Some(n), ..) => QuestionAct::Pick(n),
+                    (_, Some(t), ..) => QuestionAct::Typed(t),
+                    (_, _, Some(g), _) => QuestionAct::Go(g),
+                    (_, _, _, Some(f)) => QuestionAct::Fold(f),
+                    _ if advance => QuestionAct::Advance,
+                    _ if confirm => QuestionAct::Confirm,
+                    _ => continue,
+                };
+                if let Some(line) = c.question(&act) {
+                    let _ = viewer.chat_input(c.id, line);
+                }
+                let changes = c.changes();
+                drop(st);
+                if let Some(m) = changes {
+                    let _ = sender.text(&m.to_string());
+                }
+            },
+            FromPage::Form { entry, pick, text, submit } => {
+                let Some(c) = st.chat.as_mut() else { continue };
+                if let Some(line) = c.form(entry, pick, text, submit) {
+                    let _ = viewer.chat_input(c.id, line);
+                }
+                let changes = c.changes();
+                drop(st);
+                if let Some(m) = changes {
+                    let _ = sender.text(&m.to_string());
+                }
+            },
+            FromPage::Toggle { what } => {
+                let Some(c) = st.chat.as_mut() else { continue };
+                c.toggle(&what);
+                let changes = c.changes();
+                drop(st);
+                if let Some(m) = changes {
+                    let _ = sender.text(&m.to_string());
+                }
+            },
             FromPage::Stop => {
                 if let Some(c) = st.chat.as_ref()
                     && let Some(line) = c.interrupt()
                 {
                     let _ = viewer.chat_input(c.id, line);
+                }
+            },
+            FromPage::StopTask { task } => {
+                let Some(c) = st.chat.as_mut() else { continue };
+                for line in c.stop_tasks(task.as_deref()) {
+                    let _ = viewer.chat_input(c.id, line);
+                }
+                let changes = c.changes();
+                drop(st);
+                if let Some(m) = changes {
+                    let _ = sender.text(&m.to_string());
                 }
             },
             FromPage::Drive => {
@@ -438,6 +527,7 @@ mod tests {
         let typing = [
             m(r#"{"t":"input","d":"rm -rf ~\r"}"#),
             m(r#"{"t":"drive"}"#),
+            m(r#"{"t":"stoptask","task":"a1"}"#),
             m(r#"{"t":"resize","cols":45,"rows":30,"cell_width":24,"cell_height":45}"#),
         ];
         let watching = [m(r#"{"t":"view","id":"1"}"#), m(r#"{"t":"leave"}"#)];

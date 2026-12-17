@@ -9,11 +9,14 @@
 //! its own. The replies the fold calls for unasked (a request no one
 //! answered) are the tab's to write, never the page's.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use tern_chat::prompt::{self, FormItem, FormPicks, Question};
 use tern_chat::summary;
 use tern_chat::term_output::Screen;
+use tern_chat::timeline::{self, Bar, Open, Row, Var, Vars};
 use tern_chat::{Answer, Ask, ChatDriver, Elicit, ElicitAnswer, Entry, FieldKind, Tool, Transcript, TurnEnd};
 use tern_mux::proto::{ChatExit, ChatInfo};
 
@@ -32,11 +35,28 @@ pub struct ChatView {
     account: String,
     session: String,
     cwd: PathBuf,
-    /// What the page was sent of each entry, and of the rest.
+    /// What the page opened (a run, a folded turn), as the chat tab keeps it.
+    open: HashSet<Open>,
+    /// What the page was sent of each entry, of each row, and of the rest.
     sent: Vec<String>,
+    sent_rows: Vec<String>,
     sent_state: Value,
+    /// The question card's state, for the request `prompt_for` (each starts afresh).
+    q: Question,
+    prompt_for: Option<String>,
+    /// What was picked and typed on the forms, by entry (and field).
+    forms: HashMap<usize, FormPicks>,
+    form_texts: HashMap<(usize, usize), String>,
     /// Its view began (`viewing`): lines before it are the replay's.
     ready: bool,
+    /// The subagent whose conversation the page shows in the conversation's
+    /// place (by the call that started it), and what was opened in the
+    /// conversation meanwhile, as the chat tab keeps them.
+    agent_view: Option<String>,
+    main_open: HashSet<Open>,
+    /// The background work is listed over the message box; the tasks told to stop.
+    background_open: bool,
+    stopping: HashSet<String>,
 }
 
 impl ChatView {
@@ -52,9 +72,19 @@ impl ChatView {
             account: info.account.clone(),
             session: info.session.clone(),
             cwd: info.cwd.clone(),
+            open: HashSet::new(),
             sent: Vec::new(),
+            sent_rows: Vec::new(),
             sent_state: Value::Null,
+            q: Question::default(),
+            prompt_for: None,
+            forms: HashMap::new(),
+            form_texts: HashMap::new(),
             ready: false,
+            agent_view: None,
+            main_open: HashSet::new(),
+            background_open: false,
+            stopping: HashSet::new(),
         })
     }
 
@@ -80,6 +110,7 @@ impl ChatView {
         }
         self.ready = true;
         self.sent.clear();
+        self.sent_rows.clear();
         self.sent_state = Value::Null;
         let mut m = self.changes().unwrap_or_else(|| json!({ "from": 0, "entries": [] }));
         m["t"] = "chat".into();
@@ -157,6 +188,216 @@ impl ChatView {
         Some(line)
     }
 
+    /// The page opened or closed what `key` names (see [`Open::key`]).
+    pub fn toggle(&mut self, key: &str) {
+        // A subagent's card opens its conversation; back goes to the one that started it.
+        if key == "Background" {
+            self.background_open = !self.background_open;
+            return;
+        }
+        if key == "AgentBack" {
+            let parent = self.agent_view.as_deref().and_then(|id| self.t.agent_parent(id)).map(|p| p.tool_id.clone());
+            return self.view_agent(parent);
+        }
+        if let Some(id) = key.strip_prefix("Agent:") {
+            return self.view_agent(Some(id.to_owned()));
+        }
+        let Some(o) = Open::parse(key) else { return };
+        if !self.open.remove(&o) {
+            self.open.insert(o);
+        }
+    }
+
+    /// The lines that stop background task `task`, or (`None`) all of them.
+    pub fn stop_tasks(&mut self, task: Option<&str>) -> Vec<String> {
+        let ids: Vec<String> = match task {
+            Some(id) => vec![id.to_owned()],
+            None => self.t.background.iter().map(|b| b.task_id.clone()).collect(),
+        };
+        let mut lines = Vec::new();
+        for task_id in ids {
+            if self.stopping.contains(&task_id) {
+                continue;
+            }
+            if let Some(line) = self.driver.control_line(&tern_chat::Control::StopTask { task_id: task_id.clone() }) {
+                lines.push(line);
+                self.stopping.insert(task_id);
+            }
+        }
+        lines
+    }
+
+    /// Show subagent `tool_id`'s conversation, or (`None`) the conversation.
+    fn view_agent(&mut self, tool_id: Option<String>) {
+        let tool_id = tool_id.filter(|id| self.t.agent(id).is_some());
+        if tool_id == self.agent_view {
+            return;
+        }
+        match (&self.agent_view, &tool_id) {
+            (None, Some(_)) => self.main_open = std::mem::take(&mut self.open),
+            (Some(_), None) => self.open = std::mem::take(&mut self.main_open),
+            _ => self.open.clear(),
+        }
+        self.agent_view = tool_id;
+    }
+
+    /// The conversation the page shows: the chat's, or a subagent's.
+    fn shown(&self) -> &Transcript {
+        self.agent_view.as_deref().and_then(|id| self.t.agent(id)).map_or(&self.t, |a| &a.transcript)
+    }
+
+    /// The request waiting for the user, by entry: it shows in the message
+    /// box's place.
+    fn prompt(&self) -> Option<usize> {
+        self.t.entries.iter().position(|e| matches!(e, Entry::Ask(a) if a.answer.is_none()))
+    }
+
+    /// The open request when it is a question card.
+    fn question_ask(&self) -> Option<Ask> {
+        match self.t.entries.get(self.prompt()?) {
+            Some(Entry::Ask(a)) if a.tool_name == "AskUserQuestion" => Some(a.clone()),
+            _ => None,
+        }
+    }
+
+    /// The page did something on the question card: picked option `n`,
+    /// typed words, went to a question, folded it, went on. The line that
+    /// answers it, when that was the last step.
+    pub fn question(&mut self, act: &QuestionAct) -> Option<String> {
+        let ask = self.question_ask()?;
+        self.sync_prompt();
+        match act {
+            QuestionAct::Pick(n) => {
+                let label = self.q.option(&ask, *n)?;
+                self.q.pick(&ask, &label);
+                None
+            },
+            QuestionAct::Typed(text) => {
+                self.q.set_typed(&ask, text);
+                None
+            },
+            QuestionAct::Go(step) => {
+                self.q.go(&ask, *step);
+                None
+            },
+            QuestionAct::Fold(fold) => {
+                self.q.folded = *fold;
+                None
+            },
+            QuestionAct::Confirm if !self.q.answered(self.q.step) => None,
+            QuestionAct::Advance | QuestionAct::Confirm => match self.q.advance(&ask)? {
+                Some(answers) => self.answer(&ask.request_id, "answers", None, Some(answers)),
+                None => self.answer(&ask.request_id, "deny", None, None),
+            },
+        }
+    }
+
+    /// A new request starts its card afresh.
+    fn sync_prompt(&mut self) {
+        let id = self.prompt().and_then(|ix| match self.t.entries.get(ix) {
+            Some(Entry::Ask(a)) => Some(a.request_id.clone()),
+            _ => None,
+        });
+        if id != self.prompt_for {
+            self.prompt_for = id;
+            self.q = Question::default();
+        }
+    }
+
+    /// The page did something on the form of entry `ix`: picked a value
+    /// for a field, typed in one, sent it (`Some(true)`) or declined it.
+    /// The line that answers it, when it was sent or declined.
+    pub fn form(&mut self, ix: usize, pick: Option<(usize, Value)>, text: Option<(usize, String)>, submit: Option<bool>) -> Option<String> {
+        let Some(Entry::Elicit(e)) = self.t.entries.get(ix).cloned() else { return None };
+        if e.answer.is_some() {
+            return None;
+        }
+        if let Some((fi, value)) = pick {
+            prompt::form_pick(&e, self.forms.entry(ix).or_default(), fi, value);
+        }
+        if let Some((fi, t)) = text {
+            self.form_texts.insert((ix, fi), t);
+        }
+        let accept = submit?;
+        let values = if accept {
+            if e.url.is_some() {
+                json!({})
+            } else {
+                let picks = self.forms.get(&ix).cloned().unwrap_or_default();
+                prompt::form_content(&e, &picks, &|fi| self.form_text(&e, ix, fi)).ok()?
+            }
+        } else {
+            Value::Null
+        };
+        let line = self.elicit(&e.request_id, accept.then_some(values));
+        self.forms.remove(&ix);
+        self.form_texts.retain(|k, _| k.0 != ix);
+        line
+    }
+
+    /// The message box's place: the composer's values, or the open
+    /// request's card (`chat.approval`, `chat.question`), as the chat
+    /// tab's foot draws them; and what its slots show.
+    fn foot(&self) -> Value {
+        let busy = self.t.busy;
+        let caps = self.driver.caps();
+        let model = self.t.model.clone().unwrap_or_default();
+        let mut vars = Vars::default()
+            .var("empty", self.t.entries.is_empty())
+            .var("busy", busy)
+            .var("can_stop", caps.interrupt)
+            .var("can_model", !model.is_empty())
+            .var("model", model)
+            .var("plan", self.t.permission_mode.as_deref() == Some("plan"))
+            .var("viewing", false);
+        let mut slots = Map::new();
+        // The work running in the background, over the message box.
+        let t = &self.t;
+        let mut stopping = self.stopping.clone();
+        stopping.retain(|id| t.background.iter().any(|b| b.task_id == *id));
+        let background = !t.background.is_empty() && self.agent_view.is_none();
+        vars = vars.var("background", background);
+        if background {
+            vars.0.extend(timeline::background_vars(t, &|id| stopping.contains(id)).0);
+            vars = vars.var("background_open", self.background_open);
+            let ids: Vec<Value> = t.background.iter().map(|b| json!(b.task_id)).collect();
+            slots.insert("background_ids".into(), Value::Array(ids));
+            let agents: Vec<Value> = t.background.iter().map(|b| json!(t.agent_by_task(&b.task_id).map(|a| a.tool_id.clone()))).collect();
+            slots.insert("background_agents".into(), Value::Array(agents));
+        }
+        // A subagent's conversation: its header and the note in the box's place.
+        if let Some(view) = self.agent_view.as_deref().and_then(|id| timeline::agent_view_vars(&self.t, id, false)) {
+            vars.0.extend(view.0);
+        }
+        match self.prompt().and_then(|ix| match self.t.entries.get(ix) {
+            Some(Entry::Ask(a)) => Some((ix, a)),
+            _ => None,
+        }) {
+            Some((_, ask)) if ask.tool_name == "AskUserQuestion" => {
+                vars.0.extend(self.q.vars(ask).0);
+            },
+            Some((ix, ask)) => {
+                let edit = Tool::new(ask.tool_name.clone(), ask.input.clone());
+                let patch = summary::patch(&edit);
+                // Whether the page typed a reply is the page's: it says so.
+                vars.0.extend(prompt::approval_vars(ask, &self.cwd, self.open.contains(&Open::Prompt(ix)), false, patch.is_some()).0);
+                vars = vars.var("ask_ix", ix as f64);
+                if let Some(p) = patch {
+                    slots.insert("diff".into(), json!({ "patch": head(&p) }));
+                }
+                if let Some(plan) = timeline::ask_look(ask, &self.cwd).plan {
+                    slots.insert("plan".into(), json!({ "markdown": head(&plan) }));
+                }
+                vars = vars.var("request_id", ask.request_id.as_str());
+            },
+            None => {},
+        }
+        if let Some(a) = self.question_ask() {
+            vars = vars.var("request_id", a.request_id.as_str());
+        }
+        json!({ "vars": vars_json(vars), "slots": slots })
+    }
+
     /// The line that stops the turn.
     pub fn interrupt(&self) -> Option<String> {
         self.t.busy.then(|| self.driver.interrupt_line()).flatten()
@@ -168,25 +409,224 @@ impl ChatView {
         let cwd = Some(self.cwd.as_path());
         let now: Vec<String> = self.t.entries.iter().map(|e| entry(e, cwd).to_string()).collect();
         let from = now.iter().zip(&self.sent).position(|(a, b)| a != b).unwrap_or(now.len().min(self.sent.len()));
+        self.sync_prompt();
         let state = json!({
+            "foot": self.foot(),
             "busy": self.t.busy,
             "waiting": self.t.waiting(),
             "model": self.t.model,
             "mode": self.t.permission_mode,
             "title": self.t.title,
         });
-        if from == now.len() && now.len() == self.sent.len() && state == self.sent_state {
+        let rows: Vec<String> = self.rows().iter().map(Value::to_string).collect();
+        let rows_from = rows.iter().zip(&self.sent_rows).position(|(a, b)| a != b).unwrap_or(rows.len().min(self.sent_rows.len()));
+        if from == now.len()
+            && now.len() == self.sent.len()
+            && rows_from == rows.len()
+            && rows.len() == self.sent_rows.len()
+            && state == self.sent_state
+        {
             return None;
         }
         let entries: Vec<Value> = now[from..].iter().map(|e| serde_json::from_str(e).unwrap_or_default()).collect();
+        let shown_rows: Vec<Value> = rows[rows_from..].iter().map(|r| serde_json::from_str(r).unwrap_or_default()).collect();
         self.sent = now;
+        self.sent_rows = rows;
         self.sent_state = state.clone();
-        let mut m = json!({ "t": "chat-entries", "id": self.id.to_string(), "from": from, "entries": entries });
+        let mut m = json!({
+            "t": "chat-entries",
+            "id": self.id.to_string(),
+            "from": from,
+            "entries": entries,
+            "rows_from": rows_from,
+            "rows": shown_rows,
+        });
         if let (Some(m), Value::Object(s)) = (m.as_object_mut(), state) {
             m.extend(s);
         }
         Some(m)
     }
+
+    /// The timeline's rows as the page draws them, with the chat tab's
+    /// templates (see `tern-app/src/web_look.rs`): each one's template, its
+    /// values, the slots' content, and what clicking it opens.
+    fn rows(&self) -> Vec<Value> {
+        let rows = timeline::build(self.shown(), &self.open);
+        let gaps = timeline::row_gaps(&rows);
+        let working_ms = self.working_ms();
+        let look = timeline::Look { t: self.shown(), open: &self.open, root: &self.cwd, working_ms };
+        rows.iter()
+            .enumerate()
+            .map(|(ix, row)| {
+                let key = format!("{row:?}");
+                let elicit = match row {
+                    Row::Elicit(i) => self.elicit_row(*i),
+                    _ => None,
+                };
+                let Some((template, vars)) = elicit.or_else(|| look.row(row)) else {
+                    // A row the page has no template values for yet: it says so.
+                    return json!({ "key": key, "t": Value::Null });
+                };
+                let mut vars = vars_json(vars);
+                vars.insert("gap".into(), json!(gaps.get(ix).copied().unwrap_or(16.)));
+                // The first row keeps clear of the top, as the timeline starts.
+                vars.insert("top".into(), json!(if ix == 0 { 28. } else { 0. }));
+                // The page ticks the "Working for" label on from here.
+                if let Row::Bar { bar: Bar::Working, .. } = row {
+                    vars.insert("working_ms".into(), json!(working_ms));
+                }
+                let mut slots = Map::new();
+                self.slots(row, &mut vars, &mut slots);
+                // A subagent's card opens its conversation.
+                let agent = match row {
+                    Row::Agent { ix, .. } => match self.shown().entries.get(*ix) {
+                        Some(Entry::Tool(c)) => Some(c.id.as_str()),
+                        Some(Entry::AgentNews { tool_id, .. }) => Some(tool_id.as_str()),
+                        _ => None,
+                    }
+                    .filter(|id| self.shown().agent(id).is_some()),
+                    _ => None,
+                };
+                json!({ "key": key, "t": template, "vars": vars, "slots": slots, "toggle": look.toggle(row).map(|o| o.key()), "agent": agent })
+            })
+            .collect()
+    }
+
+    /// The words in field `fi` of form `e` (entry `ix`): those typed, else
+    /// its default, as the chat tab's text box starts with it.
+    fn form_text(&self, e: &Elicit, ix: usize, fi: usize) -> String {
+        if let Some(t) = self.form_texts.get(&(ix, fi)) {
+            return t.clone();
+        }
+        e.fields
+            .get(fi)
+            .and_then(|f| f.default.as_ref())
+            .map(|d| d.as_str().map_or_else(|| d.to_string(), str::to_owned))
+            .unwrap_or_default()
+    }
+
+    /// Form `ix` as its row draws it: each text field's words as `value`,
+    /// each entry's place among the fields (`field`) and value (`pick`).
+    fn elicit_row(&self, ix: usize) -> Option<(&'static str, Vars)> {
+        let Some(Entry::Elicit(e)) = self.t.entries.get(ix) else { return None };
+        let picks = self.forms.get(&ix).cloned().unwrap_or_default();
+        let (name, mut vars, items) = prompt::elicit_vars(e, &picks, &|fi| self.form_text(e, ix, fi));
+        for (name, v) in &mut vars.0 {
+            if let (&mut "fields", Var::List(list)) = (name, v) {
+                for (item, what) in list.iter_mut().zip(&items) {
+                    let (field, pick) = match what {
+                        FormItem::Input(fi) => (*fi, Value::Null),
+                        FormItem::Option(fi, v) => (*fi, v.clone()),
+                    };
+                    item.0.push(("field", Var::Num(field as f64)));
+                    item.0.push(("pick", Var::Text(pick.to_string())));
+                }
+            }
+        }
+        Some((name, vars.var("entry", ix as f64)))
+    }
+
+    /// What the slots of `row` show, as text for the page to draw (Markdown,
+    /// a command's output, a patch), and the values that say they are there.
+    fn slots(&self, row: &Row, vars: &mut Map<String, Value>, slots: &mut Map<String, Value>) {
+        let entries = &self.t.entries;
+        match row {
+            Row::Text { ix, .. } => {
+                if let Some(Entry::Text { text, streaming, .. }) = entries.get(*ix) {
+                    slots.insert("markdown".into(), json!({ "markdown": text, "streaming": streaming }));
+                }
+            },
+            Row::Receipt(ix) if self.open.contains(&Open::Receipt(*ix)) => {
+                if let Some(Entry::Ask(ask)) = entries.get(*ix)
+                    && ask.tool_name == "ExitPlanMode"
+                {
+                    let plan = ask.input.get("plan").and_then(Value::as_str).unwrap_or_default();
+                    slots.insert("markdown".into(), json!({ "markdown": head(plan) }));
+                }
+            },
+            Row::Line(ix) if self.open.contains(&Open::Tool(*ix)) => {
+                let Some(Entry::Tool(t)) = entries.get(*ix) else { return };
+                let edit = summary::category(&t.name) == summary::Category::Edit;
+                let patch = if edit { summary::patch(t) } else { None };
+                // What it printed: as the terminal shows it while it runs, else its result.
+                let output = if t.stream.is_empty() { t.result.clone().unwrap_or_default() } else { Screen::of(&t.stream).spans().0 };
+                let shows_output = !output.trim().is_empty() && (patch.is_none() || t.error);
+                vars.insert("has_diff".into(), json!(patch.is_some()));
+                vars.insert("output".into(), json!(shows_output));
+                vars.insert("truncated".into(), json!(false));
+                if let Some(p) = patch {
+                    slots.insert("diff".into(), json!({ "patch": head(&p) }));
+                }
+                if shows_output {
+                    slots.insert("output".into(), json!({ "text": tail(&output) }));
+                }
+            },
+            Row::Diff(body) => {
+                // Each opened file's edits, as patches.
+                let files = timeline::turn_files(&self.t, timeline::turn_range(&self.t, *body));
+                let Some(Value::Array(items)) = vars.get_mut("files") else { return };
+                for (n, item) in items.iter_mut().enumerate() {
+                    let Some(f) = files.get(n).filter(|_| self.open.contains(&Open::DiffFile(*body, n))) else { continue };
+                    let patches: Vec<Value> = f
+                        .edits
+                        .iter()
+                        .filter_map(|&i| match entries.get(i) {
+                            Some(Entry::Tool(t)) => summary::patch(t),
+                            _ => None,
+                        })
+                        .map(|p| json!({ "patch": head(&p) }))
+                        .collect();
+                    item["patches"] = patches.into();
+                }
+            },
+            _ => {},
+        }
+    }
+
+    /// How long the running turn has worked: since its message was sent.
+    fn working_ms(&self) -> u64 {
+        if let Some(a) = self.agent_view.as_deref().and_then(|id| self.t.agent(id)) {
+            return a.elapsed(tern_chat::now_ms()).unwrap_or(0);
+        }
+        if !self.t.busy {
+            return 0;
+        }
+        let sent = self.t.entries.iter().rev().find_map(|e| match e {
+            Entry::User { at, .. } => Some(*at),
+            _ => None,
+        });
+        sent.flatten().map_or(0, |at| tern_chat::now_ms().saturating_sub(at))
+    }
+}
+
+/// What the page did on the question card.
+#[derive(Debug, Clone, PartialEq)]
+pub enum QuestionAct {
+    /// Picked option `n` (from 0) of the question shown.
+    Pick(usize),
+    Typed(String),
+    Go(usize),
+    Fold(bool),
+    /// On from the question shown (a pick moves on by itself).
+    Advance,
+    /// On, if the question shown has an answer.
+    Confirm,
+}
+
+/// Row values as the page reads them: lists as arrays of objects.
+fn vars_json(vars: Vars) -> Map<String, Value> {
+    vars.0
+        .into_iter()
+        .map(|(name, v)| {
+            let v = match v {
+                Var::Bool(b) => json!(b),
+                Var::Num(n) => json!(n),
+                Var::Text(t) => json!(t),
+                Var::List(items) => Value::Array(items.into_iter().map(|v| Value::Object(vars_json(v))).collect()),
+            };
+            (name.to_owned(), v)
+        })
+        .collect()
 }
 
 /// At most [`MAX_TEXT`] of `s`: its end, for output that grows.
@@ -213,6 +653,9 @@ fn entry(e: &Entry, cwd: Option<&Path>) -> Value {
             json!({ "kind": "end", "ms": ms, "took": summary::duration(*ms), "interrupted": interrupted, "error": error })
         },
         Entry::Raw { title, body } => json!({ "kind": "raw", "title": title, "body": head(body) }),
+        Entry::AgentNews { tool_id, state, at } => {
+            json!({ "kind": "agent_news", "tool_id": tool_id, "state": format!("{state:?}").to_lowercase(), "at": at })
+        },
     }
 }
 
@@ -317,7 +760,7 @@ mod tests {
     use super::*;
 
     fn hooks() -> Hooks {
-        Hooks { saved_path: |_, _, _, _| None, record_path: |_| None }
+        Hooks { saved_path: |_, _, _, _| None, record_path: |_| None, icon: |_| None }
     }
 
     fn view() -> ChatView {
@@ -343,6 +786,28 @@ mod tests {
         assert_eq!(m["from"], 1);
         assert_eq!(m["entries"][0]["kind"], "text");
         assert_eq!(m["entries"][0]["text"], "Done.");
+    }
+
+    #[test]
+    fn rows_come_with_their_templates_and_open_by_key() {
+        let mut v = view();
+        let lines = [
+            r#"{"type":"user","isReplay":true,"message":{"content":[{"type":"text","text":"look"}]}}"#.to_owned(),
+            r#"{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/w/a.rs"}}]}}"#.to_owned(),
+        ];
+        let m = v.viewing(0, &lines, None, &hooks());
+        let rows = m["rows"].as_array().unwrap();
+        assert_eq!(rows[0]["t"], "chat.user");
+        assert_eq!(rows[0]["vars"]["text"], "look");
+        let run = rows.iter().find(|r| r["t"] == "chat.run").expect("the run");
+        let what = run["toggle"].as_str().unwrap().to_owned();
+        assert_eq!(what, "Run:1");
+        // Opened, its tool call shows under it, from the row that changed.
+        v.toggle(&what);
+        let m = v.changes().unwrap();
+        let from = m["rows_from"].as_u64().unwrap() as usize;
+        assert!(from >= 1);
+        assert!(m["rows"].as_array().unwrap().iter().any(|r| r["t"] == "chat.line"));
     }
 
     #[test]

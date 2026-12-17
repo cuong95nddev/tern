@@ -976,14 +976,6 @@ impl SettingsView {
                 rows.extend(grouped(
                     "Sidebar",
                     vec![
-                        Row::new("Threads in the sidebar").about("List every agent as a thread rather than under its folder.").switch(
-                            crate::window_state::agents_threads(),
-                            |_, _, cx| {
-                                crate::window_state::set_agents_threads(!crate::window_state::agents_threads());
-                                cx.notify();
-                                cx.defer(crate::main_window::refresh_agents);
-                            },
-                        ),
                         Row {
                             control: self.number(&["agents", "reply_lines"], 1., 1., (0., settings::MAX_REPLY_LINES as f64), cx),
                             ..Row::new("Reply lines").about("Lines of an agent's latest reply under its name; 0 hides it.")

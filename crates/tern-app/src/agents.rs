@@ -207,17 +207,26 @@ pub fn chat_ring_vars(scope: crate::template::Scope, view: &crate::chat_view::Ch
     let since = view.status_since().elapsed();
     let seen = view.seen_done() && status == ActivityStatus::None;
     let (word, _, _) = status_look(status, false, since, theme);
-    let tip = if seen { "Done".to_owned() } else { word };
+    let mut tip = if seen { "Done".to_owned() } else { word };
+    // Subagents still at work, as T3 Code counts them on a thread: once the
+    // turn is done they keep it monitoring, as Orca's background work does.
+    let subagents = view.running_subagents();
+    if subagents > 0 {
+        tip += &format!(" · {subagents} subagent{} running", if subagents == 1 { "" } else { "s" });
+    }
+    let monitoring = subagents > 0 && status != ActivityStatus::Working && status != ActivityStatus::Blocked;
     let time = match status {
         ActivityStatus::Working => working_label(since),
         _ => ago_label(since),
     };
-    let idle = status == ActivityStatus::None;
+    let idle = status == ActivityStatus::None && !monitoring;
+    let status = if monitoring { ActivityStatus::None } else { status };
     scope
         .var("time", time)
         .var("tip", tip)
+        .var("subagents", if subagents > 0 { subagents.to_string() } else { String::new() })
         .var("working", status == ActivityStatus::Working)
-        .var("monitoring", false)
+        .var("monitoring", monitoring)
         .var("needs", status == ActivityStatus::Blocked)
         .var("done", status == ActivityStatus::Done)
         .var("rang", false)
@@ -267,12 +276,6 @@ pub fn recent_vars(mut scope: crate::template::Scope, recent: &tern_chat::Recent
     scope
 }
 
-/// What a workspace's line says of its agents that wait for you, in place
-/// of its dot: "1 needs you".
-pub fn needs_label(n: usize) -> String {
-    format!("{n} need{} you", if n == 1 { "s" } else { "" })
-}
-
 /// The glyphs of an agent's state (Harp's sidebar icons, 16×16, drawn in
 /// the text color).
 const GLYPHS: &[(&str, &str)] = &[
@@ -308,27 +311,6 @@ const GLYPHS: &[(&str, &str)] = &[
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="3.2" fill="black"/></svg>"#,
     ),
 ];
-
-/// A state's color: blue while working, amber while waiting for you,
-/// green once done (as t3code's sidebar has them).
-pub fn status_color(status: ActivityStatus, theme: &Theme) -> Hsla {
-    match status {
-        ActivityStatus::Working => theme.info,
-        ActivityStatus::Blocked => theme.warning,
-        ActivityStatus::Done => theme.success,
-        ActivityStatus::None => theme.muted_foreground,
-    }
-}
-
-/// Which state a workspace shows for its agents: the one that most wants you.
-pub fn priority(status: ActivityStatus) -> u8 {
-    match status {
-        ActivityStatus::Blocked => 3,
-        ActivityStatus::Working => 2,
-        ActivityStatus::Done => 1,
-        ActivityStatus::None => 0,
-    }
-}
 
 /// What a row calls an agent: its tab's title without the status glyph
 /// some agents put first (Claude Code's "✳"), else the agent's name.

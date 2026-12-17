@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 base64 = "0.22.1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 getrandom = "0.4.3"
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 similar = "2.7.0"

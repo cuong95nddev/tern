@@ -23,7 +23,6 @@ use crate::floating;
 use crate::new_chat::{self, Begin, Launch, NewChat, Place, SessionRow};
 use crate::new_tab::NewTabButton;
 use crate::platform::bind;
-use crate::system_view::SystemView;
 use crate::template::{self, Framed, on_event};
 use crate::theme_picker::{self, OpenSettingsFile, SelectTheme};
 use crate::thread_order::{self, ACTIVE, Drawn, Key, PINNED, Row, SETTLED, SNOOZED};
@@ -117,21 +116,6 @@ pub fn reveal(handle: AnyWindowHandle, ws: &Entity<Workspace>, cx: &mut App) {
         window.activate_window();
     });
     cx.activate(true);
-}
-
-/// `scope` with the state of `tabs` that most wants the user (`dot`,
-/// `dot_color`) and how many wait for them, as `needs` ("2 need you").
-fn status_vars(scope: template::Scope, tabs: &[ActivityStatus], needs: &'static str, cx: &App) -> template::Scope {
-    let mut scope = scope;
-    let top = tabs.iter().copied().max_by_key(|s| crate::agents::priority(*s));
-    if let Some(s) = top.filter(|s| *s != ActivityStatus::None) {
-        scope = scope.var("dot", true).var("dot_color", crate::agents::status_color(s, cx.theme()));
-    }
-    let count = tabs.iter().filter(|s| **s == ActivityStatus::Blocked).count();
-    if count > 0 {
-        scope = scope.var(needs, crate::agents::needs_label(count));
-    }
-    scope
 }
 
 /// Whether the title bar is merged into the window's top (macOS,
@@ -828,22 +812,13 @@ pub struct AgentsView {
     main: WeakEntity<MainWindow>,
     /// Drawn again with its window, also when in a window of its own.
     _sub: Option<Subscription>,
-    /// The CPU and memory in its foot.
-    system: Entity<SystemView>,
-}
-
-impl AgentsView {
-    pub fn system(&self) -> Entity<SystemView> {
-        self.system.clone()
-    }
 }
 
 impl Render for AgentsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         match self.main.upgrade() {
             Some(main) => {
-                let system = self.system.clone();
-                let (panel, moving) = main.update(cx, |m, cx| (m.render_agents(system, cx), m.slides.moving(Instant::now())));
+                let (panel, moving) = main.update(cx, |m, cx| (m.render_agents(cx), m.slides.moving(Instant::now())));
                 if moving {
                     window.request_animation_frame();
                 }
@@ -1118,11 +1093,7 @@ impl MainWindow {
             cx.notify();
         });
         let main = cx.entity();
-        let agents = cx.new(|cx| AgentsView {
-            main: main.downgrade(),
-            _sub: Some(cx.observe(&main, |_, _, cx| cx.notify())),
-            system: cx.new(|cx| SystemView::new(true, cx)),
-        });
+        let agents = cx.new(|cx| AgentsView { main: main.downgrade(), _sub: Some(cx.observe(&main, |_, _, cx| cx.notify())) });
         Self {
             ends_terminals: false,
             handle: window.window_handle(),
@@ -1277,6 +1248,7 @@ impl MainWindow {
             })
             .collect();
         let scope = template::Scope::new("agents.pick")
+            .var("folders", !window_state::agents_threads())
             .var("all", !filtering)
             .var("searching", !query.is_empty())
             .slot("field", Input::new(&m.pick_query).appearance(false).small())
@@ -1335,6 +1307,17 @@ impl MainWindow {
                         cx.stop_propagation();
                         dismiss(window, cx, &pop);
                         crate::settings_window::open_workspaces(cx);
+                    })
+                    .into_any_element()
+                },
+                (name @ ("pick_threads" | "pick_folders"), Framed::Button(b), _) => {
+                    let threads = name == "pick_threads";
+                    b.on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        if window_state::agents_threads() != threads {
+                            window_state::set_agents_threads(threads);
+                            cx.defer(refresh_agents);
+                        }
                     })
                     .into_any_element()
                 },
@@ -2025,7 +2008,7 @@ impl MainWindow {
     /// The agents panel (`agents`), a part every workspace of the window
     /// draws: each workspace's folder with its agents' terminals under it,
     /// unless collapsed. Picking one shows its tab and gives it focus.
-    fn render_agents(&mut self, system: Entity<SystemView>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_agents(&mut self, cx: &mut Context<Self>) -> AnyElement {
         #[derive(Clone, Copy)]
         enum Entry {
             Folder(usize),
@@ -2117,6 +2100,8 @@ impl MainWindow {
                 group_for(main, i, &roots, &is_worktree)
             })
             .collect();
+        // An agent under its folder's head: a thread's card, less the folder line.
+        let folder_row = |scope: template::Scope| scope.var("thread", true).var("in_folder", true);
         // The floating workspace's agents first, with no folder row (the
         // header's terminal button opens one).
         let floating_ws = floating::workspace(cx);
@@ -2155,12 +2140,10 @@ impl MainWindow {
                 }
                 entries.push(Entry::FloatingTab(id));
                 let first = items.len() == start;
-                items.push(card_vars(scope.at(entries.len() - 1), first));
+                items.push(card_vars(folder_row(scope).at(entries.len() - 1), first));
             }
             close_card(&mut items, start);
         }
-        // An agent's indent guide: the line down from its folder.
-        let guides = |id: &str| vec![template::Scope::new(format!("{id}-guide"))];
         // The worktree cards' folders: `Entry::Worktree`'s `path` is a place here.
         let mut wt_paths: Vec<PathBuf> = vec![];
         for i in 0..self.slots.len() {
@@ -2225,23 +2208,21 @@ impl MainWindow {
             let head = shows(folder_hidden, i == self.active && !threads, blocked(&own_states));
             if let Some(hidden_tag) = head {
                 let start = items.len();
-                let mut folder = template::Scope::new(format!("side-ws-{}", main_ws.entity_id().as_u64()))
+                let folder = template::Scope::new(format!("side-ws-{}", main_ws.entity_id().as_u64()))
                     .var("folder", true)
-                    .var("initial", !name.is_empty())
                     .var("active", shown)
                     .var("open", open)
                     .var("buttons", true)
                     .var("close_key", close_key.clone())
                     .var("hidden_tag", hidden_tag)
                     .var("new_worktree", ws.makes_worktrees());
-                folder = match &orphan {
+                let folder = match &orphan {
                     Some(main) => folder
                         .var("name", main.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
                         .var("wt_name", name.clone())
                         .var("worktree", true),
                     None => folder.var("name", name.clone()),
                 };
-                folder = status_vars(folder, &own_states, "needs", cx);
                 entries.push(Entry::Folder(i));
                 items.push(card_vars(folder.at(entries.len() - 1), true));
                 if open || threads {
@@ -2277,8 +2258,7 @@ impl MainWindow {
                             continue;
                         }
                         entries.push(Entry::Tab(i, id));
-                        let scope = scope.list("guides", guides(&format!("tab-{}", id.as_u64())));
-                        items.push(card_vars(scope.at(entries.len() - 1), false));
+                        items.push(card_vars(folder_row(scope).at(entries.len() - 1), false));
                     }
                 }
                 close_card(&mut items, start);
@@ -2303,11 +2283,9 @@ impl MainWindow {
                 }
                 let open = !self.collapsed_wt.contains(&card.path);
                 let removing = self.removing.contains(&card.path);
-                let states = card_states;
                 let start = items.len();
-                let mut head = template::Scope::new(format!("side-wt-{}", card.path.display()))
+                let head = template::Scope::new(format!("side-wt-{}", card.path.display()))
                     .var("folder", true)
-                    .var("initial", !name.is_empty())
                     .var("name", name.clone())
                     .var("wt_name", card.tag.clone())
                     .var("worktree", true)
@@ -2316,9 +2294,6 @@ impl MainWindow {
                     .var("buttons", !removing)
                     .var("hidden_tag", hidden_tag)
                     .var("removing", removing);
-                if !removing {
-                    head = status_vars(head, &states, "needs", cx);
-                }
                 entries.push(Entry::Worktree { main: i, slot: card.slot, path: wt_paths.len() });
                 wt_paths.push(card.path.clone());
                 items.push(card_vars(head.at(entries.len() - 1), true));
@@ -2369,8 +2344,7 @@ impl MainWindow {
                             continue;
                         }
                         entries.push(Entry::Tab(k, id));
-                        let scope = scope.list("guides", guides(&format!("tab-{}", id.as_u64()))).var("removing", removing);
-                        items.push(card_vars(scope.at(entries.len() - 1), false));
+                        items.push(card_vars(folder_row(scope).var("removing", removing).at(entries.len() - 1), false));
                     }
                 }
                 close_card(&mut items, start);
@@ -2475,13 +2449,6 @@ impl MainWindow {
                         self.thread_hits.push((t.slot(), t.id()));
                     }
                     let found = self.thread_search.found(t.id()).filter(|_| !find.is_empty()).cloned();
-                    // The state in words, before the age.
-                    let word = match t.status {
-                        ActivityStatus::Working => "Working",
-                        ActivityStatus::Blocked => "Approval",
-                        ActivityStatus::Done => "Done",
-                        _ => "",
-                    };
                     let scope = match t.idle {
                         Some(idle) => t.scope.var("time", crate::agents::ago_label(idle)),
                         None => t.scope,
@@ -2499,11 +2466,8 @@ impl MainWindow {
                     };
                     let scope = scope
                         .var("hit", hit)
-                        .var("state_word", word)
                         .var("thread", true)
-                        .var("project_bg", crate::workspace::project_color(&t.project, dark).opacity(0.14))
                         .var("project_text", crate::workspace::project_color(&t.project, dark))
-                        .var("mark", crate::workspace::monogram(&t.project))
                         .var("machine", crate::workspace::machine_name())
                         .var("project", t.project)
                         .var("thread_wt", branch)
@@ -2699,12 +2663,7 @@ impl MainWindow {
             header
         };
         let header = div().flex().flex_col().child(header).child(search).into_any_element();
-        let footer = template::render(
-            "agents.footer",
-            template::Scope::new("agents.footer").slot("system", system),
-            &mut |_, _, f| f.into_any_element(),
-            cx,
-        );
+        let footer = template::render("agents.footer", template::Scope::new("agents.footer"), &mut |_, _, f| f.into_any_element(), cx);
         let scope = template::Scope::new("agents").slot("header", header).slot("footer", footer).numbered("items", items);
         let me = cx.entity().downgrade();
         let workspaces: Vec<Entity<Workspace>> = self.slots.iter().map(|s| s.ws.clone()).collect();

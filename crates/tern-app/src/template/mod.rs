@@ -41,12 +41,14 @@ mod picture;
 mod play;
 mod shared;
 mod unmarkup;
+mod web;
 
 pub use actor::ActorSpec;
 pub use css::Media;
 pub use markup::{Markup, Source as MarkupSource, compile as compile_markup};
 pub use motion::RawAnimations;
 pub use play::set_motion;
+pub use web::{rgba, val_json};
 
 pub use draw::{Framed, Frames, MenuHandler, MenuItems, clipped, menu, no_line, on_event, render, render_part, render_plain, split_cell};
 #[allow(unused_imports)] // `Frames` is named by `render`'s callers only through inference.
@@ -481,6 +483,31 @@ impl Scope {
     #[cfg(test)]
     pub fn list_texts(&self, name: &str, var: &str) -> Vec<String> {
         self.lists.get(name).map(|l| l.iter().filter_map(|s| s.text_var(var)).map(|t| t.to_string()).collect()).unwrap_or_default()
+    }
+
+    /// The values a chat row's template reads, from the transcript (see
+    /// [`tern_chat::timeline::Look::row`]); a list's entries numbered.
+    pub fn vars(self, vars: tern_chat::timeline::Vars) -> Self {
+        self.vars_each(vars, &mut |_, _, item| item)
+    }
+
+    /// [`Self::vars`], each list entry passed through `each` (with its
+    /// list's name and its place) for what the code adds to it: slots,
+    /// lists of its own.
+    pub fn vars_each(mut self, vars: tern_chat::timeline::Vars, each: &mut dyn FnMut(&str, usize, Scope) -> Scope) -> Self {
+        use tern_chat::timeline::Var;
+        for (name, v) in vars.0 {
+            self = match v {
+                Var::Bool(b) => self.var(name, b),
+                Var::Num(n) => self.var(name, n),
+                Var::Text(t) => self.var(name, t),
+                Var::List(items) => {
+                    let items = items.into_iter().enumerate().map(|(n, v)| each(name, n, Scope::default().vars(v))).collect();
+                    self.list(name, items)
+                },
+            };
+        }
+        self
     }
 
     /// List `name`'s entries, for `each`.

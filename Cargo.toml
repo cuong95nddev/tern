@@ -36,7 +36,9 @@ opt-level = 1
 # few layers. gpui-component's text view hid the base view's image resolver,
 # so the Markdown preview could not show a note's own images. macOS
 # notifications came without a sound. The file editor gained gutter
-# markers and an alt-click hook (go to implementations). See
+# markers and an alt-click hook (go to implementations). Taffy's layout
+# cache evicted a node's results for one another, so nested flex layouts
+# (the Settings pages) were measured exponentially often. See
 # vendor/README.md.
 [patch.crates-io]
 alacritty_terminal = { path = "vendor/alacritty_terminal" }
@@ -47,3 +49,4 @@ gpui-pre-apple = { path = "vendor/gpui-pre-apple" }
 gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
 gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+taffy = { path = "vendor/taffy" }

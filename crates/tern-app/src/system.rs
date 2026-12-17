@@ -1,5 +1,5 @@
-//! How busy the machine is: the CPU's load over the last samples and how
-//! much memory is in use, read from the kernel (Mach's host statistics, as
+//! How busy the machine is: the CPU's load over the last samples, how
+//! much memory is in use and how full the disk the user's files are on is, read from the kernel (Mach's host statistics, as
 //! Activity Monitor does; on Windows the system times and memory status, as
 //! Task Manager does) every [`SAMPLE`].
 //!
@@ -17,6 +17,9 @@ pub const HISTORY: usize = 12;
 /// No panel drawn for this long: nobody looks, so nothing is read.
 const UNSEEN: Duration = Duration::from_secs(10);
 
+/// Bytes in use and in all.
+type Bytes = (u64, u64);
+
 /// The app's one system store.
 pub struct System(pub Entity<SystemStore>);
 
@@ -29,6 +32,8 @@ pub struct SystemStore {
     pub mem: Option<f32>,
     pub mem_used: u64,
     pub mem_total: u64,
+    /// The disk of the home folder: bytes in use and in all.
+    pub disk: Option<(u64, u64)>,
     ticks: Option<Ticks>,
     seen: Option<Instant>,
     _task: Task<()>,
@@ -50,7 +55,7 @@ impl SystemStore {
             loop {
                 match this.update(cx, |this, _| this.seen.is_some_and(|s| s.elapsed() < UNSEEN)) {
                     Ok(true) => {
-                        let read = cx.background_executor().spawn(async { (cpu_ticks(), memory()) }).await;
+                        let read = cx.background_executor().spawn(async { (cpu_ticks(), memory(), disk()) }).await;
                         if this.update(cx, |this, cx| this.take(read, cx)).is_err() {
                             break;
                         }
@@ -61,7 +66,7 @@ impl SystemStore {
                 cx.background_executor().timer(SAMPLE).await;
             }
         });
-        Self { cpu: VecDeque::new(), mem: None, mem_used: 0, mem_total: 0, ticks: None, seen: None, _task: task }
+        Self { cpu: VecDeque::new(), mem: None, mem_used: 0, mem_total: 0, disk: None, ticks: None, seen: None, _task: task }
     }
 
     /// A panel shows the numbers: keep them fresh.
@@ -69,7 +74,8 @@ impl SystemStore {
         self.seen = Some(Instant::now());
     }
 
-    fn take(&mut self, (ticks, mem): (Option<Ticks>, Option<(u64, u64)>), cx: &mut Context<Self>) {
+    fn take(&mut self, (ticks, mem, disk): (Option<Ticks>, Option<Bytes>, Option<Bytes>), cx: &mut Context<Self>) {
+        self.disk = disk.or(self.disk);
         // A load is the ticks between two samples.
         if let (Some(old), Some(new)) = (self.ticks, ticks)
             && let Some(load) = old.load_until(new)
@@ -108,6 +114,88 @@ impl Ticks {
 /// Bytes as GB with one decimal, for the card: `12.3 GB`.
 pub fn gigabytes(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+/// Bytes as the card tells them, in units of 1024 as Activity Monitor and
+/// T3 Code do: `957 GB`, `13.0 GB`, `1.86 TB`.
+pub fn bytes(n: u64) -> String {
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    let mut v = n as f64 / 1024.;
+    let mut unit = 0;
+    // The unit is picked after rounding: 1023.6 KB is "1.00 MB".
+    while unit < UNITS.len() - 1 && round_scaled(v).0 >= 1024. {
+        v /= 1024.;
+        unit += 1;
+    }
+    let (v, digits) = round_scaled(v);
+    format!("{v:.digits$} {}", UNITS[unit])
+}
+
+/// `v` with three figures: two decimals below 10, one below 100.
+fn round_scaled(v: f64) -> (f64, usize) {
+    let round = |d: i32| (v * 10f64.powi(d)).round() / 10f64.powi(d);
+    if round(2) < 10. {
+        (round(2), 2)
+    } else if round(1) < 100. {
+        (round(1), 1)
+    } else {
+        (round(0), 0)
+    }
+}
+
+/// The disk the home folder is on: bytes in use and in all, in use being
+/// all but what the user can still write. `statfs`: macOS's `statvfs` counts
+/// blocks in 32 bits.
+#[cfg(target_os = "macos")]
+fn disk() -> Option<(u64, u64)> {
+    let path = home_c()?;
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statfs(path.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let block = u64::from(st.f_bsize).max(1);
+    let (total, free) = (st.f_blocks.saturating_mul(block), st.f_bavail.saturating_mul(block));
+    (total > 0).then(|| (total.saturating_sub(free), total))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[allow(clippy::unnecessary_cast)]
+fn disk() -> Option<(u64, u64)> {
+    let path = home_c()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    let block = (st.f_frsize as u64).max(1);
+    let (total, free) = ((st.f_blocks as u64).saturating_mul(block), (st.f_bavail as u64).saturating_mul(block));
+    (total > 0).then(|| (total.saturating_sub(free), total))
+}
+
+#[cfg(unix)]
+fn home_c() -> Option<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+    std::ffi::CString::new(std::env::home_dir()?.as_os_str().as_bytes()).ok()
+}
+
+#[cfg(windows)]
+fn disk() -> Option<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let home = std::env::home_dir()?;
+    let wide: Vec<u16> = home.as_os_str().encode_wide().chain([0]).collect();
+    let (mut free, mut total) = (0u64, 0u64);
+    if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) } == 0 || total == 0 {
+        return None;
+    }
+    Some((total.saturating_sub(free), total))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn disk() -> Option<(u64, u64)> {
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -191,9 +279,24 @@ fn memory() -> Option<(u64, u64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::Ticks;
+    use super::{Ticks, bytes, disk};
     #[cfg(any(target_os = "macos", windows))]
     use super::{cpu_ticks, memory};
+
+    #[test]
+    fn bytes_read_as_three_figures() {
+        assert_eq!(bytes(512), "512 B");
+        assert_eq!(bytes(13 * (1 << 30) + (1 << 26)), "13.1 GB");
+        assert_eq!(bytes(957 * (1 << 30)), "957 GB");
+        assert_eq!(bytes(2_045_000_000_000), "1.86 TB");
+        assert_eq!(bytes(1_048_575), "1.00 MB");
+    }
+
+    #[test]
+    fn reads_the_home_disk() {
+        let (used, total) = disk().expect("disk");
+        assert!(used <= total && total > 0);
+    }
 
     #[test]
     fn load_is_busy_ticks_over_all_ticks_between_samples() {

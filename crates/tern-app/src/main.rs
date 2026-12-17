@@ -76,6 +76,7 @@ mod update;
 mod usage;
 mod usage_view;
 mod viewer;
+mod web_look;
 mod window_state;
 #[cfg(windows)]
 mod winhttp;
@@ -134,7 +135,8 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--web") {
         let args: Vec<String> = std::env::args().skip(2).collect();
         // Where a chat's history is, as its tab reads it.
-        let hooks = tern_web::Hooks { saved_path: chat_view::saved_path, record_path: chat_view::record_path };
+        let hooks =
+            tern_web::Hooks { saved_path: chat_view::saved_path, record_path: chat_view::record_path, icon: file_icons::bundled_icon };
         tern_web::run(&args, hooks);
     }
     // The menu bar agent (started by the UI): lists background terminals.

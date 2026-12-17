@@ -42,6 +42,9 @@ const TAILSCALE_WATCH: Duration = Duration::from_secs(10);
 const CERT_RENEW: Duration = Duration::from_secs(12 * 3600);
 /// How often it is asked for while the tailnet gives none.
 const CERT_RETRY: Duration = Duration::from_secs(10 * 60);
+/// How often Tailscale is asked again while it names no machine, or says
+/// its certificates are off (they may be turned on).
+const CERT_LOOK: Duration = Duration::from_secs(30);
 
 /// What the server needs of the app: where an agent saved a conversation,
 /// to show a chat's history.
@@ -52,6 +55,8 @@ pub struct Hooks {
     pub saved_path: fn(agent: &str, account: &str, cwd: &Path, session: &str) -> Option<PathBuf>,
     /// Where the daemon keeps conversation `session`'s MCP forms.
     pub record_path: fn(session: &str) -> Option<PathBuf>,
+    /// Icon `name` as the app draws it (an SVG), for the chat's templates.
+    pub icon: fn(name: &str) -> Option<std::borrow::Cow<'static, [u8]>>,
 }
 
 const USAGE: &str = "\
@@ -248,25 +253,43 @@ fn serve_tailnet_later(state: &Arc<Shared>) {
 /// (`tailscale cert` hands back the one it has until it is near its end).
 fn keep_cert(state: &Arc<Shared>) {
     loop {
-        let name = state.tailnet.lock().unwrap().as_ref().and_then(|t| t.name.clone());
-        let config = name.as_deref().and_then(tailscale::cert).map(|pem| conn::server_config(&pem));
-        let wait = match config {
-            Some(Ok(config)) => {
-                let first = state.tls.lock().unwrap().replace(config).is_none();
-                if first {
-                    println!("Serving HTTPS on https://{}:{}/", name.as_deref().unwrap_or_default(), state.port);
-                    let _ = io::stdout().flush();
-                    if let Err(e) = state.write_links() {
-                        log::warn!("can't write the status: {e}");
+        // The name (and whether certificates are on) as Tailscale says now:
+        // it may not have said when the server started, and HTTPS may have
+        // been turned on since.
+        let now = tailscale::status().filter(|t| t.name.is_some());
+        let (name, https) = match &now {
+            Some(t) => (t.name.clone(), t.https),
+            None => (state.tailnet.lock().unwrap().as_ref().and_then(|t| t.name.clone()), None),
+        };
+        if let Some(t) = now {
+            let mut known = state.tailnet.lock().unwrap();
+            // Only once it serves there (`serve_tailnet_later` binds it).
+            if known.as_ref().is_some_and(|k| k.ip == t.ip) {
+                *known = Some(t);
+            }
+        }
+        let wait = match (name, https) {
+            (None, _) => CERT_LOOK,
+            // Certificates are off: asking for one only waits for an error.
+            (Some(_), Some(false)) => CERT_LOOK,
+            (Some(name), _) => match tailscale::cert(&name).map(|pem| conn::server_config(&pem)) {
+                Some(Ok(config)) => {
+                    let first = state.tls.lock().unwrap().replace(config).is_none();
+                    if first {
+                        println!("Serving HTTPS on https://{name}:{}/", state.port);
+                        let _ = io::stdout().flush();
+                        if let Err(e) = state.write_links() {
+                            log::warn!("can't write the status: {e}");
+                        }
                     }
-                }
-                CERT_RENEW
+                    CERT_RENEW
+                },
+                Some(Err(e)) => {
+                    log::warn!("the tailnet's certificate doesn't load: {e}");
+                    CERT_RETRY
+                },
+                None => CERT_RETRY,
             },
-            Some(Err(e)) => {
-                log::warn!("the tailnet's certificate doesn't load: {e}");
-                CERT_RETRY
-            },
-            None => CERT_RETRY,
         };
         std::thread::sleep(wait);
     }
@@ -455,6 +478,7 @@ fn asset(path: &str) -> Option<(&'static [u8], &'static str)> {
         "/vendor/addon-webgl.js" => (include_bytes!("../assets/vendor/addon-webgl.js"), "text/javascript; charset=utf-8"),
         "/manifest.json" => (include_bytes!("../assets/manifest.json"), "application/manifest+json"),
         "/chat.js" => (include_bytes!("../assets/chat.js"), "text/javascript; charset=utf-8"),
+        "/template.js" => (include_bytes!("../assets/template.js"), "text/javascript; charset=utf-8"),
         "/apple-touch-icon.png" => (include_bytes!("../../../assets/icon/web/apple-touch-icon.png"), "image/png"),
         "/favicon.ico" => (include_bytes!("../../../assets/icon/web/favicon.ico"), "image/x-icon"),
         "/icon-192.png" => (include_bytes!("../../../assets/icon/web/icon-192.png"), "image/png"),
@@ -623,6 +647,32 @@ fn handle(stream: conn::Conn, slot: http::Slot, shared: &Shared) -> io::Result<(
                 },
             }
         },
+        // How the app draws a chat, which the page draws the same (see
+        // `tern-app/src/web_look.rs`).
+        ("GET", "/chat/look") => {
+            if device.is_none() {
+                return http::respond(&mut w, "403 Forbidden", &[], b"");
+            }
+            match std::fs::read(tern_mux::paths::web_look_path()) {
+                Ok(body) => http::respond(&mut w, "200 OK", &[("Content-Type", "application/json"), ("Cache-Control", "no-store")], &body),
+                Err(_) => http::respond(&mut w, "404 Not Found", &[], b""),
+            }
+        },
+        ("GET", path) if path.starts_with("/icon/") => {
+            if device.is_none() {
+                return http::respond(&mut w, "403 Forbidden", &[], b"");
+            }
+            let name = path.strip_prefix("/icon/").and_then(|p| p.strip_suffix(".svg")).unwrap_or_default();
+            match (shared.hooks.icon)(name) {
+                Some(svg) => http::respond(
+                    &mut w,
+                    "200 OK",
+                    &[("Content-Type", "image/svg+xml"), ("Cache-Control", "private, max-age=86400"), ("Content-Security-Policy", CSP)],
+                    &svg,
+                ),
+                None => http::respond(&mut w, "404 Not Found", &[], b""),
+            }
+        },
         ("GET", "/sw.js") => http::respond(
             &mut w,
             "200 OK",
@@ -695,6 +745,7 @@ mod tests {
             "/",
             "/app.js",
             "/chat.js",
+            "/template.js",
             "/style.css",
             "/vendor/xterm.js",
             "/vendor/xterm.css",

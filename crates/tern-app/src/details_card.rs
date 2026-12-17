@@ -1,7 +1,9 @@
 //! The details card (⌘⇧B), as T3 Code's: where the shown tab works (its
 //! worktree), each repository there with its branch, its changes and the next
-//! git step, the services running there, and the user's scripts
-//! ([`crate::scripts`]). Templates `details`, `details.row`, `details.menu`.
+//! git step, the services running there, the user's scripts
+//! ([`crate::scripts`]), how full the shown agent's context window is and how
+//! busy the machine is. Templates `details`, `details.row`, `details.meter`,
+//! `details.menu`.
 //!
 //! It holds no more than it is told: the workspace gives it [`Facts`] as it
 //! draws, and does what it asks ([`Act`]). A chat makes room for it
@@ -18,10 +20,14 @@ use gpui_kit::*;
 use tern_fs::git::RepoChanges;
 use tern_fs::git_sync::{self, Step};
 
+use crate::agents::ContextUse;
 use crate::git_row::{self, GitRow};
+use crate::resources_view::{self, ResourcesView};
 use crate::scripts::{self, Script};
 use crate::services_view::{ServiceRow, ServicesView};
+use crate::system::{self, SystemStore};
 use crate::template::{self, Framed, on_event};
+use crate::usage_view::{ContextAsk, ContextCard, ContextShown};
 use crate::{dirs, style};
 
 /// This many repositories show before "Show N more".
@@ -76,6 +82,130 @@ pub struct Facts {
     /// The worktree, or the project's folder.
     pub dir: PathBuf,
     pub repos: Vec<Repo>,
+    /// The context window of the agent the pane shows: how full it is, the
+    /// limit it keeps, its handoff.
+    pub context: Option<ContextShown>,
+}
+
+/// A line of numbers with a bar, as T3 Code's: Context, CPU, Memory, Disk.
+#[derive(Debug, Clone, PartialEq)]
+struct Meter {
+    label: &'static str,
+    /// Percent of the bar filled; None: no bar.
+    used: Option<f32>,
+    value: String,
+    /// From this percent its bar and value warn, and from `critical` alarm.
+    warning: f32,
+    critical: f32,
+    tip: String,
+    /// A mark on the bar, in percent: where the context hands off.
+    mark: Option<f32>,
+}
+
+impl Meter {
+    fn scope(&self, at: usize) -> template::Scope {
+        let used = f64::from(self.used.unwrap_or(0.).clamp(0., 100.));
+        let level = self.used.unwrap_or(0.);
+        template::Scope::default()
+            .at(at)
+            .var("label", self.label)
+            .var("value", self.value.clone())
+            .var("bar", self.used.is_some())
+            .var("used", used)
+            .var("rest", 100. - used)
+            .var("warning", self.used.is_some() && (self.warning..self.critical).contains(&level))
+            .var("critical", self.used.is_some() && level >= self.critical)
+            .var("mark", self.mark.is_some())
+            .var("mark_before", f64::from(self.mark.unwrap_or(0.).clamp(0., 100.)))
+            .var("mark_after", 100. - f64::from(self.mark.unwrap_or(0.).clamp(0., 100.)))
+    }
+}
+
+/// Tokens in few figures: `950`, `4.2k`, `254k`, `1.2M`.
+fn tokens(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..10_000 => format!("{:.1}k", n as f64 / 1e3).replace(".0k", "k"),
+        10_000..1_000_000 => format!("{}k", (n as f64 / 1e3).round()),
+        _ => format!("{:.1}M", n as f64 / 1e6).replace(".0M", "M"),
+    }
+}
+
+/// The context window's line: tokens used of the window, and where it
+/// hands off when it keeps a limit.
+fn context_meter(c: ContextUse, handoff_at: Option<u8>) -> Meter {
+    let used = (f64::from(c.percent.clamp(0., 100.)) / 100. * c.size as f64).round() as u64;
+    let percent = c.percent.round();
+    let mut tip = format!("Context: {percent}% used\n{} of {} tokens", group(used), group(c.size));
+    if let Some(at) = handoff_at {
+        tip.push_str(&format!("\nHands off at {at}%"));
+    }
+    Meter {
+        label: "Context",
+        used: Some(c.percent),
+        value: format!("{} / {}", tokens(used), tokens(c.size)),
+        warning: 80.,
+        critical: 90.,
+        tip,
+        mark: handoff_at.map(f32::from),
+    }
+}
+
+/// `254000` as `254,000`.
+fn group(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `used / total` in bytes, the unit said once when both share it:
+/// `19.5 / 24.0 GB`, `957 GB / 1.86 TB` (the card is narrower than T3 Code's).
+fn of_bytes(used: u64, total: u64) -> String {
+    let (used, total) = (system::bytes(used), system::bytes(total));
+    match (used.rsplit_once(' '), total.rsplit_once(' ')) {
+        (Some((n, a)), Some((_, b))) if a == b => format!("{n} / {total}"),
+        _ => format!("{used} / {total}"),
+    }
+}
+
+/// The machine's lines: CPU, memory, disk, once read.
+fn load_meters(s: &SystemStore) -> Vec<Meter> {
+    let mut out = Vec::new();
+    if let Some(cpu) = s.cpu.back().copied() {
+        let cores = std::thread::available_parallelism().map_or(0, usize::from);
+        let tip = if cores > 0 { format!("{cores} CPUs") } else { String::new() };
+        out.push(Meter { label: "CPU", used: Some(cpu), value: format!("{}%", cpu.round()), warning: 80., critical: 95., tip, mark: None });
+    }
+    if let Some(mem) = s.mem.filter(|_| s.mem_total > 0) {
+        out.push(Meter {
+            label: "Memory",
+            used: Some(mem),
+            value: of_bytes(s.mem_used, s.mem_total),
+            warning: 90.,
+            critical: 95.,
+            tip: format!("{} available", system::bytes(s.mem_total.saturating_sub(s.mem_used))),
+            mark: None,
+        });
+    }
+    if let Some((used, total)) = s.disk {
+        let percent = (used as f64 / total as f64 * 100.) as f32;
+        out.push(Meter {
+            label: "Disk",
+            used: Some(percent),
+            value: of_bytes(used, total),
+            warning: 90.,
+            critical: 95.,
+            tip: format!("{} free of {}\n{}% used", system::bytes(total.saturating_sub(used)), system::bytes(total), percent.round()),
+            mark: None,
+        });
+    }
+    out
 }
 
 /// What the card asks of the workspace.
@@ -96,6 +226,8 @@ pub enum Act {
     /// The Services panel.
     Services,
     Run(Script),
+    /// What its context card asks, for the tab the pane shows.
+    Context(ContextAsk),
     /// Close the card, when it lies over something.
     Close,
 }
@@ -176,6 +308,12 @@ struct Spots {
     card: Bounds<Pixels>,
     menu: Option<Bounds<Pixels>>,
     rows: HashMap<usize, Bounds<Pixels>>,
+    /// The context line, and the context card under it.
+    context_row: Option<Bounds<Pixels>>,
+    context_card: Option<Bounds<Pixels>>,
+    /// The machine's lines, and the Resources card beside the card.
+    load_rows: Option<Bounds<Pixels>>,
+    resources: Option<Bounds<Pixels>>,
 }
 
 /// The open menu.
@@ -198,6 +336,14 @@ pub struct DetailsCard {
     opened: bool,
     git: HashMap<PathBuf, (Entity<GitRow>, Subscription)>,
     services: Entity<ServicesView>,
+    system: Entity<SystemStore>,
+    /// What a click on the context line opens: its limit and its handoff.
+    context_card: Entity<ContextCard>,
+    context_open: bool,
+    /// What a click on the machine's lines opens beside the card: what each
+    /// terminal uses.
+    resources: Entity<ResourcesView>,
+    resources_open: bool,
     all: bool,
     open: Option<Open>,
     input: Entity<InputState>,
@@ -225,8 +371,21 @@ impl DetailsCard {
     pub fn new(services: Entity<ServicesView>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let store = scripts::store(cx);
+        let system = system::store(cx);
+        let me = cx.entity().downgrade();
+        let context_card = cx.new(|_| {
+            ContextCard::new("chat.context.card", move |ask, cx| {
+                let _ = me.update(cx, |_, cx| cx.emit(Act::Context(ask)));
+            })
+        });
+        let resources = cx.new(ResourcesView::new);
         let subs = vec![
+            cx.subscribe(&resources, |this, _, _: &resources_view::Done, cx| {
+                this.resources_open = false;
+                cx.notify();
+            }),
             cx.observe(&services, |_, _, cx| cx.notify()),
+            cx.observe(&system, |_, _, cx| cx.notify()),
             cx.observe(&store, |_, _, cx| cx.notify()),
             cx.subscribe(&input, |this, _, ev: &InputEvent, cx| {
                 if let (InputEvent::Change, Some(open)) = (ev, &mut this.open) {
@@ -242,6 +401,11 @@ impl DetailsCard {
             opened: false,
             git: HashMap::new(),
             services,
+            system,
+            context_card,
+            context_open: false,
+            resources,
+            resources_open: false,
             all: false,
             open: None,
             input,
@@ -262,16 +426,27 @@ impl DetailsCard {
     /// The card opens, lying `over` something or not: its git lines are read
     /// again with the next facts.
     pub fn opened(&mut self, over: bool, window: &mut Window, cx: &mut Context<Self>) {
-        (self.opened, self.all, self.open) = (true, false, None);
+        (self.opened, self.all, self.open, self.context_open, self.resources_open) = (true, false, None, false, false);
         if over {
             self.back = window.focused(cx);
             self.card_focus.focus(window, cx);
         }
     }
 
+    /// Ask the remote what is new, and for the pull request, again: of the
+    /// one repository it shows (those of many are asked as a menu opens).
+    pub fn recheck_remote(&mut self, cx: &mut Context<Self>) {
+        if let [r] = self.facts.repos.as_slice() {
+            let root = r.root.clone();
+            self.git_of(&root, cx).update(cx, |g, cx| g.look(root, true, cx));
+        }
+    }
+
     /// The card closes: the keys go back to what had them.
     pub fn closed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open = None;
+        self.context_open = false;
+        self.resources_open = false;
         if let Some(back) = self.back.take() {
             back.focus(window, cx);
         }
@@ -659,7 +834,26 @@ impl DetailsCard {
     /// card when it lies over something.
     fn pressed_outside(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let on_button = self.button.borrow().contains(&at);
-        if self.spots.borrow().menu.is_some_and(|m| m.contains(&at)) {
+        let spots = self.spots.borrow();
+        let in_context = [spots.context_row, spots.context_card].iter().flatten().any(|b| b.contains(&at));
+        let in_resources = [spots.load_rows, spots.resources].iter().flatten().any(|b| b.contains(&at));
+        let in_menu = spots.menu.is_some_and(|m| m.contains(&at));
+        drop(spots);
+        if in_resources {
+            return;
+        }
+        if self.resources_open {
+            self.resources_open = false;
+            cx.notify();
+        }
+        if in_context {
+            return;
+        }
+        if self.context_open {
+            self.context_open = false;
+            cx.notify();
+        }
+        if in_menu {
             return;
         }
         self.close_menu(true, window, cx);
@@ -667,6 +861,39 @@ impl DetailsCard {
             self.closed(window, cx);
             cx.emit(Act::Close);
         }
+    }
+
+    /// Show the Resources card beside the card (Show Resources).
+    pub fn show_resources(&mut self, cx: &mut Context<Self>) {
+        self.resources_open = true;
+        cx.notify();
+    }
+
+    /// The Resources card, beside the card at the machine's lines, while it is open.
+    fn resources_popup(&self) -> Option<AnyElement> {
+        if !self.resources_open {
+            return None;
+        }
+        let (card, rows) = {
+            let s = self.spots.borrow();
+            (s.card, s.load_rows)
+        };
+        let top = rows.map_or(card.top(), |r| r.top());
+        let spots = self.spots.clone();
+        let view = div().occlude().child(self.resources.clone()).child(spot(move |b| spots.borrow_mut().resources = Some(b)));
+        let at = anchored().position(point(card.left() - px(8.), top)).anchor(Anchor::TopRight).snap_to_window_with_margin(px(8.));
+        Some(deferred(at.child(view)).with_priority(1).into_any_element())
+    }
+
+    /// The context card, under the context line, while it is open.
+    fn context_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let shown = self.facts.context.clone().filter(|_| self.context_open)?;
+        let row = self.spots.borrow().context_row?;
+        self.context_card.update(cx, |c, _| c.show(shown));
+        let spots = self.spots.clone();
+        let card = div().occlude().child(self.context_card.clone()).child(spot(move |b| spots.borrow_mut().context_card = Some(b)));
+        let at = anchored().position(point(row.right(), row.bottom() + px(2.))).anchor(Anchor::TopRight).snap_to_window_with_margin(px(8.));
+        Some(deferred(at.child(card)).with_priority(1).into_any_element())
     }
 
     /// The open menu, under its row.
@@ -826,9 +1053,54 @@ pub fn spot(tell: impl Fn(Bounds<Pixels>) + 'static) -> impl IntoElement {
     canvas(move |bounds, _, _| tell(bounds), |_, _, _, _| {}).absolute().inset_0()
 }
 
+/// The widest of `texts` as the card draws them in element `name`: the
+/// column they line up in, as T3 Code's grid.
+fn column(texts: impl Iterator<Item = SharedString>, name: &'static str, window: &Window, cx: &App) -> f64 {
+    let e = style::el(name, cx);
+    let size = e.px("font_size");
+    let mut font = window.text_style().font();
+    font.weight = FontWeight(e.num("font_weight"));
+    let widest = texts
+        .map(|t| {
+            let run = TextRun {
+                len: t.len(),
+                font: font.clone(),
+                color: Hsla::default(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            window.text_system().shape_line(t, size, &[run], None).width
+        })
+        .fold(Pixels::ZERO, Pixels::max);
+    // A pixel more, so rounding doesn't cut its last letter.
+    f64::from(f32::from(widest).ceil() + 1.)
+}
+
 impl Render for DetailsCard {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let me = cx.entity().downgrade();
+        // Drawn: the machine's numbers are kept fresh.
+        self.system.update(cx, |s, _| s.seen());
+        let context: Vec<Meter> = self
+            .facts
+            .context
+            .as_ref()
+            .and_then(|c| Some(context_meter(c.usage?, (c.guards && c.guard.on).then_some(c.guard.limit))))
+            .into_iter()
+            .collect();
+        let load = load_meters(self.system.read(cx));
+        let meters: Vec<Meter> = context.iter().chain(&load).cloned().collect();
+        let meter_scopes = |list: &[Meter], from: usize| -> Vec<template::Scope> {
+            let label_width = column(list.iter().map(|m| m.label.into()), "details.meter.label", window, cx);
+            let value_width = column(list.iter().map(|m| m.value.clone().into()), "details.meter.value", window, cx);
+            list.iter()
+                .enumerate()
+                .map(|(i, m)| m.scope(from + i).var("label_width", label_width).var("value_width", value_width))
+                .collect()
+        };
+        let has_context = !context.is_empty();
+        let (context_scopes, load_scopes) = (meter_scopes(&context, 0), meter_scopes(&load, context.len()));
         let git = self.git_rows(cx);
         let running = self.running(cx);
         let script = self.script_row(cx);
@@ -866,13 +1138,22 @@ impl Render for DetailsCard {
             .var("reveal", crate::platform::REVEAL)
             .numbered("git", scopes)
             .list("services", services)
-            .numbered("scripts", tail);
+            .numbered("scripts", tail)
+            .var("has_context", !context_scopes.is_empty())
+            .var("has_load", !load_scopes.is_empty())
+            .numbered("context", context_scopes)
+            .numbered("load", load_scopes);
         let menu = self.open.take().and_then(|open| {
             let menu = self.menu(&open, cx);
             self.open = Some(open);
             menu
         });
         let mut menu = menu;
+        if self.facts.context.as_ref().is_none_or(|c| c.usage.is_none()) {
+            self.context_open = false;
+        }
+        let mut context_popup = self.context_popup(cx);
+        let mut resources_popup = self.resources_popup();
         let (dir, spots, scroll) = (self.facts.dir.clone(), self.spots.clone(), self.scroll.clone());
         let rows = Rc::new(rows);
         template::render(
@@ -913,6 +1194,8 @@ impl Render for DetailsCard {
                             .inset_0()
                         })
                         .children(menu.take())
+                        .children(context_popup.take())
+                        .children(resources_popup.take())
                         .into_any_element()
                 },
                 ("place", Framed::Box(d)) => {
@@ -964,6 +1247,44 @@ impl Render for DetailsCard {
                         .on_click(on_event(&me, move |_: &mut Self, _: &ClickEvent, _, cx| cx.emit(Act::Open(row.clone()))))
                         .into_any_element()
                 },
+                ("meter", Framed::Box(d)) => {
+                    let i = ix.unwrap_or_default();
+                    let tip = meters.get(i).map(|m| m.tip.clone()).unwrap_or_default();
+                    let d = d.id(("details-meter", i));
+                    if i == 0 && has_context {
+                        // The context line opens its card: its limit and its handoff.
+                        let at = spots.clone();
+                        return d
+                            .relative()
+                            .cursor_pointer()
+                            .child(spot(move |b| at.borrow_mut().context_row = Some(b)))
+                            .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| {
+                                this.context_open = !this.context_open;
+                                cx.notify();
+                            }))
+                            .into_any_element();
+                    }
+                    if i >= usize::from(has_context) {
+                        // The machine's lines open what each terminal uses, beside the card.
+                        let at = spots.clone();
+                        let first = i == usize::from(has_context);
+                        let d = d.relative().cursor_pointer().on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| {
+                            this.resources_open = !this.resources_open;
+                            cx.notify();
+                        }));
+                        let d = if first { d.child(spot(move |b| at.borrow_mut().load_rows = Some(b))) } else { d };
+                        return if tip.is_empty() {
+                            d.into_any_element()
+                        } else {
+                            d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)).into_any_element()
+                        };
+                    }
+                    if tip.is_empty() {
+                        d.into_any_element()
+                    } else {
+                        d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)).into_any_element()
+                    }
+                },
                 (name @ ("restart" | "stop"), Framed::Button(b)) => {
                     let Some(row) = ix.and_then(|i| running.get(i)).cloned() else { return b.into_any_element() };
                     let stop = name == "stop";
@@ -987,7 +1308,25 @@ mod tests {
 
     use gpui_kit::{Pixels, px};
 
-    use super::{Repo, fits, inset, next_at, place, shared_branch};
+    use super::{Repo, context_meter, fits, group, inset, next_at, of_bytes, place, shared_branch, tokens};
+    use crate::agents::ContextUse;
+
+    #[test]
+    fn context_reads_as_t3_codes() {
+        assert_eq!([tokens(950), tokens(4_200), tokens(4_000), tokens(254_400), tokens(1_000_000)], ["950", "4.2k", "4k", "254k", "1M"]);
+        assert_eq!(group(254_000), "254,000");
+        assert_eq!(of_bytes(19 << 30, 24 << 30), "19.0 / 24.0 GB");
+        assert_eq!(of_bytes(957 << 30, 2_045_000_000_000), "957 GB / 1.86 TB");
+        let m = context_meter(ContextUse { percent: 66.8, size: 380_000 }, None);
+        assert_eq!(m.value, "254k / 380k");
+        assert!(m.tip.contains("253,840 of 380,000 tokens"), "{}", m.tip);
+        let s = m.scope(0);
+        assert_eq!(s.text_var("warning").as_deref(), Some("false"));
+        assert_eq!(s.text_var("mark").as_deref(), Some("false"));
+        let full = context_meter(ContextUse { percent: 92., size: 200_000 }, Some(45)).scope(0);
+        assert_eq!(full.text_var("critical").as_deref(), Some("true"));
+        assert_eq!((full.text_var("mark").as_deref(), full.text_var("mark_before").as_deref()), (Some("true"), Some("45")));
+    }
 
     fn repo(head: &str) -> Repo {
         Repo { root: "/r".into(), head: head.into(), files: 0, added: 0, removed: 0 }

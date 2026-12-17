@@ -126,6 +126,14 @@ pub enum Entry {
         text: String,
         error: bool,
     },
+    /// News of a subagent the agent ran in the background: it ended, as
+    /// `state` tells; its card shows by the call that started it
+    /// (`tool_id`, see [`Subagent`]).
+    AgentNews {
+        tool_id: String,
+        state: AgentState,
+        at: Option<u64>,
+    },
     /// The end of a turn.
     TurnEnd(TurnEnd),
     /// Something Claude sent that the chat has no look for, shown as it
@@ -217,6 +225,9 @@ pub struct Ask {
     /// sent back as they came.
     pub suggestions: Value,
     pub answer: Option<Answer>,
+    /// The subagent that asks (its task id, Claude's `agent_id`); none for
+    /// the agent itself.
+    pub agent: Option<String>,
 }
 
 impl Ask {
@@ -393,10 +404,142 @@ pub struct FastState {
     pub blocked: Option<String>,
 }
 
+/// How a subagent stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum AgentState {
+    #[default]
+    Running,
+    /// It waits for the user: a request of its own is open.
+    Waiting,
+    Completed,
+    Failed,
+    Stopped,
+}
+
+impl AgentState {
+    /// From a task's `status` (`completed`, `failed`, `killed`, `stopped`, ...).
+    pub fn parse(status: &str) -> Option<Self> {
+        Some(match status {
+            "completed" | "done" | "success" => Self::Completed,
+            "failed" | "error" => Self::Failed,
+            "killed" | "stopped" | "cancelled" | "canceled" | "interrupted" => Self::Stopped,
+            "running" | "pending" | "paused" => Self::Running,
+            _ => return None,
+        })
+    }
+
+    pub fn live(self) -> bool {
+        matches!(self, Self::Running | Self::Waiting)
+    }
+
+    /// As T3 Code words it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "Running",
+            Self::Waiting => "Waiting on you",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+            Self::Stopped => "Stopped",
+        }
+    }
+}
+
+/// A subagent the agent started (Claude's Agent tool): what it is, how it
+/// stands, and its own conversation, which it holds apart from the one
+/// that started it, as T3 Code and Orca show it.
+#[derive(Debug, Default)]
+pub struct Subagent {
+    /// The call that started it, in the conversation it belongs to.
+    pub tool_id: String,
+    /// Its task id (Claude's `agent_id`): what stops it, and names its
+    /// saved conversation.
+    pub task_id: Option<String>,
+    /// What it was given to do, in a few words (the call's `description`).
+    pub title: String,
+    /// Its kind (`general-purpose`, `Explore`, ...).
+    pub kind: Option<String>,
+    pub prompt: String,
+    pub model: Option<String>,
+    /// It runs on past its call (`run_in_background`).
+    pub background: bool,
+    pub state: AgentState,
+    /// What it does now, as the agent said last ("Running the tests").
+    pub progress: Option<String>,
+    pub tokens: Option<u64>,
+    pub tool_uses: Option<u64>,
+    /// When it started (ms since the Unix epoch).
+    pub started: Option<u64>,
+    /// How long it ran, once it ended.
+    pub ms: Option<u64>,
+    /// Its final report.
+    pub result: Option<String>,
+    /// Its own conversation: its prompt, its work, its replies (and the
+    /// subagents it started in turn).
+    pub transcript: Transcript,
+}
+
+impl Subagent {
+    /// How long it has run: until now while it runs.
+    pub fn elapsed(&self, now: u64) -> Option<u64> {
+        self.ms.or_else(|| self.started.filter(|_| self.state.live()).map(|s| now.saturating_sub(s)))
+    }
+
+    /// Ended as `state`: its conversation's turn ends too.
+    pub(crate) fn settle(&mut self, state: AgentState, at: Option<u64>) {
+        // Once ended, a late word of progress doesn't start it again.
+        if !self.state.live() && state.live() {
+            return;
+        }
+        self.state = state;
+        if state.live() {
+            return;
+        }
+        if self.ms.is_none() {
+            self.ms = self.started.zip(at).map(|(s, a)| a.saturating_sub(s));
+        }
+        let t = &mut self.transcript;
+        t.settle();
+        t.busy = false;
+        if !t.entries.iter().any(|e| matches!(e, Entry::TurnEnd(_))) {
+            let error = (state == AgentState::Failed).then(|| self.result.clone().unwrap_or_else(|| "It failed".to_owned()));
+            t.entries.push(Entry::TurnEnd(TurnEnd { ms: self.ms.unwrap_or(0), interrupted: state == AgentState::Stopped, error }));
+        }
+        t.version += 1;
+    }
+}
+
+/// Work the agent runs in the background (Claude's
+/// `background_tasks_changed`): a subagent, a command, a monitor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundTask {
+    pub task_id: String,
+    /// Its `task_type` (`local_agent`, `local_bash`, `monitor`, ...).
+    pub kind: String,
+    pub description: String,
+    /// ms since the Unix epoch.
+    pub started: Option<u64>,
+}
+
+impl BackgroundTask {
+    /// A subagent, not a command.
+    pub fn is_agent(&self) -> bool {
+        is_agent_task(&self.kind)
+    }
+}
+
+/// Task type `kind` is a subagent's, as Orca classifies them.
+pub fn is_agent_task(kind: &str) -> bool {
+    matches!(kind, "local_agent" | "local_subagent" | "subagent" | "teammate" | "remote_agent")
+}
+
 /// The conversation so far, and the session's state.
 #[derive(Debug, Default)]
 pub struct Transcript {
     pub entries: Vec<Entry>,
+    /// The subagents its calls started, in the order they started.
+    pub agents: Vec<Subagent>,
+    /// The work running in the background, as the agent told last.
+    pub background: Vec<BackgroundTask>,
     pub session_id: Option<String>,
     pub model: Option<String>,
     pub permission_mode: Option<String>,
@@ -429,6 +572,59 @@ pub struct Transcript {
 }
 
 impl Transcript {
+    /// The subagent call `tool_id` started, at any depth.
+    pub fn agent(&self, tool_id: &str) -> Option<&Subagent> {
+        self.agents.iter().find_map(|a| if a.tool_id == tool_id { Some(a) } else { a.transcript.agent(tool_id) })
+    }
+
+    pub fn agent_mut(&mut self, tool_id: &str) -> Option<&mut Subagent> {
+        let at = self.agents.iter().position(|a| a.tool_id == tool_id);
+        match at {
+            Some(at) => self.agents.get_mut(at),
+            None => self.agents.iter_mut().find_map(|a| a.transcript.agent_mut(tool_id)),
+        }
+    }
+
+    /// The subagent of task `task_id`, at any depth.
+    pub fn agent_by_task(&self, task_id: &str) -> Option<&Subagent> {
+        self.agents.iter().find_map(|a| if a.task_id.as_deref() == Some(task_id) { Some(a) } else { a.transcript.agent_by_task(task_id) })
+    }
+
+    /// The subagent whose conversation holds the call that started
+    /// subagent `tool_id`: none when this one does (or none has it).
+    pub fn agent_parent(&self, tool_id: &str) -> Option<&Subagent> {
+        self.agents.iter().find_map(|a| {
+            if a.transcript.agents.iter().any(|c| c.tool_id == tool_id) { Some(a) } else { a.transcript.agent_parent(tool_id) }
+        })
+    }
+
+    /// The tool call of id `id` in this conversation (not its subagents').
+    pub fn tool(&self, id: &str) -> Option<&Tool> {
+        self.entries.iter().rev().find_map(|e| match e {
+            Entry::Tool(t) if t.id == id => Some(t),
+            _ => None,
+        })
+    }
+
+    /// The conversation, its own or a subagent's at any depth, that holds call `id`.
+    pub fn holder_of_mut(&mut self, id: &str) -> Option<&mut Transcript> {
+        if self.tool(id).is_some() {
+            return Some(self);
+        }
+        self.agents.iter_mut().find_map(|a| a.transcript.holder_of_mut(id))
+    }
+
+    /// How subagent `a` stands: waiting when a request of its own is open.
+    pub fn agent_state(&self, a: &Subagent) -> AgentState {
+        let asks = a.task_id.as_deref().is_some_and(|id| self.open_asks().any(|q| q.agent.as_deref() == Some(id)));
+        if asks && a.state.live() { AgentState::Waiting } else { a.state }
+    }
+
+    /// The subagents running, at any depth.
+    pub fn running_agents(&self) -> usize {
+        self.agents.iter().map(|a| usize::from(a.state.live()) + a.transcript.running_agents()).sum()
+    }
+
     /// Show a message the user sends, and start a turn.
     pub fn push_user(&mut self, text: &str, images: Vec<UserImage>, id: Option<String>) {
         self.entries.push(Entry::User { text: text.to_owned(), images, at: Some(now_ms()), id });
@@ -520,6 +716,7 @@ mod tests {
             input: Value::Null,
             suggestions: Value::Null,
             answer: None,
+            agent: None,
         })
     }
 

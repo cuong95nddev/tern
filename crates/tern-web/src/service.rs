@@ -181,6 +181,12 @@ mod tests {
         // A second server can't take it.
         assert!(lock(&dir).is_err());
         drop(held);
+        // A process another test forks meanwhile holds a copy of the lock
+        // until it execs: free a moment later.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while serving_in(&dir).is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(serving_in(&dir), None);
         let _ = std::fs::remove_dir_all(dir);
     }

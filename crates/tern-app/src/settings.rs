@@ -907,6 +907,11 @@ fn load(cx: &mut App) {
         ctrl_v_paste: t.ctrl_v_paste.unwrap_or(true),
         clipboard_read: t.clipboard_read,
     });
+    // The chat's look for the web page, which draws it with the same templates.
+    let look = crate::web_look::build(cx);
+    if let Err(e) = write_if_changed(&tern_mux::paths::web_look_path(), &look.to_string()) {
+        log::warn!("settings: can't write the web page's chat look: {e}");
+    }
 
     set_error((!problems.is_empty()).then(|| problems.join("; ")), cx);
     cx.refresh_windows();
@@ -1815,7 +1820,7 @@ the code gives is drawn with `\"each\"` and `\"item\"`; the `children` of an
 | `usage`, `usage.item` | `name`, `note`, `open`; list `limits` (as `usage.item.limit`): the account the shown Claude tab runs as, else the first one turned on | `icon` |
 | `usage.item.limit`, `usage.card.limit`, `usage.bar` | `name`, `short`, `used` (0 to 100), `rest`, `used_text`, `left`, `resets`, `warning`, `critical`, `has_pace`, `pace`, `pace_rest`, `pace_text` | |
 | `usage.card` | `title`, `updated`, `plan`, `email`, `error`, `extra`, `reading`; list `limits` (as `usage.card.limit`); list `accounts` (as `usage.card.account`: `name`, `detail`, `shown`, `active`, `last`, `removable`, `switch_tip`) | `icon` |
-| `system`, `system.empty`, `agents.system` (in the agents panel's foot) | `ready`, `cpu_text`, `cpu_critical`; the memory's `used` (0 to 100), `rest`, `text`, `warning`, `critical`, `mem_detail` (`12.3 GB of 32.0 GB`); list `cpu` (one per sample, oldest first: `used`, `rest`, `text`, `warning`, `critical`) | |
+| `system`, `system.empty` | `ready`, `cpu_text`, `cpu_critical`; the memory's `used` (0 to 100), `rest`, `text`, `warning`, `critical`, `mem_detail` (`12.3 GB of 32.0 GB`); list `cpu` (one per sample, oldest first: `used`, `rest`, `text`, `warning`, `critical`) | |
 | `tool_strip`, `tool_strip.left`, `tool_strip.right` | list `parts` (`part`, `icon`, `on`, `tooltip`) | |
 | `drag_chip` | `label`, `icon` | |
 | `drag_group` | `text`, `group_color` | |
@@ -1823,9 +1828,9 @@ the code gives is drawn with `\"each\"` and `\"item\"`; the `children` of an
 | `pane_tab_bar.tab`, `vertical_tabs.tab` | `label`, `active`, `preview`, `grouped`, `badge`, `group_color`, `lone_draft` (the only tab, an empty new thread: closing it does nothing) | `icon` |
 | `vertical_tabs` | as `pane_tab_bar` | |
 | `agents` | list `items` | `header`, `footer` |
-| `agents.footer` | | `system` (`agents.system`) |
+| `agents.footer` | | |
 | `agents.header.buttons` | `new_session_key`, `filtering`, `pick_count`, `pick_alert`, `home` (the floating workspace's folder) | |
-| `agents.folder` | `folder`, `name`, `active`, `open`, `dot`, `dot_color`, `buttons`, `close_key` | |
+| `agents.folder` | `folder`, `name`, `wt_name` (a worktree's), `active`, `open`, `buttons`, `close_key` | |
 | `agents.tab` | `label`, `active`, `shown`, `working`, `status`, `status_icon`, `status_color`, `buttons`, `close_key`, `recent` (it has `say` or `doing`), `say` (the last paragraph of its latest reply), `say_lines` (how many lines of it to show, `agents.reply_lines`), `doing` (its tool call after it) | `icon` |
 | `welcome` | `recents`, `open_key`, `new_window_key`, `close_key`, `switch_key`; list `recent` | |
 | `welcome.recent` | `name`, `path` | |

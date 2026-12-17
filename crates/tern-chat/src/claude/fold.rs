@@ -35,6 +35,13 @@ pub struct ClaudeFold {
     at: Option<u64>,
     /// The frame's own id (`uuid`), if it has one.
     uuid: Option<String>,
+    /// It folds a subagent's own conversation: its frames all name the call
+    /// that started it, and its saved lines are a "sidechain".
+    child: bool,
+    /// The folds of the subagents' conversations, by the call that started each.
+    children: HashMap<String, ClaudeFold>,
+    /// The commands running in the background, by task id: their news is told.
+    background_commands: HashSet<String>,
 }
 
 impl ClaudeFold {
@@ -109,7 +116,56 @@ impl ClaudeFold {
             f.t.entries.push(Entry::TurnEnd(TurnEnd { ms: to.saturating_sub(from), interrupted: false, error: None }));
         }
         f.settle();
+        // Each subagent's conversation is saved apart, by its task id.
+        let dir = path.with_extension("").join("subagents");
+        load_agents(&dir, &mut t, &mut self.children, before);
         Ok(t)
+    }
+}
+
+/// Read the saved conversations of `t`'s subagents (and theirs) from `dir`,
+/// as `agent-<task id>.jsonl` with what it was in `agent-<task id>.meta.json`.
+fn load_agents(dir: &Path, t: &mut Transcript, folds: &mut HashMap<String, ClaudeFold>, before: Option<u64>) {
+    for a in &mut t.agents {
+        let Some(id) = a.task_id.clone() else { continue };
+        if let Ok(meta) = std::fs::read_to_string(dir.join(format!("agent-{id}.meta.json")))
+            && let Ok(meta) = serde_json::from_str::<Value>(&meta)
+        {
+            let s = |k: &str| meta.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+            a.kind = a.kind.take().or_else(|| s("agentType"));
+            a.model = a.model.take().or_else(|| s("model"));
+            if a.title.is_empty() {
+                a.title = s("description").unwrap_or_default();
+            }
+        }
+        if !a.transcript.entries.iter().any(|e| !matches!(e, Entry::TurnEnd(_)))
+            && let Ok(text) = std::fs::read_to_string(dir.join(format!("agent-{id}.jsonl")))
+        {
+            // Its end goes after what it did.
+            a.transcript.entries.clear();
+            let fold = folds.entry(a.tool_id.clone()).or_insert_with(|| ClaudeFold { child: true, ..Default::default() });
+            let mut f = Folder { t: &mut a.transcript, f: fold };
+            for line in text.lines() {
+                let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+                if !matches!(v.get("type").and_then(Value::as_str), Some("user" | "assistant" | "system")) {
+                    continue;
+                }
+                if let (Some(before), Some(at)) = (before, v.get("timestamp").and_then(Value::as_str).and_then(timestamp_ms))
+                    && at >= before
+                {
+                    break;
+                }
+                f.frame(&v);
+            }
+            f.settle();
+        }
+        a.transcript.busy = a.state.live();
+        if !a.state.live() && !a.transcript.entries.iter().any(|e| matches!(e, Entry::TurnEnd(_))) {
+            let state = a.state;
+            a.state = AgentState::Running;
+            a.settle(state, None);
+        }
+        load_agents(dir, &mut a.transcript, folds, before);
     }
 }
 
@@ -134,6 +190,9 @@ impl Folder<'_> {
         self.f.stream_msg = None;
         self.f.tools.clear();
         self.f.asks.clear();
+        self.t.agents.clear();
+        self.t.background.clear();
+        self.f.children.clear();
     }
 
     /// Find tools and requests again after entries moved.
@@ -159,10 +218,181 @@ impl Folder<'_> {
     /// Fold in one frame. Returns the reply a control request needs when
     /// the chat doesn't answer it itself (one it doesn't handle).
     pub(crate) fn apply(&mut self, v: &Value) -> Option<Value> {
-        // A subagent's own messages: its Task call shows its result.
-        if v.get("parent_tool_use_id").is_some_and(|p| !p.is_null()) || v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
+        // A subagent's own messages go to its conversation.
+        if let Some(parent) = v.get("parent_tool_use_id").and_then(Value::as_str) {
+            if !self.f.child {
+                self.subagent_frame(parent, v);
+                return None;
+            }
+        } else if v.get("isSidechain").and_then(Value::as_bool) == Some(true) && !self.f.child {
+            // An older CLI saved them in the conversation's own file, with
+            // nothing to tell which call they belong to.
             return None;
         }
+        self.frame(v)
+    }
+
+    /// A frame of subagent `parent` (the call that started it): folded
+    /// into its own conversation.
+    fn subagent_frame(&mut self, parent: &str, v: &Value) {
+        self.t.version += 1;
+        let at = frame_ms(v).unwrap_or_else(crate::now_ms);
+        if self.t.agent(parent).is_none() {
+            self.new_agent(parent, at);
+        }
+        let Some(agent) = self.t.agent_mut(parent) else { return };
+        if v.get("type").and_then(Value::as_str) == Some("assistant")
+            && let Some(model) = v.pointer("/message/model").and_then(Value::as_str).filter(|m| !m.is_empty() && *m != "<synthetic>")
+        {
+            agent.model = Some(model.to_owned());
+        }
+        let fold = self.f.children.entry(parent.to_owned()).or_insert_with(|| ClaudeFold { child: true, ..Default::default() });
+        Folder { t: &mut agent.transcript, f: fold }.frame(v);
+        agent.transcript.busy = agent.state.live();
+    }
+
+    /// Note the subagent call `tool_id` started, in the conversation that
+    /// holds the call (this one, or a subagent's), as the call tells it.
+    fn new_agent(&mut self, tool_id: &str, at: u64) {
+        let holder = match self.t.holder_of_mut(tool_id) {
+            Some(h) => h,
+            None => &mut *self.t,
+        };
+        let input = holder.tool(tool_id).map(|t| t.input.clone()).unwrap_or(Value::Null);
+        let s = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+        // A forked slash command's agent has no call: its frames name it.
+        let title = s("description").unwrap_or_else(|| match tool_id.strip_prefix("forked-command-") {
+            Some(name) => format!("/{name}"),
+            None => "Subagent".to_owned(),
+        });
+        holder.agents.push(Subagent {
+            tool_id: tool_id.to_owned(),
+            title,
+            kind: s("subagent_type"),
+            prompt: s("prompt").unwrap_or_default(),
+            model: s("model").filter(|m| m != "inherit"),
+            background: input.get("run_in_background").and_then(Value::as_bool) == Some(true),
+            started: Some(at),
+            transcript: Transcript { busy: true, ..Default::default() },
+            ..Default::default()
+        });
+    }
+
+    /// A task's news (`task_started`, `task_progress`, `task_updated`,
+    /// `task_notification`): a subagent's goes to its card, a background
+    /// command's ending is told; none is a line of its own.
+    fn task(&mut self, subtype: &str, v: &Value) {
+        let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+        let at = frame_ms(v).unwrap_or_else(crate::now_ms);
+        let task_id = s("task_id").unwrap_or_default().to_owned();
+        let tool_id = s("tool_use_id").map(str::to_owned);
+        let kind = s("task_type");
+        // An older CLI gives no task type, only the subagent's.
+        let agentish = kind.map_or_else(|| s("subagent_type").is_some(), crate::is_agent_task);
+        let known = |t: &Transcript| t.agent_by_task(&task_id).map(|a| a.tool_id.clone());
+        let agent_tool = match known(self.t) {
+            Some(id) => Some(id),
+            None if subtype == "task_started" && agentish => match tool_id.clone() {
+                Some(id) => {
+                    if self.t.agent(&id).is_none() {
+                        self.new_agent(&id, at);
+                    }
+                    Some(id)
+                },
+                None => None,
+            },
+            None => tool_id.clone().filter(|id| self.t.agent(id).is_some()),
+        };
+        let Some(agent_tool) = agent_tool else {
+            // A command's.
+            match subtype {
+                "task_started" => {
+                    let quiet = ["ambient", "skip_transcript"].iter().any(|k| v.get(*k).and_then(Value::as_bool) == Some(true));
+                    if tool_id.is_none() && !quiet {
+                        // A task of its own, no call's: told.
+                        if let Some(d) = s("description") {
+                            self.t.entries.push(Entry::Notice { text: d.to_owned(), error: false });
+                        }
+                    } else if v.get("is_backgrounded").and_then(Value::as_bool) == Some(true) {
+                        self.f.background_commands.insert(task_id);
+                    } else {
+                        self.task_started(v);
+                    }
+                },
+                // One of the agent's own that ran on in the background: its end is news.
+                "task_notification" if self.f.background_commands.remove(&task_id) => {
+                    if tool_id.as_deref().is_some_and(|id| self.t.tool(id).is_some())
+                        && let Some(summary) = s("summary")
+                    {
+                        let error = matches!(s("status"), Some("failed"));
+                        self.t.entries.push(Entry::Notice { text: summary.to_owned(), error });
+                    }
+                },
+                _ => {},
+            }
+            return;
+        };
+        let Some(agent) = self.t.agent_mut(&agent_tool) else { return };
+        let usage = v.get("usage");
+        let n = |k: &str| usage.and_then(|u| u.get(k)).and_then(Value::as_u64);
+        agent.tokens = n("total_tokens").or(agent.tokens);
+        agent.tool_uses = n("tool_uses").or(agent.tool_uses);
+        match subtype {
+            "task_started" => {
+                agent.task_id = Some(task_id).filter(|t| !t.is_empty()).or(agent.task_id.take());
+                if let Some(d) = s("description") {
+                    agent.title = d.to_owned();
+                }
+                agent.kind = s("subagent_type").map(str::to_owned).or(agent.kind.take());
+                if let Some(p) = s("prompt") {
+                    agent.prompt = p.to_owned();
+                }
+                agent.background = v.get("is_backgrounded").and_then(Value::as_bool).unwrap_or(agent.background);
+                agent.started = agent.started.or(Some(at));
+            },
+            "task_progress" => {
+                if agent.state.live() {
+                    agent.progress = s("description").or_else(|| s("summary")).map(str::to_owned).or(agent.progress.take());
+                }
+            },
+            "task_updated" => {
+                let patch = v.get("patch");
+                let status = patch.and_then(|p| p.get("status")).and_then(Value::as_str).and_then(AgentState::parse);
+                let end = patch.and_then(|p| p.get("end_time")).and_then(Value::as_u64);
+                if let Some(state) = status.filter(|s| !s.live()) {
+                    agent.settle(state, end.or(Some(at)));
+                }
+            },
+            "task_notification" => {
+                let state = s("status").and_then(AgentState::parse).unwrap_or(AgentState::Completed);
+                agent.ms = n("duration_ms").or(agent.ms);
+                // A summary that only says its name again (a stop's) is no report.
+                if agent.result.is_none()
+                    && let Some(summary) = s("summary").filter(|s| *s != agent.title && s.strip_prefix('/') != Some(&agent.title))
+                {
+                    agent.result = Some(summary.to_owned());
+                }
+                let news = agent.background;
+                agent.settle(state, Some(at));
+                // A background subagent's end is news in the conversation
+                // that started it, as Claude wakes to it.
+                if news {
+                    let holder = match self.t.holder_of_mut(&agent_tool) {
+                        Some(h) => h,
+                        None => &mut *self.t,
+                    };
+                    if !holder.entries.iter().any(|e| matches!(e, Entry::AgentNews { tool_id, .. } if *tool_id == agent_tool)) {
+                        holder.entries.push(Entry::AgentNews { tool_id: agent_tool, state, at: Some(at) });
+                        holder.version += 1;
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+
+    /// Fold in a frame of this conversation.
+    fn frame(&mut self, v: &Value) -> Option<Value> {
         self.t.version += 1;
         self.f.at = Some(frame_ms(v).unwrap_or_else(crate::now_ms));
         self.f.uuid = v.get("uuid").and_then(Value::as_str).map(str::to_owned);
@@ -355,25 +585,29 @@ impl Folder<'_> {
                 | "hook_progress"
                 | "turn_duration"
                 | "thinking_tokens"
-                | "task_progress"
-                | "task_updated"
-                | "background_tasks_changed"
                 | "session_state_changed"
                 | "files_persisted"
                 | "elicitation_complete"
                 // The name the chat gave it.
                 | "session_title_changed",
             ) => {},
-            // A task a tool call of this conversation runs (a command): its
-            // line tells it already.
-            Some(subtype @ ("task_started" | "task_notification"))
-                if v.get("tool_use_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| self.t.entries.iter().any(|e| matches!(e, Entry::Tool(t) if t.id == id))) =>
-            {
-                if subtype == "task_started" {
-                    self.task_started(v);
-                }
+            // Work a tool call runs: a subagent, a command.
+            Some(subtype @ ("task_started" | "task_progress" | "task_updated" | "task_notification")) => self.task(subtype, v),
+            Some("background_tasks_changed") => {
+                let tasks = v.get("tasks").and_then(Value::as_array).into_iter().flatten();
+                self.t.background = tasks
+                    .filter(|t| t.get("ambient").and_then(Value::as_bool) != Some(true))
+                    .filter_map(|t| {
+                        let s = |k: &str| t.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+                        let task_id = s("task_id");
+                        (!task_id.is_empty()).then(|| BackgroundTask {
+                            task_id,
+                            kind: s("task_type"),
+                            description: s("description"),
+                            started: t.get("start_time").and_then(Value::as_u64),
+                        })
+                    })
+                    .collect();
             },
             subtype => match ["content", "text", "summary", "description"]
                 .iter()
@@ -464,6 +698,38 @@ impl Folder<'_> {
         }
     }
 
+    /// Subagent call `tool_id` answered: with its `report` when it ended,
+    /// or that it runs on in the background (`meta` tells which).
+    fn agent_result(&mut self, tool_id: &str, report: Option<String>, error: bool, meta: Option<&Value>) {
+        let at = self.f.at.unwrap_or_else(crate::now_ms);
+        if self.t.agent(tool_id).is_none() {
+            self.new_agent(tool_id, at);
+        }
+        let Some(a) = self.t.agent_mut(tool_id) else { return };
+        let m = |k: &str| meta.and_then(|m| m.get(k));
+        let s = |k: &str| m(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+        let n = |k: &str| m(k).and_then(Value::as_u64);
+        a.task_id = a.task_id.take().or_else(|| s("agentId"));
+        a.kind = a.kind.take().or_else(|| s("agentType"));
+        a.model = s("resolvedModel").or(a.model.take());
+        a.tokens = n("totalTokens").or(a.tokens);
+        a.tool_uses = n("totalToolUseCount").or(a.tool_uses);
+        if m("isAsync").and_then(Value::as_bool) == Some(true) || s("status").as_deref() == Some("async_launched") {
+            a.background = true;
+            return;
+        }
+        a.ms = n("totalDurationMs").or(a.ms);
+        if report.is_some() {
+            a.result = report;
+        }
+        let state = match s("status").as_deref().and_then(AgentState::parse) {
+            _ if error => AgentState::Failed,
+            Some(state) if !state.live() => state,
+            _ => AgentState::Completed,
+        };
+        a.settle(state, Some(at));
+    }
+
     fn user(&mut self, v: &Value) {
         let uuid = v.get("uuid").and_then(Value::as_str).unwrap_or_default();
         if self.f.sent.contains(uuid) || v.get("isMeta").and_then(Value::as_bool) == Some(true) {
@@ -489,6 +755,12 @@ impl Folder<'_> {
                             let error = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
                             let out = result_text(b.get("content"));
                             match self.f.tools.get(id).and_then(|&i| self.t.entries.get_mut(i)) {
+                                Some(Entry::Tool(t)) if crate::summary::is_agent_tool(&t.name) => {
+                                    let report = agent_report(&out, meta);
+                                    t.result = Some(report.clone().unwrap_or_else(|| "Running in the background".to_owned()));
+                                    t.error = error;
+                                    self.agent_result(id, report, error, meta);
+                                },
                                 Some(Entry::Tool(t)) => {
                                     t.result = Some(out);
                                     t.error = error;
@@ -552,6 +824,33 @@ impl Folder<'_> {
             let out = strip_command_tags(t);
             if !out.is_empty() {
                 self.t.entries.push(Entry::Notice { text: out, error });
+            }
+            return;
+        }
+        // A background subagent's news: by its card.
+        if t.starts_with("<task-notification")
+            && let Some(tool_id) =
+                tag(t, "tool-use-id").filter(|id| self.t.tool(id).is_some_and(|c| crate::summary::is_agent_tool(&c.name)))
+        {
+            let tool_id = tool_id.to_owned();
+            let state = tag(t, "status").and_then(AgentState::parse).unwrap_or(AgentState::Completed);
+            let at = self.f.at;
+            if self.t.agent(&tool_id).is_none() {
+                self.new_agent(&tool_id, at.unwrap_or_else(crate::now_ms));
+            }
+            if let Some(a) = self.t.agent_mut(&tool_id) {
+                a.background = true;
+                if a.result.is_none() {
+                    a.result = tag(t, "result").or_else(|| tag(t, "summary")).map(str::to_owned);
+                }
+                if a.task_id.is_none() {
+                    a.task_id = tag(t, "task-id").map(str::to_owned);
+                }
+                a.settle(state, at);
+            }
+            // Live, its `task_notification` told it already.
+            if !self.t.entries.iter().any(|e| matches!(e, Entry::AgentNews { tool_id: id, .. } if *id == tool_id)) {
+                self.t.entries.push(Entry::AgentNews { tool_id, state, at });
             }
             return;
         }
@@ -686,6 +985,7 @@ impl Folder<'_> {
                     input: req.get("input").cloned().unwrap_or_else(|| json!({})),
                     suggestions: req.get("permission_suggestions").cloned().unwrap_or(Value::Null),
                     answer: None,
+                    agent: s("agent_id"),
                 };
                 let ix = self.push(Entry::Ask(ask));
                 self.f.asks.insert(id, ix);
@@ -794,6 +1094,57 @@ fn command_list(commands: &[Value]) -> Vec<(String, String)> {
 }
 
 /// The text inside `<name>…</name>` in `text`, trimmed.
+/// A subagent's report, from its call's result `out` and what came with it
+/// (`meta`): the report's own text, without the words Claude Code wraps it
+/// in for the agent. None while it runs on in the background.
+fn agent_report(out: &str, meta: Option<&Value>) -> Option<String> {
+    if meta.and_then(|m| m.get("isAsync")).and_then(Value::as_bool) == Some(true)
+        || meta.and_then(|m| m.get("status")).and_then(Value::as_str) == Some("async_launched")
+        || out.trim_start().starts_with("Async agent launched")
+    {
+        return None;
+    }
+    let own: Vec<&str> = meta
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b.get("text").and_then(Value::as_str))
+        .collect();
+    if !own.is_empty() {
+        return Some(own.join("\n").trim().to_owned());
+    }
+    Some(handback_text(out))
+}
+
+/// A subagent's report as the agent reads it, as T3 Code cleans it: the
+/// tools-used note, the hand-back frame (its lines indented by two), and
+/// the usage and `agentId:` lines at its end go.
+pub(crate) fn handback_text(out: &str) -> String {
+    let mut text = out.to_owned();
+    if let (Some(a), Some(b)) = (text.find("<tools-used-before-summary>"), text.find("</tools-used-before-summary>"))
+        && a < b
+    {
+        text.replace_range(a..b + "</tools-used-before-summary>".len(), "");
+    }
+    if let Some(at) = text.rfind("[Subagent hand-back]") {
+        let rest = &text[at..];
+        let body = match rest.find("The report follows:") {
+            Some(f) => &rest[f + "The report follows:".len()..],
+            None => rest.split_once('\n').map_or("", |(_, b)| b),
+        };
+        text = body.lines().map(|l| l.strip_prefix("  ").unwrap_or(l)).collect::<Vec<_>>().join("\n");
+    }
+    if let Some(at) = text.rfind("<usage>") {
+        text.truncate(at);
+    }
+    let mut lines: Vec<&str> = text.trim_end().lines().collect();
+    while lines.last().is_some_and(|l| l.trim_start().starts_with("agentId:") || l.trim().is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n").trim().to_owned()
+}
+
 fn tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     let open = format!("<{name}>");
     let start = text.find(&open)? + open.len();
@@ -902,10 +1253,16 @@ fn control_reply(control: crate::Control, r: &Value) -> crate::ControlReply {
         },
         Control::Usage => ControlReply::Usage(usage(body)),
         Control::Rename { title } => ControlReply::Title(Some(title)),
+        Control::StopTask { task_id } => ControlReply::Stopping { task_id },
         Control::Settings => {
             let is = |k: &str| body.pointer("/applied").and_then(|a| a.get(k)).and_then(Value::as_bool) == Some(true);
             ControlReply::Settings(crate::Settings {
-                effort: body.pointer("/applied/effort").and_then(Value::as_str).map(str::to_owned),
+                // Before its first turn `applied` holds the model's own level,
+                // not the one the settings (or `/effort`) pick: those first.
+                effort: ["/effective/effortLevel", "/applied/effort"]
+                    .iter()
+                    .find_map(|p| body.pointer(p).and_then(Value::as_str))
+                    .map(str::to_owned),
                 ultracode: is("ultracode"),
                 ultracode_available: is("ultracodeAvailable"),
             })
@@ -1730,6 +2087,16 @@ Handoff: `docs/h.md`"}));
             t2.replies,
             [ControlReply::Settings(Settings { effort: Some("medium".into()), ultracode: false, ultracode_available: true })]
         );
+        // The level the settings pick, not the model's own it shows before a turn.
+        fold.controls.insert("s2".into(), Control::Settings);
+        let mut t3 = Transcript::default();
+        fold.apply_line(
+            &mut t3,
+            &json!({"type":"control_response","response":{"subtype":"success","request_id":"s2","response":{
+                "effective":{"effortLevel":"high"},"applied":{"effort":"medium"}}}})
+            .to_string(),
+        );
+        assert!(matches!(&t3.replies[..], [ControlReply::Settings(Settings { effort: Some(e), .. })] if e == "high"));
         t.apply(&json!({"type":"system","subtype":"init","session_id":"s","model":"m","fast_mode_state":"on"}));
         assert_eq!(t.fast, Some(FastState { on: true, blocked: None }));
         t.apply(&json!({"type":"result","subtype":"success","fast_mode_state":"off","fast_mode_disabled_reason":"preference"}));
@@ -1748,8 +2115,136 @@ Handoff: `docs/h.md`"}));
             input: json!({"questions":[{"question":"Which?","header":"Pick","options":[{"label":"A"},{"label":"B"}],"multiSelect":false}]}),
             suggestions: Value::Null,
             answer: None,
+            agent: None,
         };
         assert_eq!(ask.questions(), vec![("Which?".into(), "Pick".into(), vec!["A".into(), "B".into()], false)]);
+    }
+
+    /// Claude Code's own frames: a subagent and one in the background, each
+    /// running Bash (see `fixtures/subagents.jsonl`).
+    fn subagents_played() -> Transcript {
+        let mut t = Transcript::default();
+        for line in include_str!("fixtures/subagents.jsonl").lines() {
+            t.apply_line(line);
+        }
+        t
+    }
+
+    #[test]
+    fn a_subagent_works_in_its_own_conversation() {
+        let t = subagents_played();
+        // No task's news, nor the subagents' own work, is a line of the conversation.
+        assert!(!t.entries.iter().any(|e| matches!(e, Entry::Notice { .. } | Entry::Raw { .. })), "{:#?}", t.entries);
+        let bash = |t: &crate::model::Transcript| t.entries.iter().filter(|e| matches!(e, Entry::Tool(c) if c.name == "Bash")).count();
+        assert_eq!(bash(&t), 0);
+        assert_eq!(t.agents.len(), 2);
+        let list = &t.agents[0];
+        assert_eq!(list.title, "List files");
+        assert_eq!(list.kind.as_deref(), Some("general-purpose"));
+        assert_eq!(list.task_id.as_deref(), Some("a426a6e0561d5ffaa"));
+        assert_eq!(list.state, AgentState::Completed);
+        assert!(!list.background);
+        assert_eq!(list.model.as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(list.tool_uses, Some(2));
+        assert_eq!(list.ms, Some(4306));
+        // Its report, without the words wrapped round it for the agent.
+        let report = list.result.as_deref().unwrap();
+        assert!(report.starts_with("The `ls` output"), "{report}");
+        assert!(!report.contains("hand-back") && !report.contains("agentId"), "{report}");
+        // Its own conversation: its prompt, its two commands and their output, its reply, its end.
+        let own = &list.transcript;
+        assert!(matches!(&own.entries[0], Entry::User { text, .. } if text.starts_with("Run the Bash command ls")), "{:#?}", own.entries);
+        assert_eq!(bash(own), 2);
+        assert!(own.entries.iter().any(|e| matches!(e, Entry::Tool(c) if c.result.as_deref() == Some("done"))));
+        assert!(matches!(own.entries.last(), Some(Entry::TurnEnd(_))));
+        assert!(!own.busy);
+        // The one in the background: its call answers at once, its end is news.
+        let count = &t.agents[1];
+        assert_eq!(count.title, "Count lines");
+        assert!(count.background);
+        assert_eq!(count.state, AgentState::Completed);
+        assert!(count.result.as_deref().is_some_and(|r| r.contains("1** line")), "{:?}", count.result);
+        let call = t.tool(&count.tool_id).unwrap();
+        assert!(!call.result.as_deref().unwrap_or_default().contains("internal metadata"), "{:?}", call.result);
+        assert!(
+            t.entries
+                .iter()
+                .any(|e| matches!(e, Entry::AgentNews { tool_id, state: AgentState::Completed, .. } if *tool_id == count.tool_id))
+        );
+        // Nothing runs in the background any more.
+        assert!(t.background.is_empty());
+    }
+
+    #[test]
+    fn a_subagent_shows_what_it_does_as_it_runs() {
+        let mut t = Transcript::default();
+        let lines: Vec<&str> = include_str!("fixtures/subagents.jsonl").lines().collect();
+        // Up to its second command's progress.
+        let upto = lines.iter().position(|l| l.contains("Running Print done")).unwrap();
+        for line in &lines[..=upto] {
+            t.apply_line(line);
+        }
+        let list = &t.agents[0];
+        assert_eq!(list.state, AgentState::Running);
+        assert_eq!(list.progress.as_deref(), Some("Running Print done"));
+        assert_eq!(list.tool_uses, Some(2));
+        assert!(list.transcript.busy);
+        assert_eq!(t.background.len(), 1);
+        assert!(t.background[0].is_agent());
+        // A request from it says whose it is.
+        t.apply(&json!({"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"tool_use_id":"x","agent_id":"a426a6e0561d5ffaa"}}));
+        let ask = t.open_asks().next().unwrap();
+        assert_eq!(ask.agent.as_deref(), Some("a426a6e0561d5ffaa"));
+        assert_eq!(t.agent_state(&t.agents[0]), AgentState::Waiting);
+    }
+
+    #[test]
+    fn a_task_of_a_subagents_command_is_no_line() {
+        let mut t = Transcript::default();
+        t.apply(&json!({"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"ag","name":"Agent","input":{"description":"Tests","prompt":"run"}}]}}));
+        t.apply(&json!({"type":"assistant","parent_tool_use_id":"ag","message":{"id":"c","content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"cargo test","description":"Run the tests"}}]}}));
+        for subtype in ["task_started", "task_notification"] {
+            t.apply(&json!({"type":"system","subtype":subtype,"task_id":"k","tool_use_id":"b1","task_type":"local_bash","description":"Run the tests","status":"completed","summary":"Run the tests"}));
+        }
+        assert!(!t.entries.iter().any(|e| matches!(e, Entry::Notice { .. })), "{:#?}", t.entries);
+        assert_eq!(t.agents[0].title, "Tests");
+    }
+
+    #[test]
+    fn a_hand_back_reads_as_its_report() {
+        let out = "  <tools-used-before-summary>Bash</tools-used-before-summary>\n  \n[Subagent hand-back] The text below is the final report. The report follows:\n  Line one\n    indented\nagentId: abc (use SendMessage with to: 'abc')\n<usage>subagent_tokens: 5\ntool_uses: 1</usage>";
+        assert_eq!(handback_text(out), "Line one\n  indented");
+        assert_eq!(handback_text("plain report"), "plain report");
+    }
+
+    #[test]
+    fn loads_a_subagents_saved_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let lines = [
+            json!({"type":"user","timestamp":"2026-10-30T07:49:25.000Z","message":{"role":"user","content":"look"}}),
+            json!({"type":"assistant","timestamp":"2026-10-30T07:49:26.000Z","message":{"id":"m","content":[{"type":"tool_use","id":"ag","name":"Agent","input":{"description":"Look around","prompt":"ls","subagent_type":"Explore"}}]}}),
+            json!({"type":"user","timestamp":"2026-10-30T07:49:30.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"ag","content":[{"type":"text","text":"[Subagent hand-back] x The report follows:\n  Found it"}]}]},"toolUseResult":{"status":"completed","agentId":"t1","content":[{"type":"text","text":"Found it"}],"totalDurationMs":4000,"totalTokens":1200}}),
+        ];
+        std::fs::write(&path, lines.iter().map(|l| l.to_string() + "\n").collect::<String>()).unwrap();
+        let sub = dir.path().join("s").join("subagents");
+        std::fs::create_dir_all(&sub).unwrap();
+        let own = [
+            json!({"type":"user","isSidechain":true,"agentId":"t1","timestamp":"2026-10-30T07:49:26.100Z","message":{"role":"user","content":"ls"}}),
+            json!({"type":"assistant","isSidechain":true,"agentId":"t1","timestamp":"2026-10-30T07:49:27.000Z","message":{"id":"c","model":"claude-haiku-5-5","content":[{"type":"text","text":"Found it"}]}}),
+        ];
+        std::fs::write(sub.join("agent-t1.jsonl"), own.iter().map(|l| l.to_string() + "\n").collect::<String>()).unwrap();
+        std::fs::write(sub.join("agent-t1.meta.json"), r#"{"agentType":"Explore","model":"claude-haiku-5-5"}"#).unwrap();
+        let t = Transcript::load(&path).unwrap();
+        let a = &t.agents[0];
+        assert_eq!((a.title.as_str(), a.state, a.ms, a.tokens), ("Look around", AgentState::Completed, Some(4000), Some(1200)));
+        assert_eq!(a.result.as_deref(), Some("Found it"));
+        assert_eq!(a.model.as_deref(), Some("claude-haiku-5-5"));
+        assert!(
+            matches!(&a.transcript.entries[..], [Entry::User { .. }, Entry::Text { .. }, Entry::TurnEnd(_)]),
+            "{:#?}",
+            a.transcript.entries
+        );
     }
 
     #[test]

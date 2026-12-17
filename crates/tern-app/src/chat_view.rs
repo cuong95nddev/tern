@@ -33,6 +33,8 @@ use gpui_kit::*;
 use serde_json::{Value, json};
 use tern_agent::{AgentId, Capability};
 use tern_chat::claude::task_tail::TaskTail;
+use tern_chat::prompt::{self, web_url};
+use tern_chat::timeline::{self, Open, Row, TurnFile, edited};
 use tern_chat::{Answer, Ask, ChatDriver, Elicit, ElicitAnswer, Entry, FieldKind, PermissionMode, Transcript, UserImage, summary, tasks};
 use tern_mux::client::{ChatEvent as MuxChatEvent, ChatSink, Connector, OpenChat, RemoteChat};
 use tern_mux::proto::{ChatExit, ChatSpec};
@@ -46,16 +48,10 @@ use crate::image_viewer::Shown;
 use crate::model_picker::{self, ModelPicker, PickerEvent};
 use crate::template::{self, Framed, on_event};
 use crate::terminal_view::ActivityStatus;
-use crate::usage_view::{ContextAsk, ContextCard, ContextShown, UsageEvent, UsageView};
-
-/// The lines an opened tool call shows of its command and of its output.
-const DETAIL_LINES: usize = 40;
+use crate::usage_view::{ContextShown, UsageEvent, UsageView};
 
 /// How often the output files of Claude's running commands are read.
 const TAIL_EVERY: Duration = Duration::from_millis(250);
-
-/// A question card's pick of the words typed for a question, in [`ChatView::picks`].
-const TYPED: &str = "\u{0}typed";
 
 /// The slash commands listed at once over the message box.
 const SLASH_ROWS: usize = 6;
@@ -139,8 +135,6 @@ pub enum ChatEvent {
     /// Its handoff changed, or the conversation it is in: the session
     /// should be saved.
     Conversation,
-    /// What its context card asks.
-    AskContext(ContextAsk),
     /// What its usage card asks.
     Usage(UsageEvent),
     /// Open this file in a tab (a changed file of a turn's diff).
@@ -218,48 +212,6 @@ pub enum Waiting {
     Resume,
 }
 
-/// Something that opens and closes: by the entry it starts at.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Open {
-    Tool(usize),
-    /// A run of work, by its first entry.
-    Run(usize),
-    Thinking(usize),
-    Raw(usize),
-    /// A finished turn's work, by its user message.
-    Turn(usize),
-    /// All of the open request's detail, by its entry.
-    Prompt(usize),
-    /// An answered request's detail, by its entry.
-    Receipt(usize),
-    /// A changed file's edits under a turn's diff: by the turn's first
-    /// entry and the file's place in it.
-    DiffFile(usize, usize),
-    /// Every changed file of a turn's diff, past the first [`DIFF_FILES`].
-    DiffAll(usize),
-}
-
-/// The changed files a turn's diff lists before "Show N more".
-const DIFF_FILES: usize = 20;
-
-/// A file a turn changed: its edits summed.
-struct TurnFile {
-    path: String,
-    added: usize,
-    removed: usize,
-    /// The tool calls that changed it, in order.
-    edits: Vec<usize>,
-}
-
-/// The file that `entry`, a tool call that ran, changed.
-fn edited(entry: &Entry) -> Option<&str> {
-    let Entry::Tool(t) = entry else { return None };
-    if !t.done() || t.error || !matches!(t.name.as_str(), "Edit" | "MultiEdit" | "Write") {
-        return None;
-    }
-    t.input.get("file_path").and_then(Value::as_str).filter(|p| !p.is_empty())
-}
-
 /// A file change drawn as a diff.
 struct ShownDiff {
     patch: String,
@@ -275,95 +227,6 @@ struct ShownDiff {
     _changed: Subscription,
 }
 
-/// How a turn's bar, under its user message, reads.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Bar {
-    Working,
-    /// It finished; `foldable` when it has work to fold behind the bar.
-    Worked {
-        ms: u64,
-        foldable: bool,
-    },
-    /// The user stopped it.
-    Interrupted {
-        ms: u64,
-    },
-    Failed {
-        ms: u64,
-    },
-}
-
-/// Which reply of a turn holds the reply's controls (copy).
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Holder {
-    No,
-    /// A finished turn's last reply: its controls show under the pointer.
-    Older,
-    /// The latest finished turn's: they always show.
-    Latest,
-}
-
-/// A line of the timeline.
-#[derive(Debug, Clone, PartialEq)]
-enum Row {
-    User(usize),
-    /// A turn's bar: by its user message.
-    Bar {
-        user: usize,
-        bar: Bar,
-    },
-    Text {
-        ix: usize,
-        holder: Holder,
-    },
-    /// Thinking on a line of its own; `nested` in an opened run.
-    Reasoning {
-        ix: usize,
-        nested: bool,
-    },
-    /// A run of work (tool calls and the thoughts between them) as one line.
-    Run(Vec<usize>),
-    /// A tool call of an opened run.
-    Line(usize),
-    /// A task list call of an opened run: what it changed in the list.
-    Tasks(usize),
-    /// An answered request, as a line ("You allowed Bash"); the one waiting
-    /// shows in the message box's place.
-    Receipt(usize),
-    /// An MCP server's form, or how it was answered.
-    Elicit(usize),
-    Notice(usize),
-    /// Something Claude sent that has no look of its own, as it came.
-    Raw(usize),
-    /// Why a turn failed.
-    Ended(usize),
-    /// What the running turn does now, at the end: its thinking, or that it
-    /// waits for the user.
-    Activity,
-    /// The files a finished turn changed, by the turn's first entry.
-    Diff(usize),
-    /// A message waiting for the running turn to end, by its place in the
-    /// queue: a dashed bubble at the end, as T3 Code shows it.
-    Queued(usize),
-    /// Under the waiting messages, when some are left out: Show all.
-    QueueMore,
-}
-
-impl Row {
-    /// A one-line row of work: these sit closer to each other.
-    fn activity(&self) -> bool {
-        matches!(
-            self,
-            Row::Bar { .. } | Row::Reasoning { .. } | Row::Run(_) | Row::Line(_) | Row::Tasks(_) | Row::Receipt(_) | Row::Activity
-        )
-    }
-
-    /// Inside an opened run.
-    fn member(&self) -> bool {
-        matches!(self, Row::Line(_) | Row::Tasks(_) | Row::Reasoning { nested: true, .. })
-    }
-}
-
 /// How the timeline's list changes from `old` rows to `new` (with their
 /// signatures): the rows in the first range are the same rows drawn anew,
 /// to measure again where they are; the old rows in the second range are
@@ -374,26 +237,6 @@ fn row_changes(old: &[Row], old_sigs: &[u64], new: &[Row], new_sigs: &[u64]) -> 
     let kept = same + old[same..].iter().zip(&new[same..]).take_while(|(a, b)| a == b).count();
     let redrawn = (same..kept).rev().find(|&i| old_sigs[i] != new_sigs[i]).map_or(same, |i| i + 1);
     (same..redrawn, kept..old.len(), new.len() - kept)
-}
-
-/// The space under each of `rows`, as the chat spaces them: 16 between
-/// blocks, 8 from a reply or a bar to the work under it, 6 between lines of
-/// work, none inside an opened run, 32 under the last.
-fn row_gaps(rows: &[Row]) -> Vec<f32> {
-    rows.iter()
-        .enumerate()
-        .map(|(i, row)| {
-            let Some(next) = rows.get(i + 1) else { return 32. };
-            match (row, next) {
-                _ if row.member() && next.member() => 0.,
-                (Row::Queued(_), Row::Queued(_) | Row::QueueMore) => 12.,
-                (Row::Bar { .. }, n) if n.activity() => 8.,
-                (Row::Text { .. }, n) if n.activity() && !matches!(n, Row::Bar { .. }) => 8.,
-                (r, n) if r.activity() && n.activity() && !matches!(n, Row::Bar { .. }) => 6.,
-                _ => 16.,
-            }
-        })
-        .collect()
 }
 
 pub struct ChatView {
@@ -421,14 +264,11 @@ pub struct ChatView {
     /// replayed over the saved history.
     replay: bool,
     rows: Vec<Row>,
-    /// The space under each row (see [`row_gaps`]).
+    /// The space under each row (see [`timeline::row_gaps`]).
     gaps: Vec<f32>,
     /// Each row's look when last drawn, to measure again only those that changed.
     sigs: Vec<u64>,
     open: HashSet<Open>,
-    /// The picks made so far on a question card: entry, question, label
-    /// ([`TYPED`] for the answer typed for it).
-    picks: Vec<(usize, usize, String)>,
     /// The request the message box's place shows, by its id: each starts afresh.
     prompt_for: Option<String>,
     /// What the user tells the agent on the open request instead (sent with a denial).
@@ -439,11 +279,9 @@ pub struct ChatView {
     _answer_sub: Subscription,
     /// The question card's keys (digits pick, arrows step) when no box has them.
     card_focus: FocusHandle,
-    /// The question shown on the card, the words typed for each, and whether
-    /// it is folded to a line.
-    q_step: usize,
-    q_typed: HashMap<usize, String>,
-    q_folded: bool,
+    /// The question card's state: the question shown, the picks and words
+    /// typed for each, and whether it is folded to a line.
+    q: prompt::Question,
     /// The message box shows a suggested prompt, not its placeholder.
     offering: bool,
     /// A pick that moves on to the next question in a moment.
@@ -453,7 +291,7 @@ pub struct ChatView {
     /// The text boxes of MCP forms (see [`Elicit`]): by entry and field.
     form_inputs: HashMap<(usize, usize), Entity<InputState>>,
     /// The picks on MCP forms' yes/no and choice fields: by entry and field.
-    form_picks: HashMap<(usize, usize), Value>,
+    form_picks: HashMap<usize, prompt::FormPicks>,
     /// The images of sent messages, ready to draw, by where their bytes are
     /// (see [`thumb_key`]).
     thumbs: HashMap<usize, (Arc<[u8]>, Arc<Image>)>,
@@ -468,15 +306,8 @@ pub struct ChatView {
     texts: HashMap<usize, (Entity<TextViewState>, String)>,
     /// Find in chat, while its bar is open.
     find: Option<Find>,
-    /// The context ring's card: how full, the limit and the handoff.
-    context_card: Entity<ContextCard>,
     /// Its account's limits, in the message box; None for an agent with none.
     usage: Option<Entity<UsageView>>,
-    /// It shows: the pointer is on the ring or on it, or was a moment ago.
-    context_open: bool,
-    /// The pointer is on the ring, on the card.
-    context_hover: (bool, bool),
-    _context_close: Option<Task<()>>,
     /// The workspace's files, for `@` mentions: read once, as one is first typed.
     files: Arc<Vec<String>>,
     _files: Option<Task<()>>,
@@ -578,6 +409,18 @@ pub struct ChatView {
     _tailer: Option<Task<()>>,
     /// How full its context window is, as last told.
     context: Option<ContextUse>,
+    /// The subagent whose conversation shows in the conversation's place,
+    /// by the call that started it, as T3 Code opens a subagent's thread;
+    /// and what was opened in the conversation, for when it comes back.
+    viewing: Option<String>,
+    main_open: HashSet<Open>,
+    /// The tasks told to stop, until they have.
+    stopping: HashSet<String>,
+    /// The work running in the background is listed over the message box.
+    background_open: bool,
+    /// Redraws each second while a subagent or background work runs after
+    /// its turn: their times go on.
+    _bg_ticker: Option<Task<()>>,
     /// The limit it keeps.
     guard: ContextGuard,
     /// The handoff it can go on from.
@@ -654,12 +497,6 @@ impl ChatView {
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let session = session.unwrap_or_else(tern_chat::new_session_id);
         let trusted = crate::folder_trust::trusted(&account, &root);
-        let me = cx.entity().downgrade();
-        let context_card = cx.new(|_| {
-            ContextCard::new("chat.context.card", move |ask, cx| {
-                let _ = me.update(cx, |_, cx| cx.emit(ChatEvent::AskContext(ask)));
-            })
-        });
         let agent = AgentId::new(driver.agent());
         let usage = tern_agent::registry().has(agent.as_str(), tern_agent::Capability::Usage).then(|| {
             let usage = cx.new(|cx| UsageView::for_chat(&agent, account.clone(), cx));
@@ -686,16 +523,13 @@ impl ChatView {
             gaps: Vec::new(),
             sigs: Vec::new(),
             open: HashSet::new(),
-            picks: Vec::new(),
             prompt_for: None,
             reply,
             _reply_sub: reply_sub,
             answer_box,
             _answer_sub: answer_sub,
             card_focus: cx.focus_handle(),
-            q_step: 0,
-            q_typed: HashMap::new(),
-            q_folded: false,
+            q: prompt::Question::default(),
             offering: false,
             _advance: None,
             form_inputs: HashMap::new(),
@@ -721,11 +555,7 @@ impl ChatView {
             _tray_poll: None,
             texts: HashMap::new(),
             find: None,
-            context_card,
             offered,
-            context_open: false,
-            context_hover: (false, false),
-            _context_close: None,
             mention: 0,
             mention_dismissed: None,
             model_picked: None,
@@ -763,6 +593,11 @@ impl ChatView {
             tails: HashMap::new(),
             _tailer: None,
             context: None,
+            viewing: None,
+            main_open: HashSet::new(),
+            stopping: HashSet::new(),
+            background_open: false,
+            _bg_ticker: None,
             guard: ContextGuard::new_tab(cx),
             handoff: Handoff::default(),
             waiting_for_start: None,
@@ -1022,39 +857,6 @@ impl ChatView {
         })
     }
 
-    /// The pointer came on or left the context ring (or its card): the card
-    /// shows, and goes a moment after it left both, time enough to reach the
-    /// card, and not while the limit is typed.
-    fn hover_context(&mut self, on: bool, card: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if card {
-            self.context_hover.1 = on;
-        } else {
-            self.context_hover.0 = on;
-        }
-        self._context_close = None;
-        if on {
-            self.context_open = true;
-        } else if self.context_hover == (false, false) {
-            self._context_close = Some(cx.spawn_in(window, async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(Duration::from_millis(250)).await;
-                    let gone = this.update_in(cx, |this, window, cx| {
-                        let typing = this.context_card.read(cx).typing(window, cx);
-                        if !typing {
-                            this.context_open = false;
-                            cx.notify();
-                        }
-                        !typing
-                    });
-                    if gone.unwrap_or(true) {
-                        break;
-                    }
-                }
-            }));
-        }
-        cx.notify();
-    }
-
     /// Start Claude, to do `what` once it runs (see [`Self::take_waiting`]).
     pub fn start_for(&mut self, what: Waiting, cx: &mut Context<Self>) {
         self.waiting_for_start = Some(what);
@@ -1073,6 +875,11 @@ impl ChatView {
 
     /// What the conversation is doing now: Claude's latest sentence and
     /// tool call, for the agents panel.
+    /// The subagents it started that still run, at any depth.
+    pub fn running_subagents(&self) -> usize {
+        self.t.running_agents()
+    }
+
     pub fn recent(&self) -> tern_chat::Recent {
         tern_chat::recent(&self.t.entries, Some(self.root.as_path()))
     }
@@ -1240,9 +1047,13 @@ impl ChatView {
     /// Forget what was held of the rows shown: the transcript was replaced.
     fn forget_rows(&mut self) {
         self.edit_told = None;
+        if self.viewing.take().is_some() {
+            self.forget_drawn();
+        }
+        self.main_open.clear();
         self.open.clear();
         self.outputs.clear();
-        self.picks.clear();
+        self.q = prompt::Question::default();
         self.form_inputs.clear();
         self.form_picks.clear();
     }
@@ -1546,6 +1357,7 @@ impl ChatView {
             self.started = None;
             self._ticker = None;
         }
+        self.follow_background(cx);
         if self.t.title.is_some() {
             self.named = self.t.title.clone();
         }
@@ -1722,7 +1534,9 @@ impl ChatView {
     /// Whether user message `ix` offers "Rewind to here": an agent that can,
     /// a message it saved (its id) with no images (they wouldn't come back).
     fn rewindable(&self, ix: usize) -> bool {
-        self.driver.caps().rewind && matches!(self.t.entries.get(ix), Some(Entry::User { id: Some(_), images, .. }) if images.is_empty())
+        self.viewing.is_none()
+            && self.driver.caps().rewind
+            && matches!(self.t.entries.get(ix), Some(Entry::User { id: Some(_), images, .. }) if images.is_empty())
     }
 
     /// Ask before rewinding to user message `ix` (Orca's "Rewind to here?").
@@ -1784,7 +1598,7 @@ impl ChatView {
         self.t.suggestion = None;
         self.t.version += 1;
         self.open.clear();
-        self.picks.clear();
+        self.q = prompt::Question::default();
         self.form_inputs.clear();
         self.form_picks.clear();
         // After whatever is typed there.
@@ -2519,7 +2333,11 @@ impl ChatView {
                         t.pending.remove(&server);
                     },
                     Control::McpStatus | Control::Usage => t.loading = false,
-                    Control::Title { .. } | Control::TitleFor { .. } | Control::Rename { .. } | Control::Settings => {},
+                    Control::Title { .. }
+                    | Control::TitleFor { .. }
+                    | Control::Rename { .. }
+                    | Control::Settings
+                    | Control::StopTask { .. } => {},
                 }
                 t.error = Some(error);
             },
@@ -2928,7 +2746,7 @@ impl ChatView {
             self.write(line);
         }
         self.t.set_answer(&ask.request_id, answer);
-        self.picks.retain(|p| p.0 != ix);
+        self.q = prompt::Question::default();
         self.refresh(cx);
     }
 
@@ -2964,9 +2782,7 @@ impl ChatView {
         let ours = [self.input.focus_handle(cx), self.reply.focus_handle(cx), self.answer_box.focus_handle(cx), self.card_focus.clone()];
         let in_chat = window.focused(cx).is_none_or(|f| ours.contains(&f));
         self.prompt_for = id;
-        self.q_step = 0;
-        self.q_typed.clear();
-        self.q_folded = false;
+        self.q = prompt::Question::default();
         self._advance = None;
         let short = crate::agents::agent_short_name(&self.agent());
         let placeholder = match ask {
@@ -3025,26 +2841,13 @@ impl ChatView {
         true
     }
 
-    /// Question `q` of card `ix` has an answer: an option, or words typed.
-    fn q_answered(&self, ix: usize, q: usize) -> bool {
-        self.picks.iter().any(|p| p.0 == ix && p.1 == q && (p.2 != TYPED || self.q_typed.get(&q).is_some_and(|t| !t.trim().is_empty())))
-    }
-
     /// Pick option `label` of the question shown: one that takes a single
     /// answer moves on a moment later (picking it again takes it back).
     fn q_pick(&mut self, label: String, window: &mut Window, cx: &mut Context<Self>) {
-        let q = self.q_step;
-        let Some((ix, multi)) = self.question().map(|(ix, a)| (ix, a.questions().get(q).is_some_and(|q| q.3))) else { return };
-        let had = self.picks.iter().any(|p| p.0 == ix && p.1 == q && p.2 == label);
-        if multi {
-            self.picks.retain(|p| !(p.0 == ix && p.1 == q && p.2 == label));
-        } else {
-            self.picks.retain(|p| !(p.0 == ix && p.1 == q));
-        }
-        if !had {
-            self.picks.push((ix, q, label));
-        }
-        self._advance = (!multi && !had).then(|| {
+        let Some((_, ask)) = self.question() else { return };
+        let ask = ask.clone();
+        let moves_on = self.q.pick(&ask, &label);
+        self._advance = moves_on.then(|| {
             cx.spawn_in(window, async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(200)).await;
                 let _ = this.update_in(cx, |this, window, cx| this.q_advance(window, cx));
@@ -3058,31 +2861,29 @@ impl ChatView {
     fn q_advance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self._advance = None;
         self.q_typed_changed(cx);
-        let Some((ix, total)) = self.question().map(|(ix, a)| (ix, a.questions().len())) else { return };
-        if self.q_step + 1 < total {
-            self.q_go(self.q_step + 1, window, cx);
-            return;
-        }
-        match self.question_answers(ix) {
-            Some(answers) => self.answer(ix, Answer::Answered(answers), cx),
-            None => self.answer(ix, Answer::Deny, cx),
+        let Some((ix, ask)) = self.question().map(|(ix, a)| (ix, a.clone())) else { return };
+        match self.q.advance(&ask) {
+            None => self.q_go(self.q.step, window, cx),
+            Some(Some(answers)) => self.answer(ix, Answer::Answered(answers), cx),
+            Some(None) => self.answer(ix, Answer::Deny, cx),
         }
     }
 
     /// Enter on the card or its answer box: on, once the question has an answer.
     fn q_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.q_typed_changed(cx);
-        if self.question().is_some_and(|(ix, _)| self.q_answered(ix, self.q_step)) {
+        if self.question().is_some() && self.q.answered(self.q.step) {
             self.q_advance(window, cx);
         }
     }
 
     /// Show question `step` of the card, with the words typed for it.
     fn q_go(&mut self, step: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(total) = self.question().map(|(_, a)| a.questions().len()) else { return };
+        let Some((_, ask)) = self.question() else { return };
+        let ask = ask.clone();
         self._advance = None;
-        self.q_step = step.min(total.saturating_sub(1));
-        let text = self.q_typed.get(&self.q_step).cloned().unwrap_or_default();
+        self.q.go(&ask, step);
+        let text = self.q.typed(self.q.step).to_owned();
         self.answer_box.update(cx, |i, cx| i.set_value(text, window, cx));
         cx.notify();
     }
@@ -3090,7 +2891,7 @@ impl ChatView {
     /// Fold the question card to a line (or open it again), keeping the keys on it.
     fn q_fold(&mut self, fold: bool, window: &mut Window, cx: &mut Context<Self>) {
         self._advance = None;
-        self.q_folded = fold;
+        self.q.folded = fold;
         self.card_focus.focus(window, cx);
         cx.notify();
     }
@@ -3098,24 +2899,13 @@ impl ChatView {
     /// The answer box changed: words typed answer the question shown
     /// (instead of its option, when it takes one).
     fn q_typed_changed(&mut self, cx: &mut Context<Self>) {
-        let q = self.q_step;
-        let Some((ix, multi)) = self.question().map(|(ix, a)| (ix, a.questions().get(q).is_some_and(|q| q.3))) else { return };
+        let Some((_, ask)) = self.question() else { return };
+        let ask = ask.clone();
         let text = self.answer_box.read(cx).value().to_string();
-        // Put back by `q_go`, not typed.
-        if self.q_typed.get(&q).map_or(text.is_empty(), |t| *t == text) {
-            return;
+        if self.q.set_typed(&ask, &text) {
+            self._advance = None;
+            cx.notify();
         }
-        self._advance = None;
-        self.q_typed.insert(q, text.clone());
-        if text.trim().is_empty() {
-            self.picks.retain(|p| !(p.0 == ix && p.1 == q && p.2 == TYPED));
-        } else if !self.picks.iter().any(|p| p.0 == ix && p.1 == q && p.2 == TYPED) {
-            if !multi {
-                self.picks.retain(|p| !(p.0 == ix && p.1 == q));
-            }
-            self.picks.push((ix, q, TYPED.to_owned()));
-        }
-        cx.notify();
     }
 
     /// The question card's keys, when its answer box hasn't them: a digit
@@ -3125,15 +2915,13 @@ impl ChatView {
         if self.answer_box.focus_handle(cx).is_focused(window) || k.modifiers.modified() || e.is_held {
             return;
         }
-        let Some((ix, labels)) =
-            self.question().map(|(ix, a)| (ix, a.questions().get(self.q_step).map(|q| q.2.clone()).unwrap_or_default()))
-        else {
+        let Some(labels) = self.question().map(|(_, a)| a.questions().get(self.q.step).map(|q| q.2.clone()).unwrap_or_default()) else {
             return;
         };
         match k.key.as_str() {
-            "left" if self.q_step > 0 => self.q_go(self.q_step - 1, window, cx),
-            "right" => self.q_go(self.q_step + 1, window, cx),
-            "enter" if self.q_answered(ix, self.q_step) => self.q_advance(window, cx),
+            "left" if self.q.step > 0 => self.q_go(self.q.step - 1, window, cx),
+            "right" => self.q_go(self.q.step + 1, window, cx),
+            "enter" if self.q.answered(self.q.step) => self.q_advance(window, cx),
             "escape" => self.q_fold(true, window, cx),
             d => match d.parse::<usize>().ok().filter(|n| (1..=9).contains(n)).and_then(|n| labels.get(n - 1)) {
                 Some(label) => self.q_pick(label.clone(), window, cx),
@@ -3141,24 +2929,6 @@ impl ChatView {
             },
         }
         cx.stop_propagation();
-    }
-
-    /// Card `ix`'s answers, by question, for those that have one: a
-    /// question that takes several gets a list. None when none has one.
-    fn question_answers(&self, ix: usize) -> Option<Value> {
-        let Some(Entry::Ask(ask)) = self.t.entries.get(ix) else { return None };
-        let mut answers = serde_json::Map::new();
-        for (qi, (text, header, labels, multi)) in ask.questions().into_iter().enumerate() {
-            let has = |l: &str| self.picks.iter().any(|p| p.0 == ix && p.1 == qi && p.2 == l);
-            let mut picked: Vec<String> = labels.into_iter().filter(|l| has(l)).collect();
-            if has(TYPED) {
-                picked.extend(self.q_typed.get(&qi).map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()));
-            }
-            let Some(first) = picked.first().cloned() else { continue };
-            let key = if text.is_empty() { header } else { text };
-            answers.insert(key, if multi { json!(picked) } else { json!(first) });
-        }
-        (!answers.is_empty()).then_some(Value::Object(answers))
     }
 
     fn toggle(&mut self, what: Open, cx: &mut Context<Self>) {
@@ -3184,7 +2954,7 @@ impl ChatView {
         self.update_texts(&rows, cx);
         self.update_diffs(&rows, cx);
         self.update_outputs(&rows);
-        let gaps = row_gaps(&rows);
+        let gaps = timeline::row_gaps(&rows);
         let sigs: Vec<u64> = rows.iter().zip(&gaps).map(|(r, g)| self.sig(r, *g)).collect();
         let (redrawn, replaced, new) = row_changes(&self.rows, &self.sigs, &rows, &sigs);
         self.rows = rows;
@@ -3204,7 +2974,7 @@ impl ChatView {
     fn update_texts(&mut self, rows: &[Row], cx: &mut Context<Self>) {
         for row in rows {
             let Row::Text { ix, .. } = row else { continue };
-            let Some(Entry::Text { text, .. }) = self.t.entries.get(*ix) else { continue };
+            let Some(Entry::Text { text, .. }) = shown_of(&self.t, self.viewing.as_deref()).entries.get(*ix) else { continue };
             match self.texts.get_mut(ix) {
                 Some((_, had)) if had == text => {},
                 Some((state, had)) => {
@@ -3299,7 +3069,7 @@ impl ChatView {
                         }
                     },
                     Row::User(ix) => {
-                        if let Some(Entry::User { text, .. }) = self.t.entries.get(*ix)
+                        if let Some(Entry::User { text, .. }) = self.shown().entries.get(*ix)
                             && !find_in(text, &query).is_empty()
                         {
                             hits.push(Hit { entry: *ix, range: None });
@@ -3427,17 +3197,17 @@ impl ChatView {
         }
         for row in rows {
             let (ix, tool) = match row {
-                Row::Line(ix) if self.open.contains(&Open::Tool(*ix)) => match self.t.entries.get(*ix) {
+                Row::Line(ix) if self.open.contains(&Open::Tool(*ix)) => match self.shown().entries.get(*ix) {
                     Some(Entry::Tool(t)) => (*ix, t.clone()),
                     _ => continue,
                 },
                 Row::Diff(body) => {
-                    for (n, file) in self.turn_files(self.turn_range(*body)).iter().enumerate() {
+                    for (n, file) in self.turn_files(*body).iter().enumerate() {
                         if !self.open.contains(&Open::DiffFile(*body, n)) {
                             continue;
                         }
                         for &ix in &file.edits {
-                            if let Some(Entry::Tool(t)) = self.t.entries.get(ix)
+                            if let Some(Entry::Tool(t)) = self.shown().entries.get(ix)
                                 && let Some(patch) = summary::patch(t)
                             {
                                 want.insert(ix, (patch, file.path.clone(), t.patch.is_some()));
@@ -3493,7 +3263,7 @@ impl ChatView {
             .collect();
         self.outputs.retain(|ix, _| open.contains(ix));
         for ix in open {
-            let Some(Entry::Tool(tool)) = self.t.entries.get(ix) else { continue };
+            let Some(Entry::Tool(tool)) = shown_of(&self.t, self.viewing.as_deref()).entries.get(ix) else { continue };
             let mut held = self.outputs.remove(&ix);
             chat_output::update(&mut held, tool);
             if let Some(o) = held {
@@ -3598,7 +3368,7 @@ impl ChatView {
         let mut h = DefaultHasher::new();
         format!("{row:?}").hash(&mut h);
         gap.to_bits().hash(&mut h);
-        let e = |ix: usize| self.t.entries.get(ix);
+        let e = |ix: usize| self.shown().entries.get(ix);
         let tool = |ix: usize, h: &mut DefaultHasher| {
             if let Some(Entry::Tool(t)) = e(ix) {
                 (
@@ -3634,7 +3404,7 @@ impl ChatView {
                 self.copied.hash(&mut h);
             },
             Row::Diff(body) => {
-                for (n, file) in self.turn_files(self.turn_range(*body)).iter().enumerate() {
+                for (n, file) in self.turn_files(*body).iter().enumerate() {
                     (&file.path, file.added, file.removed, self.open.contains(&Open::DiffFile(*body, n))).hash(&mut h);
                     for ix in &file.edits {
                         self.diffs.get(ix).map(|d| d.lines).hash(&mut h);
@@ -3643,13 +3413,13 @@ impl ChatView {
                 self.open.contains(&Open::DiffAll(*body)).hash(&mut h);
             },
             Row::Run(ixs) => {
-                self.t.busy.hash(&mut h);
+                self.shown().busy.hash(&mut h);
                 for ix in ixs {
                     tool(*ix, &mut h);
                 }
             },
             Row::Activity => {
-                format!("{:?}", self.t.entries.last()).hash(&mut h);
+                format!("{:?}", self.shown().entries.last()).hash(&mut h);
                 self.waiting().hash(&mut h);
             },
             Row::Queued(at) => {
@@ -3660,17 +3430,29 @@ impl ChatView {
             },
             Row::QueueMore => (self.queue.len(), self.queue_all).hash(&mut h),
             Row::Bar { .. } => {},
+            // A subagent's card: as it stands, its time by the second.
+            Row::Agent { .. } | Row::Agents(_) => {
+                let look = timeline::Look { t: self.shown(), open: &self.open, root: &self.root, working_ms: 0 };
+                format!("{:?}", look.row(row)).hash(&mut h);
+            },
         }
         for o in &self.open {
             let start = match row {
                 Row::Line(ix) | Row::Tasks(ix) | Row::Reasoning { ix, .. } | Row::Raw(ix) | Row::Receipt(ix) => Some(*ix),
-                Row::Run(ixs) => ixs.first().copied(),
+                Row::Run(ixs) | Row::Agents(ixs) => ixs.first().copied(),
                 Row::Bar { user, .. } => Some(*user),
-                Row::Activity => self.t.entries.len().checked_sub(1),
+                Row::Activity => self.shown().entries.len().checked_sub(1),
                 _ => None,
             };
             if Some(match o {
-                Open::Tool(i) | Open::Run(i) | Open::Thinking(i) | Open::Raw(i) | Open::Turn(i) | Open::Prompt(i) | Open::Receipt(i) => *i,
+                Open::Tool(i)
+                | Open::Run(i)
+                | Open::Thinking(i)
+                | Open::Raw(i)
+                | Open::Turn(i)
+                | Open::Prompt(i)
+                | Open::Receipt(i)
+                | Open::Agents(i) => *i,
                 // The diff row hashes its own opens.
                 Open::DiffFile(..) | Open::DiffAll(_) => continue,
             }) == start
@@ -3681,74 +3463,14 @@ impl ChatView {
         h.finish()
     }
 
-    /// The timeline's rows, from the entries. Each turn is its user message,
-    /// a bar under it ("Worked for 12s"), and its work and replies; a
-    /// finished turn folds behind its bar to what answers the user.
+    /// The timeline's rows, from the entries, then the waiting messages,
+    /// where they will land; a long queue shows its first ones (and the one
+    /// being edited) until Show all.
     fn build(&self) -> Vec<Row> {
-        let entries = &self.t.entries;
-        let mut rows = Vec::new();
-        // Each turn starts at a user message.
-        let mut starts: Vec<usize> = entries.iter().enumerate().filter(|(_, e)| matches!(e, Entry::User { .. })).map(|(i, _)| i).collect();
-        if starts.first() != Some(&0) {
-            starts.insert(0, 0);
+        let mut rows = timeline::build(self.shown(), &self.open);
+        if self.viewing.is_some() {
+            return rows;
         }
-        let mut latest_holder = None;
-        for (n, &start) in starts.iter().enumerate() {
-            let end = starts.get(n + 1).copied().unwrap_or(entries.len());
-            let user = matches!(entries.get(start), Some(Entry::User { .. }));
-            let body = if user { start + 1 } else { start };
-            let ended = entries[body..end].iter().rev().find_map(|e| match e {
-                Entry::TurnEnd(t) => Some(t),
-                _ => None,
-            });
-            let running = n + 1 == starts.len() && self.t.busy && ended.is_none();
-            let settled = matches!(ended, Some(t) if !t.interrupted && t.error.is_none());
-            let kept = self.kept(body..end);
-            let foldable = settled && (body..end).any(|i| !kept.contains(&i) && self.drawn(i));
-            let fold = foldable && !self.open.contains(&Open::Turn(start));
-            if user {
-                rows.push(Row::User(start));
-                let bar = match ended {
-                    _ if running => Some(Bar::Working),
-                    Some(t) if t.interrupted => Some(Bar::Interrupted { ms: t.ms }),
-                    Some(t) if t.error.is_some() => Some(Bar::Failed { ms: t.ms }),
-                    Some(t) => Some(Bar::Worked { ms: t.ms, foldable }),
-                    None => None,
-                };
-                if let Some(bar) = bar {
-                    rows.push(Row::Bar { user: start, bar });
-                }
-            }
-            let from = rows.len();
-            self.body_rows(body..end, &|i| !fold || kept.contains(&i), &mut rows);
-            let diff = !running && ended.is_some() && !self.turn_files(body..end).is_empty();
-            // The turn's last reply holds its controls, once it is over.
-            if !running
-                && ended.is_some()
-                && let Some(at) = rows[from..].iter().rposition(|r| matches!(r, Row::Text { .. }))
-            {
-                if let Row::Text { holder, .. } = &mut rows[from + at] {
-                    *holder = Holder::Older;
-                }
-                latest_holder = Some(from + at);
-            }
-            if diff {
-                rows.push(Row::Diff(body));
-            }
-        }
-        if let Some(at) = latest_holder
-            && let Row::Text { holder, .. } = &mut rows[at]
-        {
-            *holder = Holder::Latest;
-        }
-        if self.t.busy {
-            let working_bar = rows.iter().any(|r| matches!(r, Row::Bar { bar: Bar::Working, .. }));
-            if self.live_thought().is_some() || self.waiting() || !working_bar {
-                rows.push(Row::Activity);
-            }
-        }
-        // The waiting messages, where they will land; a long queue shows its
-        // first ones (and the one being edited) until Show all.
         let shown = if self.queue.len() > QUEUE_SHOWN && !self.queue_all { QUEUE_SHOWN - 1 } else { self.queue.len() };
         for (at, q) in self.queue.iter().enumerate() {
             if at < shown || q.editor.is_some() {
@@ -3761,167 +3483,31 @@ impl ChatView {
         rows
     }
 
-    /// The files the tool calls in `range` changed (done, not failed), in
-    /// the order first changed.
-    fn turn_files(&self, range: std::ops::Range<usize>) -> Vec<TurnFile> {
-        let mut files: Vec<TurnFile> = Vec::new();
-        for i in range {
-            let Some(entry @ Entry::Tool(t)) = self.t.entries.get(i) else { continue };
-            let Some(path) = edited(entry) else { continue };
-            let Some(patch) = summary::patch(t) else { continue };
-            let (added, removed) = summary::patch_counts(&patch);
-            match files.iter_mut().find(|f| f.path == path) {
-                Some(f) => {
-                    f.added += added;
-                    f.removed += removed;
-                    f.edits.push(i);
-                },
-                None => files.push(TurnFile { path: path.to_owned(), added, removed, edits: vec![i] }),
-            }
-        }
-        files
-    }
-
-    /// The entries of the turn whose body starts at `body`.
-    fn turn_range(&self, body: usize) -> std::ops::Range<usize> {
-        let end = self
-            .t
-            .entries
-            .iter()
-            .enumerate()
-            .skip(body)
-            .find(|(_, e)| matches!(e, Entry::User { .. }))
-            .map_or(self.t.entries.len(), |(i, _)| i);
-        body..end
-    }
-
-    /// The thinking still streaming at the end of the running turn: the
-    /// activity line shows it rather than a row of its own.
-    fn live_thought(&self) -> Option<usize> {
-        let last = self.t.entries.len().checked_sub(1)?;
-        (self.t.busy && matches!(self.t.entries[last], Entry::Thinking { streaming: true, .. })).then_some(last)
-    }
-
-    /// The entries of a finished turn's body that stay when it folds: the
-    /// replies after its last work, and what isn't work (notices, forms).
-    fn kept(&self, range: std::ops::Range<usize>) -> HashSet<usize> {
-        let entries = &self.t.entries;
-        let last_work = range.clone().rev().find(|&i| matches!(entries[i], Entry::Tool(_) | Entry::Thinking { .. }));
-        range
-            .filter(|&i| match &entries[i] {
-                Entry::Text { .. } => last_work.is_none_or(|w| i > w),
-                Entry::Tool(_) | Entry::Thinking { .. } | Entry::Raw { .. } => false,
-                _ => true,
-            })
-            .collect()
-    }
-
-    /// Entry `i` draws something when it isn't folded away.
-    fn drawn(&self, i: usize) -> bool {
-        match &self.t.entries[i] {
-            Entry::Tool(_) | Entry::Raw { .. } => true,
-            Entry::Text { text, .. } | Entry::Thinking { text, .. } => !text.trim().is_empty(),
-            _ => false,
-        }
-    }
-
-    /// The rows of the entries in `range` that `keep` keeps: consecutive tool
-    /// calls (and the thoughts between them) as one run.
-    fn body_rows(&self, range: std::ops::Range<usize>, keep: &dyn Fn(usize) -> bool, rows: &mut Vec<Row>) {
-        let entries = &self.t.entries;
-        let live_thought = self.live_thought();
-        let mut run: Vec<usize> = Vec::new();
-        let flush = |run: &mut Vec<usize>, rows: &mut Vec<Row>| {
-            let run = std::mem::take(run);
-            if !run.iter().any(|&i| matches!(entries[i], Entry::Tool(_))) {
-                rows.extend(run.iter().map(|&ix| Row::Reasoning { ix, nested: false }));
-                return;
-            }
-            rows.push(Row::Run(run.clone()));
-            if self.open.contains(&Open::Run(run[0])) {
-                rows.extend(run.iter().map(|&ix| match &entries[ix] {
-                    Entry::Tool(t) if tasks::is_task_tool(&t.name) && tasks::list_at(entries, ix).is_some() => Row::Tasks(ix),
-                    Entry::Tool(_) => Row::Line(ix),
-                    _ => Row::Reasoning { ix, nested: true },
-                }));
-            }
-        };
-        for i in range {
-            if !keep(i) {
-                continue;
-            }
-            match &entries[i] {
-                Entry::Tool(_) => run.push(i),
-                Entry::Thinking { text, streaming: false } if !text.trim().is_empty() => run.push(i),
-                Entry::Thinking { text, streaming: false } if text.trim().is_empty() => {},
-                Entry::Thinking { .. } if Some(i) == live_thought => {},
-                // The one waiting shows in the message box's place.
-                Entry::Ask(a) if a.answer.is_none() => {},
-                // The turn's bar tells how it ended, unless it failed.
-                Entry::TurnEnd(t) if t.error.is_none() => {},
-                Entry::Text { text, .. } if text.trim().is_empty() => {},
-                e => {
-                    flush(&mut run, rows);
-                    rows.push(match e {
-                        Entry::User { .. } => Row::User(i),
-                        Entry::Text { .. } => Row::Text { ix: i, holder: Holder::No },
-                        Entry::Thinking { .. } => Row::Reasoning { ix: i, nested: false },
-                        Entry::Ask(_) => Row::Receipt(i),
-                        Entry::Elicit(_) => Row::Elicit(i),
-                        Entry::Notice { .. } => Row::Notice(i),
-                        Entry::Raw { .. } => Row::Raw(i),
-                        _ => Row::Ended(i),
-                    });
-                },
-            }
-        }
-        flush(&mut run, rows);
+    /// The files the turn whose body starts at `body` changed.
+    fn turn_files(&self, body: usize) -> Vec<TurnFile> {
+        timeline::turn_files(self.shown(), timeline::turn_range(self.shown(), body))
     }
 
     /// The files the turn at `body` changed, as a card: each file's name,
     /// folder and counts; opened, its edits' diffs.
-    fn render_diff(&self, body: usize, scope: template::Scope, me: &WeakEntity<Self>, cx: &App) -> AnyElement {
-        let files = self.turn_files(self.turn_range(body));
-        let (added, removed) = files.iter().fold((0, 0), |(a, r), f| (a + f.added, r + f.removed));
-        let all = self.open.contains(&Open::DiffAll(body));
-        let shown = if all { files.len() } else { files.len().min(DIFF_FILES) };
-        let counts = |n: usize, sign: char| if n > 0 { format!("{sign}{n}") } else { String::new() };
-        let items: Vec<template::Scope> = files
-            .iter()
-            .take(shown)
-            .enumerate()
-            .map(|(n, f)| {
-                let shown_path = std::path::Path::new(&f.path).strip_prefix(&self.root).map_or(f.path.clone(), |p| p.display().to_string());
-                let (dir, name) = shown_path.rsplit_once('/').unwrap_or(("", shown_path.as_str()));
-                let open = self.open.contains(&Open::DiffFile(body, n));
-                let patches = if open {
-                    f.edits
-                        .iter()
-                        .filter_map(|ix| self.diff_view(*ix, chat_settings::scale(cx).text, cx))
-                        .map(|(diff, height)| template::Scope::default().var("diff_height", height).slot("diff", diff))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let (icon, color) = crate::file_icons::file_icon(name, cx.theme());
-                template::Scope::default()
-                    .var("name", name)
-                    .var("dir", dir)
-                    .var("adds", counts(f.added, '+'))
-                    .var("dels", counts(f.removed, '-'))
-                    .var("open", open)
-                    .slot("icon", icon.small().text_color(color))
-                    .list("patches", patches)
-            })
-            .collect();
-        let title = if files.len() == 1 { "1 changed file".to_owned() } else { format!("{} changed files", files.len()) };
-        let more = files.len() - shown;
-        let scope = scope
-            .var("title", title)
-            .var("adds", counts(added, '+'))
-            .var("dels", counts(removed, '-'))
-            .var("more", if more > 0 { format!("Show {more} more") } else { String::new() })
-            .list("files", items);
+    fn render_diff(&self, body: usize, vars: timeline::Vars, scope: template::Scope, me: &WeakEntity<Self>, cx: &App) -> AnyElement {
+        let files = self.turn_files(body);
+        // Each file's icon, and the diffs of its edits once opened.
+        let scope = scope.vars_each(vars, &mut |list, n, item| {
+            let Some(f) = files.get(n).filter(|_| list == "files") else { return item };
+            let patches = if self.open.contains(&Open::DiffFile(body, n)) {
+                f.edits
+                    .iter()
+                    .filter_map(|ix| self.diff_view(*ix, chat_settings::scale(cx).text, cx))
+                    .map(|(diff, height)| template::Scope::default().var("diff_height", height).slot("diff", diff))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let name = f.path.rsplit('/').next().unwrap_or(&f.path);
+            let (icon, color) = crate::file_icons::file_icon(name, cx.theme());
+            item.slot("icon", icon.small().text_color(color)).list("patches", patches)
+        });
         let paths: Vec<PathBuf> = files.iter().map(|f| self.root.join(&f.path)).collect();
         let me = me.clone();
         template::render(
@@ -4088,9 +3674,21 @@ impl ChatView {
         let top: f32 = if ix == 0 { 28. } else { 0. };
         let id = me.entity_id();
         let mono = crate::platform::terminal_font(cx);
-        let cwd = Some(self.root.as_path());
-        let entry = |i: usize| self.t.entries.get(i);
+        let entry = |i: usize| self.shown().entries.get(i);
         let scope = |name: &str| template::Scope::new(name.to_owned()).var("gap", f64::from(gap)).var("top", f64::from(top));
+        // The row's template and the values the transcript gives it.
+        let look = timeline::Look { t: self.shown(), open: &self.open, root: &self.root, working_ms: self.working_ms() };
+        let Some((name, vars)) = look.row(row) else {
+            return match row {
+                Row::Queued(at) => self.render_queued(*at, scope("chat.queued"), me, cx),
+                Row::QueueMore => self.render_queue_more(scope("chat.queue_more"), me, cx),
+                Row::Elicit(i) => match entry(*i) {
+                    Some(Entry::Elicit(e)) => self.render_elicit(*i, e, me, mono, cx),
+                    _ => div().into_any_element(),
+                },
+                _ => div().into_any_element(),
+            };
+        };
         // What a row's frames do: `toggle` opens or closes `what`, `copy` copies `text`.
         let frames = |what: Option<Open>, text: Option<String>| -> Box<template::Frames> {
             let (me, scrolls) = (me.clone(), self.scrolls.clone());
@@ -4117,50 +3715,23 @@ impl ChatView {
                 (_, f) => f.into_any_element(),
             })
         };
+        if let Row::Diff(body) = row {
+            return self.render_diff(*body, vars, scope(name), me, cx);
+        }
+        let scope = scope(name).vars(vars);
         match row {
-            Row::Diff(body) => self.render_diff(*body, scope("chat.diffs"), me, cx),
-            Row::Queued(at) => self.render_queued(*at, scope("chat.queued"), me, cx),
-            Row::QueueMore => {
-                let more = self.queue.len().saturating_sub(QUEUE_SHOWN - 1);
-                let scope = scope("chat.queue_more")
-                    .var(
-                        "more_label",
-                        if self.queue_all { "Show fewer".to_owned() } else { format!("Show all {} queued", self.queue.len()) },
-                    )
-                    .var("more_icon", if self.queue_all { "chevron-up" } else { "chevron-down" })
-                    .var("more", more as f64);
-                template::render(
-                    "chat.queue_more",
-                    scope,
-                    &mut |name, _, f| match (name, f) {
-                        ("queue_more", Framed::Button(b)) => b
-                            .on_click(on_event(me, |this: &mut Self, _: &ClickEvent, _, cx| {
-                                this.queue_all = !this.queue_all;
-                                this.refresh_held(cx);
-                            }))
-                            .into_any_element(),
-                        (_, f) => f.into_any_element(),
-                    },
-                    cx,
-                )
-            },
             Row::User(i) => {
                 let Some(Entry::User { text, images, at, .. }) = entry(*i) else { return div().into_any_element() };
                 let thumbs = self.thumbs_of(images, "Image", me);
-                let (time, full) = message_time(*at);
-                let scope = scope("chat.user")
-                    .var("time", time)
+                let (_, full) = timeline::message_time(*at);
+                let scope = scope
                     .var("rewind", self.rewindable(*i))
-                    .var("busy", self.t.busy)
                     .var("copied", self.copied == Some(copy_key(text)))
                     .var("found", self.found_message(*i))
-                    .var("text", text.as_str())
-                    .var("has_text", !text.trim().is_empty())
-                    .var("has_images", !images.is_empty())
                     .list("images", thumbs);
                 let mut base = frames(None, Some(text.clone()));
                 template::render(
-                    "chat.user",
+                    name,
                     scope,
                     &mut |name, s, f| match (name, f) {
                         ("time", Framed::Box(d)) => time_tip(d, ix, &full),
@@ -4174,39 +3745,21 @@ impl ChatView {
                     cx,
                 )
             },
-            Row::Bar { user, bar } => {
-                let open = self.open.contains(&Open::Turn(*user));
-                let (label, foldable) = match bar {
-                    Bar::Working => {
-                        let ms = self.started.map_or(0, |s| s.elapsed().as_millis() as u64);
-                        (format!("Working for {}", turn_time(ms)), false)
-                    },
-                    Bar::Worked { ms, foldable } => (format!("Worked for {}", turn_time(*ms)), *foldable),
-                    Bar::Interrupted { ms } => (format!("Interrupted after {}", turn_time(*ms)), false),
-                    Bar::Failed { ms } => (format!("Failed after {}", turn_time(*ms)), false),
-                };
-                let scope = scope("chat.bar").var("label", label).var("foldable", foldable).var("open", open);
-                template::render("chat.bar", scope, &mut *frames(foldable.then_some(Open::Turn(*user)), None), cx)
-            },
-            Row::Text { ix: i, holder } => {
+            Row::Bar { .. } => template::render(name, scope, &mut *frames(look.toggle(row), None), cx),
+            Row::Text { ix: i, .. } => {
                 let Some(Entry::Text { text, streaming, at }) = entry(*i) else { return div().into_any_element() };
-                let (time, full) = message_time(*at);
+                let (_, full) = timeline::message_time(*at);
                 let md = match self.texts.get(i) {
                     Some((state, _)) => self.code_blocks(TextView::new(state), *i, me, cx),
                     None => markdown(SharedString::from(format!("chat-{id}-{i}")), text.clone(), cx),
                 }
                 .selectable(true)
                 .stream_fade(*streaming);
-                let scope = scope("chat.text")
-                    .var("time", time)
-                    .var("copied", self.copied == Some(copy_key(text)))
-                    .var("controls", *holder != Holder::No)
-                    .var("latest", *holder == Holder::Latest)
-                    .slot("markdown", md);
+                let scope = scope.var("copied", self.copied == Some(copy_key(text))).slot("markdown", md);
                 let mut base = frames(None, Some(text.clone()));
                 let me = me.clone();
                 template::render(
-                    "chat.text",
+                    name,
                     scope,
                     &mut |name, s, f| match (name, f) {
                         ("time", Framed::Box(d)) => time_tip(d, ix, &full),
@@ -4223,57 +3776,13 @@ impl ChatView {
                     cx,
                 )
             },
-            Row::Reasoning { ix: i, nested } => {
-                let Some(Entry::Thinking { text, streaming }) = entry(*i) else { return div().into_any_element() };
-                let open = self.open.contains(&Open::Thinking(*i));
-                let scope = scope("chat.reasoning")
-                    .var("label", if *streaming { "Reasoning" } else { "Thought" })
-                    .var("streaming", *streaming && self.t.busy)
-                    .var("open", open)
-                    .var("nested", *nested)
-                    .var("text", text.trim());
-                template::render("chat.reasoning", scope, &mut *frames(Some(Open::Thinking(*i)), None), cx)
-            },
-            Row::Run(ixs) => {
-                let tools: Vec<&tern_chat::Tool> = ixs
-                    .iter()
-                    .filter_map(|&i| match entry(i) {
-                        Some(Entry::Tool(t)) => Some(t),
-                        _ => None,
-                    })
-                    .collect();
-                let last_entry = self.t.entries.len().saturating_sub(1);
-                let live = self.t.busy && (tools.iter().any(|t| !t.done()) || ixs.last() == Some(&last_entry));
-                let failed = tools.iter().filter(|t| t.error).count();
-                let latest = tools.last().filter(|_| live).map(|t| {
-                    let (verb, target) = summary::line(t, cwd);
-                    [verb, target].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
-                });
-                let first = ixs.first().copied().unwrap_or(0);
-                let scope = scope("chat.run")
-                    .var("icon", summary::run_icon(&tools))
-                    .var("sentence", summary::run_sentence(&tools, live))
-                    .var("live", live)
-                    .var("failed", if failed > 0 { format!("· {failed} failed") } else { String::new() })
-                    .var("ok", !live && failed == 0)
-                    .var("latest", latest.unwrap_or_default())
-                    .var("open", self.open.contains(&Open::Run(first)));
-                template::render("chat.run", scope, &mut *frames(Some(Open::Run(first)), None), cx)
+            Row::Reasoning { .. } | Row::Run(_) | Row::Tasks(_) | Row::Activity => {
+                template::render(name, scope, &mut *frames(look.toggle(row), None), cx)
             },
             Row::Line(i) => {
                 let Some(Entry::Tool(t)) = entry(*i) else { return div().into_any_element() };
                 let open = self.open.contains(&Open::Tool(*i));
-                let edit = summary::category(&t.name) == summary::Category::Edit;
-                let (verb, target) = summary::line(t, cwd);
-                let (adds, dels) = summary::patch(t).map_or((0, 0), |p| summary::patch_counts(&p));
-                let added = t.name == "Write" && t.patch.as_deref().is_none_or(|p| p.contains("--- /dev/null"));
                 let diff = if open { self.diff_view(*i, chat_settings::scale(cx).text, cx) } else { None };
-                let command = match t.name.as_str() {
-                    _ if !open || diff.is_some() => String::new(),
-                    "Bash" => t.input.get("command").and_then(Value::as_str).unwrap_or_default().to_owned(),
-                    "Task" | "Agent" => t.input.get("prompt").and_then(Value::as_str).unwrap_or_default().to_owned(),
-                    _ => String::new(),
-                };
                 let output = self.outputs.get(i).filter(|_| open && (diff.is_none() || t.error));
                 let file = t.input.get("file_path").and_then(Value::as_str).and_then(|p| p.rsplit('/').next()).unwrap_or("Image");
                 let thumbs = if open { self.thumbs_of(&t.images, file, me) } else { Vec::new() };
@@ -4282,32 +3791,10 @@ impl ChatView {
                     !o.text.trim().is_empty()
                         && !(!thumbs.is_empty() && o.text.lines().all(|l| l.trim().is_empty() || l.trim() == "[image]"))
                 });
-                let has_detail = edit
-                    || t.result.as_deref().is_some_and(|r| !r.trim().is_empty())
-                    || (!t.done() && t.streamed > 0)
-                    || !t.images.is_empty();
-                let icon = match (edit, added) {
-                    (true, true) => "file-plus-corner",
-                    (true, false) => "file-pen",
-                    _ => summary::category_icon(summary::category(&t.name)),
-                };
-                let verb = if edit && added && t.done() && !t.error { "Added".to_owned() } else { verb };
                 // A command and its output look as in a terminal tab.
                 let term = chat_output::colors(cx);
-                let scope = scope("chat.line")
-                    .var("icon", icon)
-                    .var("verb", verb)
-                    .var("target", target)
-                    .var("running", !t.done() && self.t.busy)
-                    .var("error", t.error)
-                    .var("edit", edit)
-                    .var("adds", if adds > 0 { format!("+{adds}") } else { String::new() })
-                    .var("dels", if dels > 0 { format!("-{dels}") } else { String::new() })
-                    .var("expandable", has_detail)
-                    .var("open", open)
+                let scope = scope
                     .var("mono", mono)
-                    .var("command", command)
-                    .var("shell", t.name == "Bash")
                     .var("term_bg", term.0)
                     .var("term_fg", term.1)
                     .var("term_prompt", term.2)
@@ -4318,9 +3805,9 @@ impl ChatView {
                     .var("has_diff", diff.is_some());
                 // An edit is a card: its file opens from its name, its diff
                 // copies from the right.
+                let edit = summary::category(&t.name) == summary::Category::Edit;
                 let patch = if edit { summary::patch(t) } else { None };
-                let mut scope =
-                    scope.var("patch", patch.is_some()).var("copied", patch.as_deref().is_some_and(|p| self.copied == Some(copy_key(p))));
+                let mut scope = scope.var("copied", patch.as_deref().is_some_and(|p| self.copied == Some(copy_key(p))));
                 if let Some((diff, height)) = diff {
                     scope = scope.var("diff_height", height).slot("diff", diff);
                 }
@@ -4330,12 +3817,12 @@ impl ChatView {
                     scope = scope.slot("output", chat_output::element(o, cx).into_any_element());
                 }
                 let path = t.input.get("file_path").and_then(Value::as_str).filter(|p| !p.is_empty()).map(|p| self.root.join(p));
-                let mut inner = frames(has_detail.then_some(Open::Tool(*i)), patch);
+                let mut inner = frames(look.toggle(row), patch);
                 let scrolls = self.scrolls.clone();
                 let me = me.clone();
                 let at = *i;
                 template::render(
-                    "chat.line",
+                    name,
                     scope,
                     &mut |name, item, f| match (name, f) {
                         ("open_file", Framed::Box(d)) => match path.clone() {
@@ -4363,85 +3850,186 @@ impl ChatView {
                     cx,
                 )
             },
-            Row::Tasks(i) => {
-                let Some(list) = tasks::list_at(&self.t.entries, *i) else { return div().into_any_element() };
-                let previous = tasks::previous(&self.t.entries, *i);
-                let open = self.open.contains(&Open::Tool(*i));
-                let changes: Vec<template::Scope> = previous
-                    .as_ref()
-                    .map(|p| tasks::diff(p, &list).iter().map(|c| task_scope(&c.task, Some(c.sentence()))).collect())
-                    .unwrap_or_default();
-                let full = previous.is_none() || open;
-                let scope = scope("chat.tasks")
-                    .var("progress", format!("{}/{}", list.completed(), list.tasks.len()))
-                    .var("diffed", previous.is_some())
-                    .var("changed", !changes.is_empty())
-                    .var("unchanged", previous.is_some() && changes.is_empty())
-                    .var("open", open)
-                    .var("full", full)
-                    .var("explanation", list.explanation.clone().unwrap_or_default())
-                    .list("changes", changes)
-                    .list("tasks", if full { list.tasks.iter().map(|t| task_scope(t, None)).collect() } else { Vec::new() });
-                template::render("chat.tasks", scope, &mut *frames(Some(Open::Tool(*i)), None), cx)
-            },
-            Row::Activity => {
-                let thought = self.live_thought();
-                let open = thought.is_some_and(|i| self.open.contains(&Open::Thinking(i)));
-                let text = thought.and_then(|i| match entry(i) {
-                    Some(Entry::Thinking { text, .. }) => Some(text.trim().to_owned()),
-                    _ => None,
-                });
-                let (label, waiting) = if self.waiting() {
-                    ("Awaiting user input", true)
-                } else if thought.is_some() {
-                    ("Thinking", false)
-                } else {
-                    ("Working…", false)
-                };
-                let scope = scope("chat.activity")
-                    .var("label", label)
-                    .var("waiting", waiting)
-                    .var("thought", thought.is_some())
-                    .var("open", open)
-                    .var("text", text.unwrap_or_default());
-                template::render("chat.activity", scope, &mut *frames(thought.map(Open::Thinking), None), cx)
-            },
-            Row::Notice(i) => {
-                let Some(Entry::Notice { text, error }) = entry(*i) else { return div().into_any_element() };
-                // Plain text: the CLI marks names up (`haiku`).
-                let scope = scope("chat.notice").var("text", text.replace('`', "")).var("error", *error);
-                template::render_plain("chat.notice", scope, cx)
-            },
-            Row::Raw(i) => {
-                let Some(Entry::Raw { title, body }) = entry(*i) else { return div().into_any_element() };
-                let scope = scope("chat.raw")
-                    .var("title", title.as_str())
-                    .var("body", body.as_str())
-                    .var("mono", mono.clone())
-                    .var("open", self.open.contains(&Open::Raw(*i)));
-                template::render("chat.raw", scope, &mut *frames(Some(Open::Raw(*i)), None), cx)
-            },
-            Row::Ended(i) => {
-                let Some(Entry::TurnEnd(t)) = entry(*i) else { return div().into_any_element() };
-                let scope = scope("chat.notice").var("text", t.error.clone().unwrap_or_default()).var("error", true);
-                template::render_plain("chat.notice", scope, cx)
-            },
+            Row::Notice(_) | Row::Ended(_) => template::render_plain(name, scope, cx),
+            Row::Raw(_) => template::render(name, scope.var("mono", mono), &mut *frames(look.toggle(row), None), cx),
             Row::Receipt(i) => {
                 let Some(Entry::Ask(ask)) = entry(*i) else { return div().into_any_element() };
-                let open = self.open.contains(&Open::Receipt(*i));
-                let mut scope = self.receipt_scope(ask, scope("chat.receipt")).var("mono", mono).var("open", open);
-                if open && ask.tool_name == "ExitPlanMode" {
+                let mut scope = scope.var("mono", mono);
+                if self.open.contains(&Open::Receipt(*i)) && ask.tool_name == "ExitPlanMode" {
                     let plan = ask.input.get("plan").and_then(Value::as_str).unwrap_or_default().to_owned();
                     scope = scope
                         .slot("markdown", markdown(SharedString::from(format!("chat-receipt-plan-{id}-{i}")), plan, cx).selectable(true));
                 }
-                template::render("chat.receipt", scope, &mut *frames(Some(Open::Receipt(*i)), None), cx)
+                template::render(name, scope, &mut *frames(look.toggle(row), None), cx)
             },
-            Row::Elicit(i) => {
-                let Some(Entry::Elicit(e)) = entry(*i) else { return div().into_any_element() };
-                self.render_elicit(*i, e, me, mono, cx)
+            Row::Agent { ix: i, .. } => {
+                let tool_id = match entry(*i) {
+                    Some(Entry::Tool(c)) => c.id.clone(),
+                    Some(Entry::AgentNews { tool_id, .. }) => tool_id.clone(),
+                    _ => return div().into_any_element(),
+                };
+                let opens = self.shown().agent(&tool_id).is_some();
+                let mut base = frames(None, None);
+                let me = me.clone();
+                template::render(
+                    name,
+                    scope,
+                    &mut |name, item, f| match (name, f) {
+                        ("open_agent", Framed::Box(d)) if opens => {
+                            let tool_id = tool_id.clone();
+                            d.id(SharedString::from(format!("chat-agent-{ix}")))
+                                .cursor_pointer()
+                                .on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, _, cx| {
+                                    this.view_agent(Some(tool_id.clone()), cx)
+                                }))
+                                .into_any_element()
+                        },
+                        (name, f) => base(name, item, f),
+                    },
+                    cx,
+                )
             },
+            Row::Agents(_) => template::render(name, scope, &mut *frames(look.toggle(row), None), cx),
+            Row::Elicit(_) | Row::Diff(_) | Row::Queued(_) | Row::QueueMore => div().into_any_element(),
         }
+    }
+
+    /// The conversation drawn: the chat's own, or the subagent's it shows.
+    fn shown(&self) -> &Transcript {
+        shown_of(&self.t, self.viewing.as_deref())
+    }
+
+    /// The subagent shown, if one is.
+    fn viewed(&self) -> Option<&tern_chat::Subagent> {
+        self.t.agent(self.viewing.as_deref()?)
+    }
+
+    /// How long the running turn of the conversation drawn has worked.
+    fn working_ms(&self) -> u64 {
+        match self.viewed() {
+            Some(a) => a.elapsed(tern_chat::now_ms()).unwrap_or(0),
+            None => self.started.map_or(0, |s| s.elapsed().as_millis() as u64),
+        }
+    }
+
+    /// Show subagent `tool_id`'s conversation in the conversation's place,
+    /// or (`None`) the conversation again.
+    fn view_agent(&mut self, tool_id: Option<String>, cx: &mut Context<Self>) {
+        let tool_id = tool_id.filter(|id| self.t.agent(id).is_some());
+        if tool_id == self.viewing {
+            return;
+        }
+        match (&self.viewing, &tool_id) {
+            (None, Some(_)) => self.main_open = std::mem::take(&mut self.open),
+            (Some(_), None) => self.open = std::mem::take(&mut self.main_open),
+            _ => self.open.clear(),
+        }
+        self.viewing = tool_id;
+        self.forget_drawn();
+        self.refresh(cx);
+        self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+    }
+
+    /// Forget what was drawn of the rows, by entry: another conversation shows.
+    fn forget_drawn(&mut self) {
+        self.texts.clear();
+        self.outputs.clear();
+        self.diffs.clear();
+        self.wraps.clear();
+        self.find = None;
+    }
+
+    /// The conversation a subagent's view goes back to: the subagent that
+    /// started it, or the chat's own.
+    fn view_parent(&self) -> Option<String> {
+        Some(self.t.agent_parent(self.viewing.as_deref()?)?.tool_id.clone())
+    }
+
+    /// Keep up with the subagents and background work: their times tick
+    /// while they run, a stop is over once its task is gone, a subagent's
+    /// view closes once it is gone.
+    fn follow_background(&mut self, cx: &mut Context<Self>) {
+        if self.viewing.as_deref().is_some_and(|id| self.t.agent(id).is_none()) {
+            self.view_agent(None, cx);
+        }
+        let t = &self.t;
+        self.stopping.retain(|id| t.background.iter().any(|b| b.task_id == *id) || t.agent_by_task(id).is_some_and(|a| a.state.live()));
+        let running = !self.t.background.is_empty() || self.t.running_agents() > 0;
+        if running && !self.t.busy {
+            if self._bg_ticker.is_none() {
+                self._bg_ticker = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(Duration::from_secs(1)).await;
+                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                            break;
+                        }
+                    }
+                }));
+            }
+        } else {
+            self._bg_ticker = None;
+        }
+        if self.background_open && self.t.background.is_empty() {
+            self.background_open = false;
+        }
+    }
+
+    /// Tell the agent to stop the work running as these tasks.
+    fn stop_tasks(&mut self, ids: Vec<String>, cx: &mut Context<Self>) {
+        if !self.live {
+            return;
+        }
+        for task_id in ids {
+            if self.stopping.contains(&task_id) {
+                continue;
+            }
+            if let Some(line) = self.driver.control_line(&tern_chat::Control::StopTask { task_id: task_id.clone() }) {
+                self.write(line);
+                self.stopping.insert(task_id);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The values of the subagent shown (its header, the note in the
+    /// message box's place) and of the work running in the background.
+    fn agent_scope(&self, scope: template::Scope) -> template::Scope {
+        let mut scope = scope.var("viewing", false);
+        if let Some(id) = self.viewing.as_deref()
+            && let Some(vars) = timeline::agent_view_vars(&self.t, id, self.live)
+        {
+            let stopping = self.viewed().and_then(|a| a.task_id.as_ref()).is_some_and(|id| self.stopping.contains(id));
+            scope = scope.vars(vars).var("agent_stopping", stopping);
+        }
+        let shown = !self.t.background.is_empty() && self.viewing.is_none();
+        let scope = scope.var("background", shown);
+        if !shown {
+            return scope;
+        }
+        scope.vars(timeline::background_vars(&self.t, &|id| self.stopping.contains(id))).var("background_open", self.background_open)
+    }
+
+    /// The line under the waiting messages, when some are left out: Show all.
+    fn render_queue_more(&self, scope: template::Scope, me: &WeakEntity<Self>, cx: &App) -> AnyElement {
+        let more = self.queue.len().saturating_sub(QUEUE_SHOWN - 1);
+        let scope = scope
+            .var("more_label", if self.queue_all { "Show fewer".to_owned() } else { format!("Show all {} queued", self.queue.len()) })
+            .var("more_icon", if self.queue_all { "chevron-up" } else { "chevron-down" })
+            .var("more", more as f64);
+        template::render(
+            "chat.queue_more",
+            scope,
+            &mut |name, _, f| match (name, f) {
+                ("queue_more", Framed::Button(b)) => b
+                    .on_click(on_event(me, |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.queue_all = !this.queue_all;
+                        this.refresh_held(cx);
+                    }))
+                    .into_any_element(),
+                (_, f) => f.into_any_element(),
+            },
+            cx,
+        )
     }
 
     /// Make the text boxes of the forms waiting for the user.
@@ -4474,68 +4062,14 @@ impl ChatView {
     /// one (empty, or not a number).
     fn form_content(&self, ix: usize, cx: &App) -> Result<Value, Vec<String>> {
         let Some(Entry::Elicit(e)) = self.t.entries.get(ix) else { return Err(Vec::new()) };
-        let mut content = serde_json::Map::new();
-        let mut wanting = Vec::new();
-        for (fi, f) in e.fields.iter().enumerate() {
-            let value = match &f.kind {
-                FieldKind::Text | FieldKind::Number { .. } => {
-                    let text = self.form_inputs.get(&(ix, fi)).map(|i| i.read(cx).value().trim().to_owned()).unwrap_or_default();
-                    match (&f.kind, text.is_empty()) {
-                        (_, true) => None,
-                        (FieldKind::Number { integer: true }, _) => match text.parse::<i64>() {
-                            Ok(n) => Some(json!(n)),
-                            Err(_) => {
-                                wanting.push(f.title.clone());
-                                continue;
-                            },
-                        },
-                        (FieldKind::Number { .. }, _) => match text.parse::<f64>() {
-                            Ok(n) => Some(json!(n)),
-                            Err(_) => {
-                                wanting.push(f.title.clone());
-                                continue;
-                            },
-                        },
-                        _ => Some(Value::String(text)),
-                    }
-                },
-                FieldKind::Bool => self.form_picks.get(&(ix, fi)).cloned().or_else(|| f.default.clone()),
-                FieldKind::Choice { many, .. } => match self.form_picks.get(&(ix, fi)).cloned().or_else(|| f.default.clone()) {
-                    Some(Value::Array(a)) if *many && a.is_empty() => None,
-                    v => v,
-                },
-            };
-            match value {
-                Some(v) => {
-                    content.insert(f.name.clone(), v);
-                },
-                None if f.required => wanting.push(f.title.clone()),
-                None => {},
-            }
-        }
-        if wanting.is_empty() { Ok(Value::Object(content)) } else { Err(wanting) }
+        let picks = self.form_picks.get(&ix).cloned().unwrap_or_default();
+        prompt::form_content(e, &picks, &|fi| self.form_inputs.get(&(ix, fi)).map(|i| i.read(cx).value().to_string()).unwrap_or_default())
     }
 
-    /// Pick `value` on field `fi` of form `ix` (a choice that takes several
-    /// toggles it).
+    /// Pick `value` for field `fi` of form `ix`.
     fn form_pick(&mut self, ix: usize, fi: usize, value: Value, cx: &mut Context<Self>) {
-        let many = matches!(
-            self.t.entries.get(ix),
-            Some(Entry::Elicit(e)) if matches!(e.fields.get(fi).map(|f| &f.kind), Some(FieldKind::Choice { many: true, .. }))
-        );
-        if many {
-            let slot = self.form_picks.entry((ix, fi)).or_insert_with(|| Value::Array(Vec::new()));
-            if let Value::Array(list) = slot {
-                match list.iter().position(|v| *v == value) {
-                    Some(at) => {
-                        list.remove(at);
-                    },
-                    None => list.push(value),
-                }
-            }
-        } else {
-            self.form_picks.insert((ix, fi), value);
-        }
+        let Some(Entry::Elicit(e)) = self.t.entries.get(ix) else { return };
+        prompt::form_pick(e, self.form_picks.entry(ix).or_default(), fi, value);
         cx.notify();
     }
 
@@ -4555,69 +4089,33 @@ impl ChatView {
         }
         self.t.set_elicit_answer(&e.request_id, answer);
         self.form_inputs.retain(|k, _| k.0 != ix);
-        self.form_picks.retain(|k, _| k.0 != ix);
+        self.form_picks.remove(&ix);
         self.refresh(cx);
     }
 
     fn render_elicit(&self, ix: usize, e: &Elicit, me: &WeakEntity<Self>, mono: SharedString, cx: &App) -> AnyElement {
-        let server = if e.server.is_empty() { "An MCP server" } else { e.server.as_str() };
-        if let Some(answer) = &e.answer {
-            // A line as an answered request's: "You allowed Bash".
-            let (icon, text) = match answer {
-                ElicitAnswer::Accept(_) if e.url.is_some() => ("shield-check", format!("You opened {server}'s page")),
-                ElicitAnswer::Accept(_) => ("shield-check", format!("You sent {server}'s form")),
-                ElicitAnswer::Decline => ("shield-x", format!("You declined {server}'s form")),
-                ElicitAnswer::Withdrawn => ("shield-minus", format!("{server} withdrew its form")),
-            };
-            let scope = template::Scope::new(format!("chat-elicit-{ix}")).var("icon", icon).var("before", text).var("mono", mono);
-            return template::render_plain("chat.receipt", scope, cx);
+        let picks = self.form_picks.get(&ix).cloned().unwrap_or_default();
+        let text = |fi: usize| self.form_inputs.get(&(ix, fi)).map(|i| i.read(cx).value().to_string()).unwrap_or_default();
+        let (name, vars, items) = prompt::elicit_vars(e, &picks, &text);
+        let scope = template::Scope::new(format!("chat-elicit-{ix}")).var("mono", mono);
+        if name == "chat.receipt" {
+            return template::render_plain(name, scope.vars(vars), cx);
         }
-        // Each field flat: its title and box, or its options (the first carries the title).
-        let mut fields = Vec::new();
-        // What each of `fields` picks when clicked: field and value.
-        let mut options: Vec<Option<(usize, Value)>> = Vec::new();
-        for (fi, f) in e.fields.iter().enumerate() {
-            let title = if f.required { format!("{} *", f.title) } else { f.title.clone() };
-            let head = |item: template::Scope| item.var("label", title.as_str()).var("description", f.description.as_str());
-            let choices: Vec<(Value, String)> = match &f.kind {
-                FieldKind::Bool => vec![(json!(true), "Yes".into()), (json!(false), "No".into())],
-                FieldKind::Choice { options, .. } => options.clone(),
-                FieldKind::Text | FieldKind::Number { .. } => {
-                    let input = self.form_inputs.get(&(ix, fi)).map(|i| Input::new(i).small().into_any_element());
-                    fields.push(head(template::Scope::default()).var("input", input.is_some()).slot_opt("input", input));
-                    options.push(None);
-                    continue;
-                },
-            };
-            let picked = self.form_picks.get(&(ix, fi)).or(f.default.as_ref());
-            for (oi, (value, label)) in choices.into_iter().enumerate() {
-                let on = match picked {
-                    Some(Value::Array(list)) => list.contains(&value),
-                    Some(v) => *v == value,
-                    None => false,
-                };
-                let mut item = template::Scope::default().var("option", label).var("picked", on);
-                if oi == 0 {
-                    item = head(item);
-                }
-                options.push(Some((fi, value)));
-                fields.push(item);
-            }
-        }
-        let wanting = match (&e.url, self.form_content(ix, cx)) {
-            (Some(_), _) | (_, Ok(_)) => String::new(),
-            (None, Err(w)) => format!("Still wanted: {}", w.join(", ")),
-        };
-        let scope = template::Scope::new(format!("chat-elicit-{ix}"))
-            .var("title", format!("{server} asks for your input"))
-            .var("message", e.message.as_str())
-            .var("url", e.url.clone().unwrap_or_default())
-            .var("openable", e.url.as_deref().is_some_and(web_url))
-            .var("mono", mono)
-            .var("wanting", wanting.clone())
-            .var("complete", wanting.is_empty())
-            .var("has_fields", !fields.is_empty())
-            .list("fields", fields);
+        // A field's box is the code's; an option picks its value.
+        let scope = scope.vars_each(vars, &mut |list, n, item| match items.get(n).filter(|_| list == "fields") {
+            Some(prompt::FormItem::Input(fi)) => {
+                let input = self.form_inputs.get(&(ix, *fi)).map(|i| Input::new(i).small().into_any_element());
+                item.var("input", input.is_some()).slot_opt("input", input)
+            },
+            _ => item,
+        });
+        let options: Vec<Option<(usize, Value)>> = items
+            .iter()
+            .map(|i| match i {
+                prompt::FormItem::Option(fi, v) => Some((*fi, v.clone())),
+                prompt::FormItem::Input(_) => None,
+            })
+            .collect();
         let me = me.clone();
         let url = e.url.clone();
         template::render(
@@ -4650,197 +4148,27 @@ impl ChatView {
         )
     }
 
-    /// How request `ask` reads: its title, what it is about, its command or
-    /// input, the tool it is for, and the plan it asks to approve.
-    fn ask_look(&self, ask: &Ask) -> AskLook {
-        let input = &ask.input;
-        let s = |k: &str| input.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
-        let path = || {
-            summary::short_path(
-                [s("file_path"), s("notebook_path"), s("path")].into_iter().find(|p| !p.is_empty()).unwrap_or_default().as_str(),
-                Some(&self.root),
-            )
-        };
-        let tool = ask.tool_name.clone();
-        let look =
-            |title: &str, about: String, detail: String| AskLook { title: title.to_owned(), about, detail, tool: tool.clone(), plan: None };
-        match ask.tool_name.as_str() {
-            "Bash" => look("Run a command?", s("description"), s("command")),
-            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => look("Apply file changes?", String::new(), path()),
-            "WebFetch" => look("Fetch a page?", s("prompt"), s("url")),
-            "WebSearch" => look("Search the web?", String::new(), s("query")),
-            "ExitPlanMode" => AskLook { plan: Some(s("plan")), ..look("Review proposed plan", String::new(), String::new()) },
-            "AskUserQuestion" => {
-                let first = ask.questions().into_iter().next().map(|(t, h, ..)| if t.is_empty() { h } else { t }).unwrap_or_default();
-                look(&first, String::new(), String::new())
-            },
-            name => {
-                let json = serde_json::to_string_pretty(input).unwrap_or_default();
-                let detail = json.lines().take(DETAIL_LINES).collect::<Vec<_>>().join("\n");
-                let name = match name.strip_prefix("mcp__").and_then(|r| r.split_once("__")) {
-                    Some((server, tool)) => format!("{server}: {}", tool.replace('_', " ")),
-                    None => name.to_owned(),
-                };
-                AskLook { tool: name.clone(), ..look(&format!("Allow {name}?"), String::new(), detail) }
-            },
-        }
-    }
-
-    /// An answered request's line, as Orca words it: "You allowed Bash",
-    /// "You denied Bash" with what the user said, "Asked: …" with the answers.
-    fn receipt_scope(&self, ask: &Ask, scope: template::Scope) -> template::Scope {
-        let look = self.ask_look(ask);
-        let answer = ask.answer.clone().unwrap_or(Answer::Withdrawn);
-        let said = match &answer {
-            Answer::DenyWith(words) => words.as_str(),
-            _ => "",
-        };
-        let mut answers = Vec::new();
-        let (icon, before, tool, after, detail) = match ask.tool_name.as_str() {
-            "AskUserQuestion" => {
-                let given = match &answer {
-                    Answer::Answered(v) => v.clone(),
-                    _ => Value::Null,
-                };
-                for (text, header, ..) in ask.questions() {
-                    let key = if text.is_empty() { header } else { text };
-                    let said = match given.get(&key) {
-                        Some(Value::String(s)) => s.clone(),
-                        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
-                        _ if matches!(answer, Answer::Answered(_)) => "Skipped".to_owned(),
-                        _ => "Dismissed".to_owned(),
-                    };
-                    answers.push(template::Scope::default().var("question", key).var("answer", said));
-                }
-                ("message-square-more", format!("Asked: {}", look.title), String::new(), String::new(), String::new())
-            },
-            "ExitPlanMode" => match answer {
-                Answer::Allow | Answer::AllowSession | Answer::Answered(_) => {
-                    ("shield-check", "You approved the plan".to_owned(), String::new(), String::new(), String::new())
-                },
-                Answer::Deny | Answer::DenyWith(_) => {
-                    ("shield-x", "You kept planning".to_owned(), String::new(), String::new(), String::new())
-                },
-                Answer::Withdrawn => ("shield-minus", "Plan review cancelled".to_owned(), String::new(), String::new(), String::new()),
-            },
-            _ => {
-                let detail = look.detail.clone();
-                match answer {
-                    Answer::Allow | Answer::Answered(_) => ("shield-check", "You allowed".to_owned(), look.tool, String::new(), detail),
-                    Answer::AllowSession => ("shield-check", "You allowed".to_owned(), look.tool, "for this session".to_owned(), detail),
-                    Answer::Deny | Answer::DenyWith(_) => ("shield-x", "You denied".to_owned(), look.tool, String::new(), detail),
-                    Answer::Withdrawn => ("shield-minus", "Request for".to_owned(), look.tool, "cancelled".to_owned(), detail),
-                }
-            },
-        };
-        // A plan opens to the plan, as Markdown (see `render_row`).
-        let plan = look.plan.filter(|p| !p.trim().is_empty());
-        scope
-            .var("plan", plan.is_some())
-            .var("icon", icon)
-            .var("before", before)
-            .var("tool", tool)
-            .var("after", after)
-            .var("said", said)
-            .var("detail", detail.clone())
-            .var("opens", !detail.is_empty() || !answers.is_empty() || plan.is_some())
-            .list("answers", answers)
-    }
-
     /// The open request's card, in the message box's place: the approval
     /// card's or the question card's variables and slots in `scope`.
     fn prompt_scope(&self, scope: template::Scope, cx: &App) -> template::Scope {
         let Some(ix) = self.prompt() else { return scope.var("asking", false).var("questioning", false) };
         let Some(Entry::Ask(ask)) = self.t.entries.get(ix) else { return scope.var("asking", false).var("questioning", false) };
-        let look = self.ask_look(ask);
+        let look = timeline::ask_look(ask, &self.root);
         if ask.tool_name == "AskUserQuestion" {
-            let questions = ask.questions();
-            let total = questions.len();
-            let step = self.q_step.min(total.saturating_sub(1));
-            let (text, header, labels, _) = questions.get(step).cloned().unwrap_or_default();
-            let options = labels
-                .iter()
-                .enumerate()
-                .map(|(i, label)| {
-                    let (shown, recommended) = match label.strip_suffix("(Recommended)") {
-                        Some(l) => (l.trim_end().to_owned(), true),
-                        None => (label.clone(), false),
-                    };
-                    let about = option_about(ask, step, i);
-                    template::Scope::default()
-                        .var("n", (i + 1).to_string())
-                        .var("label", shown)
-                        .var("recommended", recommended)
-                        .var("about", about)
-                        .var("on", self.picks.iter().any(|p| p.0 == ix && p.1 == step && p.2 == *label))
-                })
-                .collect();
-            let current = self.q_answered(ix, step);
-            let any = (0..total).any(|q| self.q_answered(ix, q));
-            let last = step + 1 >= total;
-            let confirm = match (last, current, any) {
-                (false, true, _) => "Next",
-                (false, false, _) => "Skip",
-                (true, true, _) => "Submit",
-                (true, false, true) => "Skip and submit",
-                (true, false, false) => "Skip",
-            };
-            let typed_on = self.picks.iter().any(|p| p.0 == ix && p.1 == step && p.2 == TYPED) && current;
-            return scope
-                .var("asking", false)
-                .var("questioning", true)
-                .var("q_folded", self.q_folded)
-                .var("q_text", if text.is_empty() { header } else { text })
-                .var("q_many", total > 1)
-                .var("q_pos", (step + 1).to_string())
-                .var("q_total", total.to_string())
-                .var("q_answered", current)
-                .var("q_has_prev", step > 0)
-                .var("q_has_next", !last)
-                .var("q_has_options", !labels.is_empty())
-                .list("q_options", options)
-                .var("q_typed_on", typed_on)
-                .var("q_filled", current)
-                .var("q_confirm", confirm)
-                .slot("answer", Textarea::new(&self.answer_box).appearance(false).w_full());
+            return scope.vars(self.q.vars(ask)).slot("answer", Textarea::new(&self.answer_box).appearance(false).w_full());
         }
-        let plan = look.plan.is_some();
         let open = self.open.contains(&Open::Prompt(ix));
         let diff = self.diff_view(ix, chat_settings::scale(cx).ui, cx);
-        let long = look.detail.lines().count() > 3 || look.detail.len() > 240;
         let words = !self.reply.read(cx).value().trim().is_empty();
+        // A subagent's request says whose it is, as Orca's does.
+        let from =
+            ask.agent.as_deref().and_then(|id| self.t.agent_by_task(id)).map(|a| format!("{} asks", timeline::display_title(&a.title)));
         let mut scope = scope
-            .var("asking", true)
-            .var("questioning", false)
-            // A plan's card is the full one: roomier, its title bolder.
-            .var("ask_pad_x", if plan { 16. } else { 10. })
-            .var("ask_pad_top", if plan { 12. } else { 6. })
-            .var("ask_pad_bottom", if plan { 12. } else { 8. })
-            .var("ask_gap", if plan { 8. } else { 6. })
-            .var("ask_weight", if plan { 600. } else { 500. })
-            .var("ask_icon", if plan { 16. } else { 14. })
-            .var("ask_icon_top", if plan { 2. } else { 5. })
-            // Past it the detail scrolls: a plan gets more room.
-            .var("ask_content_max", if plan { 420. } else { 288. })
-            .var("ask_footer_x", if plan { -16. } else { -10. })
-            .var("ask_footer_bottom", if plan { -12. } else { -8. })
-            // The reply's text lines up with the title (the box pads it by 8).
-            .var("ask_footer_left", if plan { 8. } else { 22. })
-            .var("ask_title", look.title)
-            .var("ask_about", look.about.clone())
-            .var("ask_detail", look.detail.clone())
-            .var("ask_body", plan || !look.about.is_empty() || !look.detail.is_empty())
-            .var("ask_open", open)
-            .var("ask_more", long || diff.is_some())
-            .var("ask_plan", plan)
-            .var("ask_words", words)
-            .var("ask_session", !plan && ask.suggestions.as_array().is_some_and(|s| !s.is_empty()))
-            .var("ask_allow", if plan { "Approve plan" } else { "Allow" })
-            .var("ask_deny", if plan { "Keep planning" } else { "Deny" })
-            .var("ask_send", if plan { "Send and keep planning" } else { "Deny and send" })
+            .vars(prompt::approval_vars(ask, &self.root, open, words, diff.is_some()))
+            .var("ask_from", from.unwrap_or_default())
             .slot("reply", Textarea::new(&self.reply).appearance(false).w_full());
         if let Some((diff, height)) = diff {
-            scope = scope.var("ask_diff", true).var("diff_height", height).slot("diff", diff);
+            scope = scope.var("diff_height", height).slot("diff", diff);
         }
         if let Some(plan) = look.plan {
             let id = SharedString::from(format!("chat-plan-{}", ask.request_id));
@@ -4853,6 +4181,29 @@ impl ChatView {
 #[cfg(debug_assertions)]
 // Debug-build control (see `crate::control`).
 impl ChatView {
+    /// Show the conversation of the subagent at place `n` (0 the first,
+    /// at any depth), or `back` to the one it came from.
+    pub fn debug_agent(&mut self, n: &str, cx: &mut Context<Self>) -> String {
+        if n.trim() == "back" {
+            let parent = self.view_parent();
+            self.view_agent(parent, cx);
+            return "ok".into();
+        }
+        fn all(t: &Transcript, out: &mut Vec<String>) {
+            for a in &t.agents {
+                out.push(a.tool_id.clone());
+                all(&a.transcript, out);
+            }
+        }
+        let mut ids = Vec::new();
+        all(&self.t, &mut ids);
+        let Some(id) = n.trim().parse::<usize>().ok().and_then(|n| ids.get(n).cloned()) else {
+            return format!("error: {} subagents", ids.len());
+        };
+        self.view_agent(Some(id), cx);
+        "ok".into()
+    }
+
     pub fn debug_send(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |i, cx| i.set_value(text.to_owned(), window, cx));
         self.send(false, window, cx);
@@ -5057,20 +4408,6 @@ fn command_matches(commands: &[(String, String)], query: &str) -> Vec<(String, S
     first
 }
 
-/// How a request reads (see [`ChatView::ask_look`]).
-struct AskLook {
-    title: String,
-    about: String,
-    detail: String,
-    tool: String,
-    plan: Option<String>,
-}
-
-/// What option `o` of question `q` of `AskUserQuestion` request `ask` means.
-fn option_about(ask: &Ask, q: usize, o: usize) -> String {
-    ask.input.pointer(&format!("/questions/{q}/options/{o}/description")).and_then(Value::as_str).unwrap_or_default().to_owned()
-}
-
 /// A tool call made of a permission request, to word it.
 fn tool_for(ask: &Ask) -> tern_chat::Tool {
     tern_chat::Tool::new(ask.tool_name.clone(), ask.input.clone())
@@ -5120,44 +4457,6 @@ pub fn mode_menu(
     template::menu("menu.chat_mode", template::Scope::new("chat-mode").list("modes", entries), m, items, window, cx)
 }
 
-/// How long a turn took, as its bar says it: "12s", "3m 4s", "1h 2m 3s".
-/// A task's line in a list: its status icon and name, or `label` (what
-/// changed) for an update's line.
-fn task_scope(task: &tasks::Task, label: Option<String>) -> template::Scope {
-    let struck = label.is_none() && matches!(task.status, tasks::TaskStatus::Completed | tasks::TaskStatus::Skipped);
-    template::Scope::default()
-        .var("icon", task.icon())
-        .var("label", label.unwrap_or_else(|| task.label().to_owned()))
-        .var("active", task.status == tasks::TaskStatus::InProgress)
-        .var("failed", task.status == tasks::TaskStatus::Failed)
-        .var("struck", struck)
-}
-
-/// A message's time as Orca shows it: today's time, "Yesterday 10:04 AM",
-/// the day this year, else the day and year; and the whole date for its
-/// tooltip. Empty for a message with no time.
-fn message_time(at: Option<u64>) -> (String, String) {
-    let Some(when) = at.and_then(|ms| chrono::DateTime::from_timestamp_millis(ms as i64)) else { return Default::default() };
-    let when = when.with_timezone(&chrono::Local).naive_local();
-    let today = chrono::Local::now().date_naive();
-    (time_label(when, today), when.format("%A, %B %-d, %Y at %-I:%M:%S %p").to_string())
-}
-
-fn time_label(when: chrono::NaiveDateTime, today: chrono::NaiveDate) -> String {
-    use chrono::Datelike as _;
-    let time = when.format("%-I:%M %p");
-    let day = when.date();
-    if day == today {
-        time.to_string()
-    } else if today.pred_opt() == Some(day) {
-        format!("Yesterday {time}")
-    } else if day.year() == today.year() {
-        when.format("%b %-d, %-I:%M %p").to_string()
-    } else {
-        when.format("%b %-d, %Y, %-I:%M %p").to_string()
-    }
-}
-
 /// A message's time (frame `time`) with its whole date as a tooltip.
 fn time_tip(d: Div, row: usize, full: &str) -> AnyElement {
     if full.is_empty() {
@@ -5167,18 +4466,6 @@ fn time_tip(d: Div, row: usize, full: &str) -> AnyElement {
     d.id(("chat-time", row))
         .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(full.clone()).build(window, cx))
         .into_any_element()
-}
-
-fn turn_time(ms: u64) -> String {
-    let s = ms / 1000;
-    let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
-    if h > 0 {
-        format!("{h}h {m}m {s}s")
-    } else if m > 0 {
-        format!("{m}m {s}s")
-    } else {
-        format!("{s}s")
-    }
 }
 
 /// Image `at` of `images` filling its box: a click shows it large (see
@@ -5340,13 +4627,6 @@ fn markdown_extras(view: TextView, cx: &App) -> TextView {
         })
 }
 
-/// `url` is a web page (`http` or `https`): what a chat may open from what
-/// Claude or an MCP server sent, not a file or another app's scheme.
-fn web_url(url: &str) -> bool {
-    let scheme = url.split_once(':').map(|(s, _)| s.to_ascii_lowercase());
-    matches!(scheme.as_deref(), Some("http" | "https")) && url[url.find(':').unwrap_or(0)..].starts_with("://")
-}
-
 /// Where the daemon keeps conversation `session`'s MCP forms, which Claude
 /// doesn't save (see `ChatSpec::record`).
 pub(crate) fn record_path(session: &str) -> Option<PathBuf> {
@@ -5395,6 +4675,11 @@ fn tell_spot(
     )
     .absolute()
     .inset_0()
+}
+
+/// The conversation drawn: `t`, or its subagent `viewing`'s.
+fn shown_of<'a>(t: &'a Transcript, viewing: Option<&str>) -> &'a Transcript {
+    viewing.and_then(|id| t.agent(id)).map_or(t, |a| &a.transcript)
 }
 
 impl Render for ChatView {
@@ -5529,10 +4814,6 @@ impl Render for ChatView {
         if let Some(shown) = &context {
             scope = shown.scope(scope);
         }
-        let context_open = self.context_open && context.is_some();
-        if let Some(shown) = context.filter(|_| context_open) {
-            self.context_card.update(cx, |c, _| c.show(shown));
-        }
         let scope = scope
             .var("empty", empty)
             .var("inset", f64::from(f32::from(inset)))
@@ -5557,8 +4838,6 @@ impl Render for ChatView {
                     (false, _) => "Send (Enter)".to_owned(),
                 },
             )
-            .var("context_card", context_open)
-            .slot_opt("context_card", context_open.then(|| chat_settings::with_rem(rem, self.context_card.clone())))
             .slot_opt("usage", self.usage.clone())
             .var("mono", crate::platform::terminal_font(cx))
             .var("model", self.model_label(cx))
@@ -5601,7 +4880,12 @@ impl Render for ChatView {
             .var("tasks_open", self.tasks_open)
             .var("tasks_progress", docked.as_ref().map_or_else(String::new, |l| format!("{}/{}", l.completed(), l.tasks.len())))
             .var("dock_explanation", docked.as_ref().and_then(|l| l.explanation.clone()).unwrap_or_default())
-            .list("dock_tasks", docked.as_ref().map_or_else(Vec::new, |l| l.tasks.iter().map(|t| task_scope(t, None)).collect()))
+            .list(
+                "dock_tasks",
+                docked.as_ref().map_or_else(Vec::new, |l| {
+                    l.tasks.iter().map(|t| template::Scope::default().vars(timeline::task_vars(t, None))).collect()
+                }),
+            )
             .var("queue_paused", !self.queue.is_empty() && !self.t.busy)
             .var("queue_title", format!("Paused · {} waiting", self.queue.len()))
             .slot_opt("list", list)
@@ -5612,6 +4896,7 @@ impl Render for ChatView {
             .slot_opt("suggestion", suggestion);
         let scope = self.prompt_scope(scope, cx);
         let scope = self.tray_scope(scope);
+        let scope = self.agent_scope(scope);
         let chat = template::render(
             "chat",
             scope,
@@ -5679,6 +4964,11 @@ impl Render for ChatView {
                             cx.notify();
                         } else if this.prompt_escape(window, cx) || this.drop_suggestion(window, cx) {
                             cx.stop_propagation();
+                        } else if this.viewing.is_some() {
+                            // Escape in a subagent's view goes back, as its Back button.
+                            let parent = this.view_parent();
+                            this.view_agent(parent, cx);
+                            cx.stop_propagation();
                         } else if this.t.busy && this.driver.caps().interrupt {
                             // Escape stops the agent, as in its terminal.
                             this.stop(cx);
@@ -5691,15 +4981,6 @@ impl Render for ChatView {
                     .child(tell_spot(&me, (None, self.foot), |this, b| {
                         this.foot = Some(b.top());
                     }))
-                    .into_any_element(),
-                ("context", Framed::Box(d)) => d
-                    .id("chat-context")
-                    .on_hover(on_event(&me, |this: &mut Self, on: &bool, window, cx| this.hover_context(*on, false, window, cx)))
-                    .into_any_element(),
-                ("context_card", Framed::Box(d)) => d
-                    .id("chat-context-card")
-                    .occlude()
-                    .on_hover(on_event(&me, |this: &mut Self, on: &bool, window, cx| this.hover_context(*on, true, window, cx)))
                     .into_any_element(),
                 ("find", Framed::Box(d)) => d
                     .capture_action(on_event(&me, |this, _: &Escape, window, cx| {
@@ -5725,6 +5006,52 @@ impl Render for ChatView {
                     }))
                     .into_any_element(),
                 ("tasks_scroll", Framed::Box(d)) => d.id("chat-tasks-list").overflow_y_scroll().into_any_element(),
+                // A subagent's view, and the work running in the background.
+                ("agent_back", Framed::Button(b)) => b
+                    .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| {
+                        let parent = this.view_parent();
+                        this.view_agent(parent, cx);
+                    }))
+                    .into_any_element(),
+                ("agent_stop", Framed::Button(b)) => b
+                    .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| {
+                        let id = this.viewed().and_then(|a| a.task_id.clone());
+                        this.stop_tasks(id.into_iter().collect(), cx);
+                    }))
+                    .into_any_element(),
+                ("background_details", Framed::Button(b)) => b
+                    .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.background_open = !this.background_open;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                ("background_stop", Framed::Button(b)) => b
+                    .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| {
+                        let ids = this.t.background.iter().map(|b| b.task_id.clone()).collect();
+                        this.stop_tasks(ids, cx);
+                    }))
+                    .into_any_element(),
+                ("background_stop_one", Framed::Button(b)) => {
+                    let at = item.unwrap_or(0);
+                    b.on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        let id = this.t.background.get(at).map(|b| b.task_id.clone());
+                        this.stop_tasks(id.into_iter().collect(), cx);
+                    }))
+                    .into_any_element()
+                },
+                ("background_open", Framed::Box(d)) => {
+                    let at = item.unwrap_or(0);
+                    d.id(SharedString::from(format!("chat-background-{at}")))
+                        .cursor_pointer()
+                        .on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, _, cx| {
+                            let tool = this.t.background.get(at).and_then(|b| this.t.agent_by_task(&b.task_id)).map(|a| a.tool_id.clone());
+                            if tool.is_some() {
+                                this.view_agent(tool, cx);
+                            }
+                        }))
+                        .into_any_element()
+                },
                 ("tray_scroll", Framed::Box(d)) => d.id("chat-tray-list").overflow_y_scroll().into_any_element(),
                 ("tray_refresh", Framed::Button(b)) => {
                     b.on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| this.ask_tray(cx))).into_any_element()
@@ -5880,7 +5207,7 @@ impl Render for ChatView {
                     .into_any_element(),
                 ("q_option", Framed::Box(d)) => {
                     let at = item.unwrap_or(0);
-                    let label = self.question().and_then(|(_, a)| a.questions().get(self.q_step).and_then(|q| q.2.get(at).cloned()));
+                    let label = self.question().and_then(|(_, a)| self.q.option(a, at));
                     d.id(SharedString::from(format!("chat-q-option-{at}")))
                         .cursor_pointer()
                         .on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, window, cx| {
@@ -5899,11 +5226,11 @@ impl Render for ChatView {
                     .into_any_element(),
                 ("q_prev" | "q_back", Framed::Button(b)) => b
                     .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, window, cx| {
-                        this.q_go(this.q_step.saturating_sub(1), window, cx)
+                        this.q_go(this.q.step.saturating_sub(1), window, cx)
                     }))
                     .into_any_element(),
                 ("q_next", Framed::Button(b)) => b
-                    .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, window, cx| this.q_go(this.q_step + 1, window, cx)))
+                    .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, window, cx| this.q_go(this.q.step + 1, window, cx)))
                     .into_any_element(),
                 ("q_confirm", Framed::Button(b)) => {
                     b.on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, window, cx| this.q_advance(window, cx))).into_any_element()
@@ -5954,7 +5281,9 @@ fn may_start_asked(agent: &str, trusted: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Holder, Row, command_matches, find_in, may_start_asked, mention_at, mention_hits, row_changes, time_label, web_url};
+    use super::{Row, command_matches, find_in, may_start_asked, mention_at, mention_hits, row_changes};
+    use tern_chat::prompt::web_url;
+    use tern_chat::timeline::{Holder, time_label};
 
     #[test]
     fn a_growing_reply_is_remeasured_in_place_not_replaced() {

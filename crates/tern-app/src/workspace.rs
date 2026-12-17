@@ -141,6 +141,16 @@ pub struct RunScript(pub SharedString);
 /// The template the panes are drawn with: it holds the pane dock.
 const PANES: &str = "panes";
 
+/// While the window is in front, the details card asks its remote what is
+/// new this often (T3 Code's automatic fetch)...
+const REMOTE_EVERY: Duration = Duration::from_secs(30);
+/// ...and the git status shown is read again this often, should the watcher
+/// have missed a change (Orca's safety poll). A multiple of [`REMOTE_EVERY`].
+const RECHECK_EVERY: Duration = Duration::from_secs(60);
+/// Coming back to the window reads it again, but not sooner than this after
+/// the last time (Orca's gap between two).
+const RECHECK_GAP: Duration = Duration::from_secs(3);
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         bind("cmd-t", NewDefaultTab, None),
@@ -724,6 +734,11 @@ pub struct Workspace {
     /// When each language server's exit was last told: not again for a while.
     lsp_exited: HashMap<String, std::time::Instant>,
     _lsp_events: Task<()>,
+    /// When git status was last read again unasked ([`Self::recheck_git`]).
+    rechecked: Option<Instant>,
+    /// Reads git status, and the details card's remote, again now and then
+    /// ([`RECHECK_EVERY`]): the watcher alone may miss a change.
+    _recheck: Task<()>,
     services: Services,
     tree: Entity<FileTreeView>,
     changes: Entity<ChangesView>,
@@ -1031,7 +1046,7 @@ impl Workspace {
             if project { ServicesView::new(root.clone(), services.mux.clone(), cx) } else { ServicesView::inert(services.mux.clone(), cx) }
         });
         let usage = cx.new(UsageView::new);
-        let system = cx.new(|cx| SystemView::new(false, cx));
+        let system = cx.new(SystemView::new);
 
         let tree_sub = cx.subscribe_in(&tree, window, |this, _, ev: &FileTreeEvent, window, cx| match ev {
             FileTreeEvent::OpenFile { path, pin } => {
@@ -1115,7 +1130,20 @@ impl Workspace {
                 }
             }
         });
+        let _recheck = cx.spawn_in(window, async move |this, cx| {
+            let mut ticks = 0u32;
+            loop {
+                cx.background_executor().timer(REMOTE_EVERY).await;
+                ticks += 1;
+                let local = ticks.is_multiple_of(RECHECK_EVERY.as_secs() as u32 / REMOTE_EVERY.as_secs() as u32);
+                if this.update_in(cx, |this, window, cx| this.recheck_tick(local, window, cx)).is_err() {
+                    break;
+                }
+            }
+        });
         let mut this = Self {
+            rechecked: None,
+            _recheck,
             pinned: HashSet::new(),
             settled: HashSet::new(),
             snoozed: HashMap::new(),
@@ -1204,6 +1232,12 @@ impl Workspace {
                 usage_sub,
                 status_sub,
                 cx.observe_global::<Panels>(Self::follow_panels),
+                // Back in front: something may have changed while away.
+                cx.observe_window_activation(window, |this, window, cx| {
+                    if window.is_window_active() {
+                        this.recheck_git(false, cx);
+                    }
+                }),
                 cx.observe_global::<settings::LspConfig>(|this, cx| {
                     if project_features(this.floating) {
                         this.lsp.set_configs(cx.global::<settings::LspConfig>().servers.clone())
@@ -1831,7 +1865,6 @@ impl Workspace {
                 cx.notify();
             },
             ChatEvent::Context => cx.notify(),
-            ChatEvent::AskContext(ask) => this.chat_context(view, *ask, cx),
             ChatEvent::Work { cwd, paths } => {
                 if let Some(ix) = this.tabs.iter().position(|t| t.entity_id() == view.entity_id()) {
                     this.follow_work(ix, cwd.as_ref(), paths, window, cx);
@@ -1844,6 +1877,9 @@ impl Workspace {
             ChatEvent::Status => {
                 let status = view.read(cx).status();
                 this.was_active(view.entity_id(), status, cx);
+                if status == ActivityStatus::Done {
+                    this.turn_ended(view.entity_id(), cx);
+                }
                 // A snoozed thread's finished turns are no news.
                 let asleep = status == ActivityStatus::Done && this.is_snoozed(view.entity_id());
                 if !asleep {
@@ -3233,17 +3269,58 @@ impl Workspace {
 
     /// The shown Claude tab keeps its context window in bounds as `guard` says.
     fn set_guard(&mut self, guard: crate::agents::ContextGuard, cx: &mut Context<Self>) {
-        if let Some(view) = self.shown_chat() {
-            return self.chat_context(&view, ContextAsk::Guard(guard), cx);
+        self.context_ask(self.active, ContextAsk::Guard(guard), cx);
+    }
+
+    /// The context window of tab `ix`'s agent: how full it is, the limit it
+    /// keeps, its handoff; None when its agent tells nothing of it.
+    fn context_of(&self, ix: usize, cx: &App) -> Option<crate::usage_view::ContextShown> {
+        match self.tabs.get(ix)? {
+            CenterTab::Chat { view, .. } => view.read(cx).context_shown(),
+            CenterTab::Term(t) if t.kind.has(Capability::Context) => Some(crate::usage_view::ContextShown {
+                agent: t.kind.agent().map(crate::agents::agent_short_name).unwrap_or_default(),
+                usage: t.context,
+                guard: t.guard,
+                handoff: t.handoff.clone(),
+                guards: t.kind.agent().is_some_and(|a| crate::agents::guard_shown(a.as_str())),
+                takes_handoffs: self.services.mux.takes_handoffs(),
+            }),
+            _ => None,
         }
-        let Some(CenterTab::Term(t)) = self.tabs.get_mut(self.active).filter(|t| t.term().is_some_and(|t| t.kind.has(Capability::Steer)))
-        else {
-            return;
+    }
+
+    /// Do what a context card asks of tab `ix`'s agent: keep a limit, hand
+    /// off, go on from its handoff.
+    fn context_ask(&mut self, ix: usize, ask: ContextAsk, cx: &mut Context<Self>) {
+        let mux = self.services.mux.clone();
+        let t = match self.tabs.get_mut(ix) {
+            Some(CenterTab::Chat { view, .. }) => {
+                let view = view.clone();
+                return self.chat_context(&view, ask, cx);
+            },
+            Some(CenterTab::Term(t)) if t.kind.has(Capability::Steer) => t,
+            _ => return,
         };
-        t.guard = guard;
-        let view = t.view.clone();
-        self.send_guard(&view, cx);
-        cx.emit(WorkspaceEvent::TabsChanged);
+        let id = t.view.read(cx).mux_id();
+        match ask {
+            ContextAsk::Guard(guard) => {
+                t.guard = guard;
+                let view = t.view.clone();
+                self.send_guard(&view, cx);
+                cx.emit(WorkspaceEvent::TabsChanged);
+            },
+            ContextAsk::HandOff => {
+                let Some(id) = id else { return };
+                t.handoff = crate::agents::Handoff::Asked;
+                mux.ask_handoff(id);
+            },
+            ContextAsk::Resume => {
+                let Some(id) = id else { return };
+                let crate::agents::Handoff::Written(path) = std::mem::take(&mut t.handoff) else { return };
+                mux.resume_handoff(id, Some(path));
+                cx.emit(WorkspaceEvent::TabsChanged);
+            },
+        }
         cx.notify();
     }
 
@@ -3255,40 +3332,15 @@ impl Workspace {
         }
     }
 
-    /// The shown Claude tab, with its daemon session's id.
-    fn shown_claude_mut(&mut self, cx: &App) -> Option<(&mut TermTab, u64)> {
-        let Some(CenterTab::Term(t)) = self.tabs.get_mut(self.active).filter(|t| t.term().is_some_and(|t| t.kind.has(Capability::Steer)))
-        else {
-            return None;
-        };
-        let id = t.view.read(cx).mux_id()?;
-        Some((t, id))
-    }
-
     /// Ask the shown Claude tab's conversation for a handoff: it writes one
     /// and stops, for the user to go on from later.
     fn hand_off(&mut self, cx: &mut Context<Self>) {
-        let mux = self.services.mux.clone();
-        if let Some(view) = self.shown_chat() {
-            return self.chat_context(&view, ContextAsk::HandOff, cx);
-        }
-        let Some((t, id)) = self.shown_claude_mut(cx) else { return };
-        t.handoff = crate::agents::Handoff::Asked;
-        mux.ask_handoff(id);
-        cx.notify();
+        self.context_ask(self.active, ContextAsk::HandOff, cx);
     }
 
     /// The shown Claude tab goes on from its handoff in a fresh conversation.
     fn resume_handoff(&mut self, cx: &mut Context<Self>) {
-        let mux = self.services.mux.clone();
-        if let Some(view) = self.shown_chat() {
-            return self.chat_context(&view, ContextAsk::Resume, cx);
-        }
-        let Some((t, id)) = self.shown_claude_mut(cx) else { return };
-        let crate::agents::Handoff::Written(path) = std::mem::take(&mut t.handoff) else { return };
-        mux.resume_handoff(id, Some(path));
-        cx.emit(WorkspaceEvent::TabsChanged);
-        cx.notify();
+        self.context_ask(self.active, ContextAsk::Resume, cx);
     }
 
     /// Do what chat `view`'s context card asks.
@@ -3461,6 +3513,9 @@ impl Workspace {
             },
             TerminalEvent::StatusChanged(status) => {
                 self.was_active(view.entity_id(), *status, cx);
+                if *status == ActivityStatus::Done {
+                    self.turn_ended(view.entity_id(), cx);
+                }
                 // A snoozed thread's finished turns are no news.
                 let asleep = *status == ActivityStatus::Done && self.is_snoozed(view.entity_id());
                 if !asleep {
@@ -3800,6 +3855,14 @@ impl Workspace {
             if tab.context != context {
                 tab.context = context;
                 cx.notify();
+            }
+            // Its account's plan limits, fresher than the usage store's
+            // last read.
+            if agent.as_ref().is_some_and(|a| a.is(crate::usage::ACCOUNT_AGENT))
+                && let Some(live) = crate::usage::Live::read(&ev.raw)
+            {
+                let account = tab.account.clone();
+                crate::usage::store(cx).update(cx, |s, cx| s.live(&account, live, cx));
             }
         }
         // The handoff it can go on from: the one its last turn named, until
@@ -4274,6 +4337,46 @@ impl Workspace {
 
     /// Tab `id` went to `status`: a turn that starts, asks or ends is
     /// activity, which brings a settled thread back (T3 Code's rule).
+    /// The agent of tab `id` finished a turn: what it did may be a commit or
+    /// a push, which change no file the watcher sees in the worktree. Read
+    /// the status of where it works again, and the details card's line.
+    fn turn_ended(&mut self, id: EntityId, cx: &mut Context<Self>) {
+        if !project_features(self.floating) {
+            return;
+        }
+        let worktree = self.tabs.iter().find(|t| t.entity_id() == id).and_then(CenterTab::works).and_then(|w| w.worktree.clone());
+        let view = worktree.and_then(|w| self.wt_changes.iter().find(|c| c.root == w).map(|c| c.view.clone()));
+        view.unwrap_or_else(|| self.changes.clone()).update(cx, |c, cx| c.refresh(false, cx));
+        if self.details_shown(cx).is_some() {
+            self.details.update(cx, |d, cx| d.recheck_remote(cx));
+        }
+    }
+
+    /// Read the git status shown again, unless that was done within
+    /// [`RECHECK_GAP`] (`force`: whatever the gap).
+    fn recheck_git(&mut self, force: bool, cx: &mut Context<Self>) {
+        if !project_features(self.floating) || !force && self.rechecked.is_some_and(|t| t.elapsed() < RECHECK_GAP) {
+            return;
+        }
+        self.rechecked = Some(Instant::now());
+        self.shown_changes(cx).update(cx, |c, cx| c.refresh(false, cx));
+    }
+
+    /// The timer's tick, every [`REMOTE_EVERY`]: while the window is in
+    /// front, the details card asks its remote what is new, and every
+    /// [`RECHECK_EVERY`] (`local`) the status shown is read again.
+    fn recheck_tick(&mut self, local: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() {
+            return;
+        }
+        if local {
+            self.recheck_git(false, cx);
+        }
+        if self.details_shown(cx).is_some() {
+            self.details.update(cx, |d, cx| d.recheck_remote(cx));
+        }
+    }
+
     fn was_active(&mut self, id: EntityId, status: ActivityStatus, cx: &App) {
         let idle = self.auto_settled(id, cx);
         if status != ActivityStatus::None {
@@ -5590,7 +5693,9 @@ impl Workspace {
         let shown = self.details_shown(cx);
         if let Some(over) = shown {
             let repos = self.shown_changes(cx).read(cx).repos().iter().map(details_card::Repo::of).collect();
-            let facts = details_card::Facts { dir: self.details_dir(cx), repos };
+            // The context window of the agent its pane shows.
+            let context = self.pane_active_ix(self.details_pane().0).and_then(|ix| self.context_of(ix, cx));
+            let facts = details_card::Facts { dir: self.details_dir(cx), repos, context };
             self.details.update(cx, |d, cx| d.show(facts, over, cx));
         }
         let beside = if shown == Some(false) { self.details_pane().1.map(Entity::entity_id) } else { None };
@@ -5615,10 +5720,15 @@ impl Workspace {
     /// What the details card asks.
     fn on_details(&mut self, act: &details_card::Act, window: &mut Window, cx: &mut Context<Self>) {
         use details_card::Act;
+        if let Act::Context(ask) = act {
+            // The card stays open: it shows what changed.
+            let Some(ix) = self.pane_active_ix(self.details_pane().0) else { return };
+            return self.context_ask(ix, *ask, cx);
+        }
         self.details_over = None;
         cx.notify();
         match act {
-            Act::Close => {},
+            Act::Close | Act::Context(_) => {},
             Act::Changes(root) => {
                 self.reveal_part("changes", window, cx);
                 self.shown_changes(cx).update(cx, |c, cx| c.show_repo(root, cx));
@@ -6671,15 +6781,14 @@ impl Workspace {
         self.panels_changed(cx);
     }
 
-    /// Open the Resources card over the agents panel's foot; without that
-    /// panel (the floating workspace), over the System widget.
-    fn show_resources(&mut self, _: &ShowResources, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(agents) = self.agents.clone() {
-            if !self.show_agents {
-                self.show_agents = true;
-                self.panels_changed(cx);
+    /// Open the Resources card beside the details card, which opens; where
+    /// there is none (the floating workspace), over the System widget.
+    fn show_resources(&mut self, _: &ShowResources, window: &mut Window, cx: &mut Context<Self>) {
+        if project_features(self.floating) {
+            if self.details_shown(cx).is_none() {
+                self.toggle_details(window, cx);
             }
-            return agents.read(cx).system().update(cx, |s, cx| s.open_card(cx));
+            return self.details.update(cx, |d, cx| d.show_resources(cx));
         }
         if !self.show_system {
             self.show_system = true;
@@ -7791,6 +7900,7 @@ impl Workspace {
                     "chat-mode" => view.update(cx, |v, cx| v.debug_mode(arg, cx)),
                     "chat-effort" => view.update(cx, |v, cx| v.debug_effort(arg, cx)),
                     "chat-rewind" => view.update(cx, |v, cx| v.debug_rewind(arg, window, cx)),
+                    "chat-agent" => view.update(cx, |v, cx| v.debug_agent(arg, cx)),
                     // Click button NAME on the last open request (`allow`, `deny`, ...).
                     "chat-answer" => view.update(cx, |v, cx| v.debug_answer(arg, cx)),
                     _ => format!("error: unknown command {name:?}"),
@@ -8136,17 +8246,7 @@ impl Render for Workspace {
         }
         // And how full its context window is, with the limit it keeps. A
         // chat shows that itself, by its send button.
-        let context = match self.tabs.get(self.active) {
-            Some(CenterTab::Term(t)) if t.kind.has(Capability::Context) => Some(crate::usage_view::ContextShown {
-                agent: t.kind.agent().map(crate::agents::agent_short_name).unwrap_or_default(),
-                usage: t.context,
-                guard: t.guard,
-                handoff: t.handoff.clone(),
-                guards: t.kind.agent().is_some_and(|a| crate::agents::guard_shown(a.as_str())),
-                takes_handoffs: self.services.mux.takes_handoffs(),
-            }),
-            _ => None,
-        };
+        let context = self.tabs.get(self.active).filter(|t| matches!(t, CenterTab::Term(_))).and_then(|_| self.context_of(self.active, cx));
         if self.usage.read(cx).context() != context.as_ref() {
             let usage = self.usage.clone();
             cx.defer(move |cx| usage.update(cx, |u, cx| u.set_context(context, cx)));

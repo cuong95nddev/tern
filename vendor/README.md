@@ -154,3 +154,17 @@ hides them again on each layout pass, as AppKit can recreate them. gpui-componen
 the left, so a window that draws its own buttons has none of the system's. Tern
 draws its own where a template puts `window_close`, `window_minimize` and
 `window_maximize` once `title_bar.controls` is hidden.
+
+## taffy 0.13.0
+
+`src/tree/cache.rs`, `Cache`: a node's size measurements were kept one per
+kind of input (which dimensions are known, which space is min-content), so
+two inputs of one kind evicted each other. A flex item is measured at its
+basis (0 for a growing item) and again at its resolved width, at every level
+of nesting, and each level threw away the level below's results: a nested
+tree was measured exponentially often. The Settings page of 7 agents measured
+its text 116,295 times a frame (64 ms of layout in a debug build, each
+frame it scrolled); now 1,596 (2.7 ms). The cache now replaces its entries
+in clock (second chance) order, as taffy 0.17 does; gpui-pre pins 0.13, whose
+API 0.17 changed. Tests: `tree::cache::tests` (`cargo test --manifest-path
+vendor/taffy/Cargo.toml --target-dir target --lib`).

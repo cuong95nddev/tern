@@ -67,16 +67,14 @@
   </section>
 
   <section id="chat-view" hidden>
+    <div id="chat-head" hidden></div>
     <div id="chat-scroll">
       <p id="chat-loading" class="note">Loading…</p>
       <div id="chat-list"></div>
       <div id="chat-working" hidden><span class="spinner"></span>Working…</div>
     </div>
     <p id="chat-view-only" class="hint" hidden>View only: in Tern on the computer, Settings ▸ Connections can let this device type and answer.</p>
-    <form id="chat-compose" autocomplete="off">
-      <textarea id="chat-text" rows="1" placeholder="Message" enterkeyhint="enter" spellcheck="true"></textarea>
-      <button type="submit" id="chat-send" disabled>Send</button>
-    </form>
+    <div id="chat-foot"></div>
   </section>
 
   <section id="message-view" hidden>
@@ -87,6 +85,7 @@
 <script src="/vendor/xterm.js"></script>
 <script src="/vendor/addon-unicode11.js"></script>
 <script src="/vendor/addon-webgl.js"></script>
+<script src="/template.js"></script>
 <script src="/chat.js"></script>
 <script src="/app.js"></script>
 </body>

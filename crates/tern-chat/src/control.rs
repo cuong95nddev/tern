@@ -28,6 +28,8 @@ pub enum Control {
     Rename { title: String },
     /// What it runs at: its effort level and the rest.
     Settings,
+    /// Stop the work running as task `task_id` (a subagent, a command).
+    StopTask { task_id: String },
 }
 
 /// The agent's answer to a [`Control`].
@@ -50,6 +52,10 @@ pub enum ControlReply {
     /// The conversation's name; none when it gave none.
     Title(Option<String>),
     Settings(Settings),
+    /// Task `task_id` was told to stop (its news tells when it has).
+    Stopping {
+        task_id: String,
+    },
     /// It refused or failed `control`.
     Failed {
         control: Control,

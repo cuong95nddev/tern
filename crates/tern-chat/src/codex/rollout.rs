@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tern_bridge::context::Reading;
 
 use crate::claude::fold::timestamp_ms;
-use crate::model::{Entry, Tool, TurnEnd};
+use crate::model::{AgentState, Entry, Subagent, Tool, Transcript, TurnEnd};
 use crate::recent::{Recent, TAIL, recent};
 
 /// Tokens Codex counts as always there, out of what it shows as used.
@@ -123,6 +123,16 @@ fn item_entries(item: &Value, at: Option<u64>) -> Vec<Entry> {
             let line = item.get("command").and_then(Value::as_array).and_then(|c| c.last()).and_then(Value::as_str);
             line.map(|l| done("Bash", json!({ "command": l }))).into_iter().collect()
         },
+        // A sub-agent starting: its card's call (see [`sub_agents`]).
+        Some("SubAgentActivity") if item.get("kind").and_then(Value::as_str) == Some("started") => {
+            let id = item.get("id").and_then(Value::as_str).unwrap_or_default();
+            let title = agent_title(item);
+            vec![Entry::Tool(Tool {
+                id: id.to_owned(),
+                result: Some(String::new()),
+                ..Tool::new("Agent".to_owned(), json!({ "description": title }))
+            })]
+        },
         Some("FileChange") => {
             let changes = item.get("changes").and_then(Value::as_object);
             changes.into_iter().flatten().map(|(path, _)| done("Edit", json!({ "file_path": path }))).collect()
@@ -162,6 +172,114 @@ pub(crate) fn history(text: &str, before: Option<u64>) -> Vec<Entry> {
         }
     }
     shown
+}
+
+/// A sub-agent's title, from its path (`/root/fix_the_tests` is "Fix The
+/// Tests").
+pub(crate) fn agent_path_title(path: &str) -> Option<String> {
+    let last = path.rsplit('/').find(|p| !p.is_empty() && *p != "root")?;
+    let words: Vec<String> = last
+        .split(['_', '-'])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut c = w.chars();
+            c.next().map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
+        })
+        .collect();
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
+/// The title of the sub-agent a `SubAgentActivity` item tells of.
+fn agent_title(item: &Value) -> String {
+    item.get("agent_path").and_then(Value::as_str).and_then(agent_path_title).unwrap_or_else(|| "Sub-agent".to_owned())
+}
+
+/// The lines of a sub-agent's rollout `text` that are its own: it starts
+/// as a copy of its parent's conversation, up to its
+/// `subagent_history_start_ordinal`.
+fn own_lines(text: &str) -> String {
+    let start = text.lines().next().and_then(|l| serde_json::from_str::<Value>(l).ok()).and_then(|v| {
+        (v.get("type")?.as_str()? == "session_meta").then(|| v.pointer("/payload/subagent_history_start_ordinal")?.as_u64())?
+    });
+    let Some(start) = start else { return text.to_owned() };
+    text.lines()
+        .filter(|l| serde_json::from_str::<Value>(l).ok().and_then(|v| v.get("ordinal")?.as_u64()).is_some_and(|o| o >= start))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+/// The sub-agents the rollout lines `text` started, before `before` (ms
+/// since the Unix epoch), each with its own conversation as its rollout
+/// under `home` saved it, and theirs in turn.
+pub(crate) fn sub_agents(text: &str, before: Option<u64>, home: &Path) -> Vec<Subagent> {
+    let mut agents: Vec<Subagent> = Vec::new();
+    for line in text.lines().filter(|l| l.contains("SubAgentActivity")) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let at = v.get("timestamp").and_then(Value::as_str).and_then(timestamp_ms);
+        if before.is_some_and(|b| at.is_none_or(|at| at >= b)) {
+            break;
+        }
+        let p = &v["payload"];
+        let item = &p["item"];
+        if p.get("type").and_then(Value::as_str) != Some("item_completed")
+            || item.get("type").and_then(Value::as_str) != Some("SubAgentActivity")
+        {
+            continue;
+        }
+        let s = |k: &str| item.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+        let Some(thread) = s("agent_thread_id") else { continue };
+        let when = p.get("completed_at_ms").and_then(Value::as_u64).or(at);
+        match item.get("kind").and_then(Value::as_str) {
+            Some("started") if !agents.iter().any(|a| a.task_id.as_ref() == Some(&thread)) => agents.push(Subagent {
+                tool_id: s("id").unwrap_or_default(),
+                task_id: Some(thread),
+                title: agent_title(item),
+                model: s("model"),
+                started: p.get("started_at_ms").and_then(Value::as_u64).or(at),
+                ..Default::default()
+            }),
+            Some(kind @ ("completed" | "failed" | "interrupted" | "closed")) => {
+                let state = match kind {
+                    "failed" => AgentState::Failed,
+                    "completed" => AgentState::Completed,
+                    _ => AgentState::Stopped,
+                };
+                if let Some(a) = agents.iter_mut().find(|a| a.task_id.as_ref() == Some(&thread)) {
+                    a.settle(state, when);
+                }
+            },
+            _ => {},
+        }
+    }
+    for a in &mut agents {
+        let Some(own) =
+            a.task_id.as_deref().and_then(|th| rollout_path(home, th)).and_then(|p| std::fs::read_to_string(p).ok()).map(|t| own_lines(&t))
+        else {
+            continue;
+        };
+        let state = a.state;
+        let ended = a.ms;
+        a.transcript = Transcript { entries: history(&own, before), agents: sub_agents(&own, before, home), ..Default::default() };
+        a.result = a.transcript.entries.iter().rev().find_map(|e| match e {
+            Entry::Text { text, .. } if !text.trim().is_empty() => Some(text.trim().to_owned()),
+            _ => None,
+        });
+        a.tool_uses = Some(a.transcript.entries.iter().filter(|e| matches!(e, Entry::Tool(_))).count() as u64);
+        a.tokens = events_back(&own, "token_count").find_map(|p| p.pointer("/info/total_token_usage/total_tokens")?.as_u64());
+        // Its own rollout may tell how it ended when its parent's doesn't.
+        let last = a.transcript.entries.iter().rev().find_map(|e| match e {
+            Entry::TurnEnd(end) => Some(end.interrupted),
+            _ => None,
+        });
+        if state.live()
+            && let Some(interrupted) = last
+        {
+            a.state = if interrupted { AgentState::Stopped } else { AgentState::Completed };
+        }
+        a.ms = ended;
+        a.transcript.busy = a.state.live();
+    }
+    agents
 }
 
 /// [`Recent`] of the conversation saved at `path`.
@@ -281,6 +399,46 @@ mod tests {
         let (_d, path) = written(&format!("{}{FIXTURE}", filler.repeat(2048)));
         assert_eq!(context_reading(&path).map(|r| r.size), Some(258_400));
         assert_eq!(read_recent(&path, None).unwrap().text.as_deref(), Some("Done."));
+    }
+
+    /// Codex 0.177's rollouts of a turn that ran one sub-agent: the parent's
+    /// and the sub-agent's, which starts as a copy of the parent's.
+    fn saved_sub_agent() -> (tempfile::TempDir, String) {
+        let home = tempfile::tempdir().unwrap();
+        let day = home.path().join("sessions/2026/12/17");
+        std::fs::create_dir_all(&day).unwrap();
+        let parent = include_str!("fixtures/sub_parent.jsonl");
+        std::fs::write(day.join("rollout-2026-12-17T16-42-24-01a28361-9da7-74b0-a1ab-1c2d6b86b1d9.jsonl"), parent).unwrap();
+        let child = include_str!("fixtures/sub_child.jsonl");
+        std::fs::write(day.join("rollout-2026-12-17T16-42-41-01a28361-e9a3-77b3-b720-bfb8e899740d.jsonl"), child).unwrap();
+        (home, parent.to_owned())
+    }
+
+    #[test]
+    fn a_saved_sub_agent_comes_back_with_its_own_work() {
+        let (home, parent) = saved_sub_agent();
+        let agents = sub_agents(&parent, None, home.path());
+        assert_eq!(agents.len(), 1);
+        let a = &agents[0];
+        assert_eq!((a.title.as_str(), a.model.as_deref()), ("Run Shell Commands", Some("gpt-6-luna")));
+        assert_eq!(a.state, AgentState::Completed);
+        assert!(a.ms.is_some_and(|ms| ms > 0));
+        assert!(a.result.as_deref().is_some_and(|r| r.contains("1 a.txt")), "{:?}", a.result);
+        // Only its own work: the parent's turn it was copied from isn't.
+        let tools: Vec<_> =
+            a.transcript.entries.iter().filter_map(|e| if let Entry::Tool(c) = e { Some(c.name.as_str()) } else { None }).collect();
+        assert_eq!(tools, ["Bash"]);
+        assert!(!a.transcript.entries.iter().any(|e| matches!(e, Entry::TurnEnd(end) if end.interrupted)));
+        assert!(!a.transcript.busy);
+        // Its card's call is in the parent's conversation.
+        let shown = history(&parent, None);
+        assert!(shown.iter().any(|e| matches!(e, Entry::Tool(c) if c.name == "Agent" && c.id == a.tool_id)));
+    }
+
+    #[test]
+    fn a_sub_agent_started_after_the_cut_is_not_shown() {
+        let (home, parent) = saved_sub_agent();
+        assert!(sub_agents(&parent, Some(timestamp_ms("2026-12-17T09:42:42.000Z").unwrap()), home.path()).is_empty());
     }
 
     #[test]

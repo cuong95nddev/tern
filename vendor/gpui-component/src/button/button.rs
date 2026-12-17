@@ -1380,6 +1380,32 @@ impl ButtonVariant {
     }
 }
 
+/// A button's colors in one state: background (solid), text, border.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ButtonColors {
+    pub bg: Hsla,
+    pub fg: Hsla,
+    pub border: Hsla,
+}
+
+/// The colors `variant` (`outline` or not) draws with: normal, under the
+/// pointer, pressed, selected and disabled. For a front end that draws the
+/// same buttons itself (Tern's web page).
+pub fn variant_colors(variant: ButtonVariant, outline: bool, cx: &mut App) -> [ButtonColors; 5] {
+    let colors = |s: ButtonVariantStyle| ButtonColors {
+        bg: s.bg.as_solid().unwrap_or_default(),
+        fg: s.fg,
+        border: s.border,
+    };
+    [
+        colors(variant.normal(outline, cx)),
+        colors(variant.hovered(outline, cx)),
+        colors(variant.active(outline, cx)),
+        colors(variant.selected(outline, cx)),
+        colors(variant.disabled(outline, cx)),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

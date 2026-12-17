@@ -12,10 +12,12 @@ use std::path::Path;
 use serde_json::{Value, json};
 use tern_bridge::context::Reading;
 
-use super::rollout;
+use super::rollout::{self, agent_path_title};
 use crate::claude::launch;
 use crate::driver::{ChatCaps, ChatDriver, ChatFollow, Said, Start};
-use crate::model::{Answer, Ask, Elicit, ElicitAnswer, Entry, Field, Model, PermissionMode, Tool, Transcript, TurnEnd};
+use crate::model::{
+    AgentState, Answer, Ask, Elicit, ElicitAnswer, Entry, Field, Model, PermissionMode, Subagent, Tool, Transcript, TurnEnd,
+};
 
 /// The id of the request that opens the conversation.
 const OPEN: u64 = 1;
@@ -155,6 +157,11 @@ pub struct CodexDriver {
     /// What the user picked, said with each turn.
     model: Option<String>,
     effort: Option<String>,
+    /// The sub-agents this thread started: the call that started each, by
+    /// its thread; and the fold of each one's thread, as Orca reads Codex's
+    /// helpers (`subAgentActivity`, `collabAgentToolCall` spawns).
+    subthreads: HashMap<String, String>,
+    children: HashMap<String, CodexDriver>,
 }
 
 /// The models a `model/list` answer names.
@@ -215,6 +222,9 @@ impl CodexDriver {
         if self.items.contains_key(id) {
             return;
         }
+        if self.sub_agent_item(t, item, false) {
+            return;
+        }
         let tools = item_tools(item);
         if tools.is_empty() {
             return;
@@ -222,6 +232,177 @@ impl CodexDriver {
         let first = t.entries.len();
         t.entries.extend(tools.into_iter().map(Entry::Tool));
         self.items.insert(id.to_owned(), (first..t.entries.len()).collect());
+    }
+
+    /// An item that tells of a sub-agent: one starting (`subAgentActivity`
+    /// `started`, a `spawnAgent` call) is its card's call, one ending settles
+    /// it. Other calls on sub-agents (wait, send input) show nothing: the
+    /// cards tell how they stand. True when `item` is such an item.
+    fn sub_agent_item(&mut self, t: &mut Transcript, item: &Value, done: bool) -> bool {
+        let id = str_at(item, "/id");
+        match str_at(item, "/type") {
+            "subAgentActivity" => {
+                let thread = str_at(item, "/agentThreadId");
+                if thread.is_empty() {
+                    return true;
+                }
+                match str_at(item, "/kind") {
+                    "started" if !self.subthreads.contains_key(thread) => {
+                        let title = agent_path_title(str_at(item, "/agentPath")).unwrap_or_else(|| "Sub-agent".to_owned());
+                        self.new_sub_agent(t, id, thread, &title, "", item);
+                    },
+                    "completed" | "failed" | "interrupted" | "closed" => {
+                        let state = match str_at(item, "/kind") {
+                            "failed" => AgentState::Failed,
+                            "interrupted" | "closed" => AgentState::Stopped,
+                            _ => AgentState::Completed,
+                        };
+                        if let Some(a) = self.subthreads.get(thread).and_then(|tool| t.agents.iter_mut().find(|a| a.tool_id == *tool)) {
+                            a.settle(state, Some(crate::now_ms()));
+                        }
+                    },
+                    _ => {},
+                }
+                true
+            },
+            "collabAgentToolCall" => {
+                if str_at(item, "/tool") == "spawnAgent" {
+                    let prompt = str_at(item, "/prompt");
+                    let receivers = item.get("receiverThreadIds").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+                    let title = prompt.lines().next().map(|l| l.chars().take(80).collect::<String>()).unwrap_or_default();
+                    let title = if title.trim().is_empty() { "Sub-agent".to_owned() } else { title };
+                    for thread in receivers.collect::<Vec<_>>() {
+                        if !self.subthreads.contains_key(thread) {
+                            self.new_sub_agent(t, id, thread, &title, prompt, item);
+                        }
+                    }
+                    if done && str_at(item, "/status") == "failed" {
+                        for a in t.agents.iter_mut().filter(|a| a.tool_id == id) {
+                            a.settle(AgentState::Failed, Some(crate::now_ms()));
+                        }
+                    }
+                }
+                true
+            },
+            _ => false,
+        }
+    }
+
+    /// Note sub-agent `thread`, started by item `id`: its card's call, and
+    /// its own conversation.
+    fn new_sub_agent(&mut self, t: &mut Transcript, id: &str, thread: &str, title: &str, prompt: &str, item: &Value) {
+        self.subthreads.insert(thread.to_owned(), id.to_owned());
+        self.children.insert(thread.to_owned(), CodexDriver { thread: Some(thread.to_owned()), ..Self::default() });
+        if t.tool(id).is_none() {
+            let call = Tool { id: id.to_owned(), ..Tool::new("Agent".to_owned(), json!({ "description": title, "prompt": prompt })) };
+            t.entries.push(Entry::Tool(call));
+        }
+        let model = Some(str_at(item, "/model").to_owned()).filter(|m| !m.is_empty());
+        t.agents.push(Subagent {
+            tool_id: id.to_owned(),
+            task_id: Some(thread.to_owned()),
+            title: title.to_owned(),
+            prompt: prompt.to_owned(),
+            model,
+            started: Some(crate::now_ms()),
+            transcript: Transcript { busy: true, ..Default::default() },
+            ..Default::default()
+        });
+    }
+
+    /// Follow the sub-agents a saved conversation shows, and theirs: a line
+    /// of theirs after it resumes goes in their conversation.
+    fn know_agents(&mut self, agents: &[Subagent]) {
+        for a in agents {
+            let Some(thread) = a.task_id.clone() else { continue };
+            let mut child = CodexDriver { thread: Some(thread.clone()), ..Self::default() };
+            child.know_agents(&a.transcript.agents);
+            self.subthreads.insert(thread.clone(), a.tool_id.clone());
+            self.children.insert(thread, child);
+        }
+    }
+
+    /// Fold a line of sub-agent `thread` into its conversation, at any
+    /// depth; false when no sub-agent of this thread's has it.
+    fn sub_agent_line(&mut self, t: &mut Transcript, thread: &str, v: &Value) -> bool {
+        if let Some(tool) = self.subthreads.get(thread).cloned() {
+            let (Some(child), Some(a)) = (self.children.get_mut(thread), t.agents.iter_mut().find(|a| a.tool_id == tool)) else {
+                return false;
+            };
+            child.fold_line_value(&mut a.transcript, v);
+            let method = v.get("method").and_then(Value::as_str).unwrap_or_default();
+            match method {
+                "turn/started" => {
+                    if a.state.live() {
+                        a.transcript.busy = true;
+                    }
+                },
+                "thread/tokenUsage/updated" => {
+                    a.tokens = v.pointer("/params/tokenUsage/total/totalTokens").and_then(Value::as_u64).or(a.tokens);
+                },
+                "item/started" => {
+                    if let Some(tools) = Some(item_tools(&v["params"]["item"])).filter(|t| !t.is_empty()) {
+                        a.tool_uses = Some(a.tool_uses.unwrap_or(0) + 1);
+                        let (verb, target) = crate::summary::line(&tools[0], None);
+                        a.progress = Some([verb, target].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "));
+                    }
+                },
+                "item/completed" if str_at(v, "/params/item/type") == "agentMessage" => {
+                    let text = str_at(v, "/params/item/text").trim();
+                    if !text.is_empty() {
+                        a.result = Some(text.to_owned());
+                    }
+                },
+                "turn/completed" => {
+                    let state = match str_at(v, "/params/turn/status") {
+                        "failed" => AgentState::Failed,
+                        "interrupted" => AgentState::Stopped,
+                        _ => AgentState::Completed,
+                    };
+                    a.ms = v.pointer("/params/turn/durationMs").and_then(Value::as_u64).or(a.ms);
+                    a.settle(state, Some(crate::now_ms()));
+                },
+                _ => {},
+            }
+            return true;
+        }
+        for (th, child) in &mut self.children {
+            let Some(tool) = self.subthreads.get(th) else { continue };
+            if let Some(a) = t.agents.iter_mut().find(|a| a.tool_id == *tool)
+                && child.sub_agent_line(&mut a.transcript, thread, v)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A sub-agent's request: by the thread it asks for, the sub-agent asking.
+    fn asking_agent(&self, params: &Value) -> Option<String> {
+        let thread = params.get("threadId").and_then(Value::as_str)?;
+        (Some(thread) != self.thread.as_deref()).then(|| thread.to_owned())
+    }
+
+    /// [`ChatDriver::fold_line`] for a line read already.
+    fn fold_line_value(&mut self, t: &mut Transcript, v: &Value) -> Option<String> {
+        if elsewhere(v, self.thread.as_deref()) {
+            let thread = str_at(v, "/params/threadId").to_owned();
+            self.sub_agent_line(t, &thread, v);
+            // Its requests still need what it is doing.
+            self.other_thread(t, v);
+            t.version += 1;
+            return None;
+        }
+        let reply = match (v.get("method").and_then(Value::as_str), v.get("id")) {
+            (Some(method), Some(_)) => self.server_request(t, v, method),
+            (Some(method), None) => {
+                self.notification(t, v, method);
+                None
+            },
+            (None, _) => self.response(t, v),
+        };
+        t.version += 1;
+        reply
     }
 
     /// A line of another thread: only what its requests will need is kept.
@@ -251,6 +432,9 @@ impl CodexDriver {
 
     fn item_completed(&mut self, t: &mut Transcript, item: &Value) {
         let id = str_at(item, "/id");
+        if self.sub_agent_item(t, item, true) {
+            return;
+        }
         match str_at(item, "/type") {
             "agentMessage" => {
                 let text = str_at(item, "/text").to_owned();
@@ -347,8 +531,14 @@ impl CodexDriver {
         match method {
             "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
                 let item = str_at(params, "/itemId");
-                self.show_other(t, item);
-                let tool = self.items.get(item).and_then(|ix| ix.first()).and_then(|&i| t.entries.get(i));
+                let agent = self.asking_agent(params).filter(|th| t.agent_by_task(th).is_some());
+                // A sub-agent's work shows in its own conversation.
+                let theirs = agent.as_ref().and_then(|_| self.others.get(item)).and_then(|tools| tools.first()).cloned();
+                if agent.is_none() {
+                    self.show_other(t, item);
+                }
+                let tool = self.items.get(item).and_then(|ix| ix.first()).and_then(|&i| t.entries.get(i)).cloned();
+                let tool = theirs.map(Entry::Tool).or(tool);
                 let (name, input) = match tool {
                     Some(Entry::Tool(tool)) => (tool.name.clone(), tool.input.clone()),
                     _ if method.contains("commandExecution") => ("Bash".to_owned(), json!({ "command": str_at(params, "/command") })),
@@ -365,6 +555,7 @@ impl CodexDriver {
                     input,
                     suggestions: Value::Null,
                     answer: None,
+                    agent,
                 };
                 t.entries.push(Entry::Ask(ask));
                 None
@@ -478,20 +669,18 @@ impl ChatDriver for CodexDriver {
 
     fn fold_line(&mut self, t: &mut Transcript, line: &str) -> Option<String> {
         let v: Value = serde_json::from_str(line).ok()?;
-        if elsewhere(&v, self.thread.as_deref()) {
-            self.other_thread(t, &v);
-            return None;
+        self.fold_line_value(t, &v)
+    }
+
+    /// Stop a sub-agent: interrupt its thread's turn.
+    fn control_line(&mut self, control: &crate::Control) -> Option<String> {
+        let crate::Control::StopTask { task_id } = control else { return None };
+        fn find<'a>(d: &'a CodexDriver, thread: &str) -> Option<&'a CodexDriver> {
+            d.children.get(thread).or_else(|| d.children.values().find_map(|c| find(c, thread)))
         }
-        let reply = match (v.get("method").and_then(Value::as_str), v.get("id")) {
-            (Some(method), Some(_)) => self.server_request(t, &v, method),
-            (Some(method), None) => {
-                self.notification(t, &v, method);
-                None
-            },
-            (None, _) => self.response(t, &v),
-        };
-        t.version += 1;
-        reply
+        let child = find(self, task_id)?;
+        let turn = child.turn.as_ref()?;
+        Some(request(&crate::new_session_id(), "turn/interrupt", json!({ "threadId": task_id, "turnId": turn })))
     }
 
     fn user_line(&mut self, session: &str, text: &str, _: &[(&str, &[u8])]) -> (String, String) {
@@ -559,7 +748,11 @@ impl ChatDriver for CodexDriver {
 
     fn load(&mut self, t: &mut Transcript, path: &Path, before: Option<u64>, _: Vec<(u64, Value)>) -> io::Result<()> {
         let text = std::fs::read_to_string(path)?;
-        *t = Transcript { entries: rollout::history(&text, before), context: rollout::context_reading(path), ..Default::default() };
+        // `<home>/sessions/YYYY/MM/DD/<file>`: its sub-agents' are there too.
+        let home = path.ancestors().nth(5).map_or_else(rollout::codex_home, Path::to_path_buf);
+        let agents = rollout::sub_agents(&text, before, &home);
+        self.know_agents(&agents);
+        *t = Transcript { entries: rollout::history(&text, before), context: rollout::context_reading(path), agents, ..Default::default() };
         Ok(())
     }
 
@@ -647,6 +840,79 @@ mod tests {
 
     const THREAD: &str = "01a1aaef-8567-79c1-bb1a-67c648ca8aff";
     const SECOND_TURN: &str = "01a1aaef-a8f8-7dd3-9e8d-37b785833b90";
+
+    /// Codex 0.177's own lines: a turn that runs one sub-agent (see `fixtures/subagent.jsonl`).
+    #[test]
+    fn a_sub_agent_works_in_its_own_conversation() {
+        let mut d = CodexDriver::default();
+        let mut t = Transcript::default();
+        d.start_lines("", false, Path::new("/"));
+        for line in include_str!("fixtures/subagent.jsonl").lines() {
+            d.fold_line(&mut t, line);
+        }
+        let bash = |t: &Transcript| t.entries.iter().filter(|e| matches!(e, Entry::Tool(c) if c.name == "Bash")).count();
+        // Its card in the conversation, its work in its own.
+        assert_eq!(t.agents.len(), 1, "{:#?}", t.entries);
+        let a = &t.agents[0];
+        assert_eq!(a.title, "Run Shell Commands");
+        assert_eq!(a.task_id.as_deref(), Some("01a28361-e9a3-77b3-b720-bfb8e899740d"));
+        assert_eq!(a.model.as_deref(), Some("gpt-6-luna"));
+        assert_eq!(a.state, AgentState::Completed);
+        assert!(a.result.as_deref().is_some_and(|r| r.contains("1 a.txt")), "{:?}", a.result);
+        assert!(a.tokens.is_some());
+        assert_eq!(bash(&a.transcript), 1);
+        assert!(matches!(a.transcript.entries.last(), Some(Entry::TurnEnd(_))));
+        assert!(t.entries.iter().any(|e| matches!(e, Entry::Tool(c) if c.name == "Agent" && c.id == a.tool_id)));
+        // The parent's own command stays its own.
+        assert_eq!(bash(&t), 1);
+        assert_eq!(agent_path_title("/root/fix_the_tests").as_deref(), Some("Fix The Tests"));
+    }
+
+    #[test]
+    fn a_resumed_chat_shows_its_sub_agents_and_follows_them() {
+        let home = tempfile::tempdir().unwrap();
+        let day = home.path().join("sessions/2026/12/17");
+        std::fs::create_dir_all(&day).unwrap();
+        let parent = day.join("rollout-2026-12-17T16-42-24-01a28361-9da7-74b0-a1ab-1c2d6b86b1d9.jsonl");
+        std::fs::write(&parent, include_str!("fixtures/sub_parent.jsonl")).unwrap();
+        std::fs::write(
+            day.join("rollout-2026-12-17T16-42-41-01a28361-e9a3-77b3-b720-bfb8e899740d.jsonl"),
+            include_str!("fixtures/sub_child.jsonl"),
+        )
+        .unwrap();
+        let mut d = CodexDriver::default();
+        let mut t = Transcript::default();
+        d.load(&mut t, &parent, None, Vec::new()).unwrap();
+        assert_eq!(t.agents.len(), 1);
+        assert_eq!(t.agents[0].transcript.entries.iter().filter(|e| matches!(e, Entry::Tool(_))).count(), 1);
+        // Asked more after it resumes, its work goes in its own conversation.
+        d.start_lines("01a28361-9da7-74b0-a1ab-1c2d6b86b1d9", true, Path::new("/"));
+        d.fold_line(&mut t, &json!({ "id": OPEN, "result": { "thread": { "id": "01a28361-9da7-74b0-a1ab-1c2d6b86b1d9" } } }).to_string());
+        let main_bash = |t: &Transcript| t.entries.iter().filter(|e| matches!(e, Entry::Tool(c) if c.name == "Bash")).count();
+        let before = main_bash(&t);
+        let more = json!({ "method": "item/started", "params": { "threadId": "01a28361-e9a3-77b3-b720-bfb8e899740d",
+            "item": { "type": "commandExecution", "id": "x", "command": "pwd" } } });
+        d.fold_line(&mut t, &more.to_string());
+        assert_eq!(t.agents[0].transcript.entries.iter().filter(|e| matches!(e, Entry::Tool(_))).count(), 2);
+        assert_eq!(main_bash(&t), before);
+    }
+
+    #[test]
+    fn a_sub_agent_is_stopped_by_interrupting_its_turn() {
+        let mut d = CodexDriver::default();
+        let mut t = Transcript::default();
+        d.start_lines("", false, Path::new("/"));
+        let lines: Vec<&str> = include_str!("fixtures/subagent.jsonl").lines().collect();
+        let upto = lines.iter().position(|l| l.contains("\"commandExecution\"") && l.contains("e9a3-77b3")).unwrap();
+        for line in &lines[..=upto] {
+            d.fold_line(&mut t, line);
+        }
+        assert_eq!(t.agents[0].state, AgentState::Running);
+        assert!(t.agents[0].progress.is_some());
+        let thread = t.agents[0].task_id.clone().unwrap();
+        let stop: Value = serde_json::from_str(&d.control_line(&crate::Control::StopTask { task_id: thread.clone() }).unwrap()).unwrap();
+        assert_eq!((&stop["method"], &stop["params"]["threadId"]), (&json!("turn/interrupt"), &json!(thread)));
+    }
 
     /// The recording: `{"c": line}` the client wrote, `{"s": line}` the server did.
     fn recording() -> Vec<(bool, Value)> {

@@ -252,6 +252,15 @@ impl AssetSource for AppAssets {
     }
 }
 
+/// Icon `name` (a Lucide name, `chevron-down`) as the app bundles it, for
+/// the web page, which draws the same icons.
+pub fn bundled_icon(name: &str) -> Option<Cow<'static, [u8]>> {
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return None;
+    }
+    base_load(&format!("icons/{name}.svg")).ok().flatten()
+}
+
 /// The asset bundled at `path`.
 fn base_load(path: &str) -> Result<Option<Cow<'static, [u8]>>> {
     if let Some(bytes) = ExtraIcons.load(path)? {

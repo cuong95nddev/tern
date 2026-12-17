@@ -43,12 +43,12 @@ impl FsWatcher {
         // `.git`: watched too, or its status would go stale on commit and
         // checkout. Not watchable: only the status lags, the tree is fine.
         let outside = worktree_git_dirs(root);
-        for (dir, mode, _) in &outside {
-            if let Err(e) = watcher.watch(dir, *mode) {
-                log::warn!("can't watch {}: {e}", dir.display());
+        for o in &outside {
+            let mode = if o.kind == Outside::Refs { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
+            if let Err(e) = watcher.watch(&o.dir, mode) {
+                log::warn!("can't watch {}: {e}", o.dir.display());
             }
         }
-        let outside: Vec<(PathBuf, PathBuf)> = outside.into_iter().map(|(dir, _, repo)| (dir, repo)).collect();
         let root = root.to_owned();
         thread::Builder::new()
             .name("fs-debounce".into())
@@ -61,38 +61,59 @@ impl FsWatcher {
 /// A burst is cut into batches at most this many debounce windows long.
 const MAX_WAIT_FACTOR: u32 = 10;
 
+/// Which of a linked worktree's git dirs one outside it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outside {
+    /// Its own (`.git/worktrees/NAME`): HEAD and index. Not recursive.
+    Own,
+    /// The common dir's `refs/`, recursive.
+    Refs,
+    /// The common dir itself, for its `packed-refs` alone: its HEAD and
+    /// index are the main checkout's. Not recursive.
+    Common,
+}
+
+/// A git dir outside the watched root that holds its status.
+struct OutsideDir {
+    dir: PathBuf,
+    kind: Outside,
+    /// The worktree's root it belongs to.
+    repo: PathBuf,
+}
+
 /// When `root` is in a linked worktree: the git dirs that hold its status
-/// (its own, with HEAD and index; the common one's `refs/`), how to watch
-/// each, and the worktree's root they belong to.
-fn worktree_git_dirs(root: &Path) -> Vec<(PathBuf, RecursiveMode, PathBuf)> {
+/// (its own, with HEAD and index; the common one's `refs/` and
+/// `packed-refs`). The common dir comes last: it holds the others.
+fn worktree_git_dirs(root: &Path) -> Vec<OutsideDir> {
     let Some(top) = crate::git::repo_for(root) else { return vec![] };
     match crate::worktree::git_dirs(&top) {
-        Some((own, common)) if own != common => {
-            vec![(own, RecursiveMode::NonRecursive, top.clone()), (common.join("refs"), RecursiveMode::Recursive, top)]
-        },
+        Some((own, common)) if own != common => vec![
+            OutsideDir { dir: own, kind: Outside::Own, repo: top.clone() },
+            OutsideDir { dir: common.join("refs"), kind: Outside::Refs, repo: top.clone() },
+            OutsideDir { dir: common, kind: Outside::Common, repo: top },
+        ],
         _ => vec![],
     }
 }
 
 /// For a path in one of a worktree's `outside` git dirs (see
 /// [`worktree_git_dirs`]): the worktree's root and the part after the git
-/// dir (`HEAD`, `refs/heads/main`).
-fn outside_git<'a>(outside: &'a [(PathBuf, PathBuf)], p: &Path) -> Option<(&'a Path, PathBuf)> {
-    outside.iter().find_map(|(dir, repo)| {
-        let rel = p.strip_prefix(dir).ok()?;
+/// dir (`HEAD`, `refs/heads/main`, `packed-refs`).
+fn outside_git<'a>(outside: &'a [OutsideDir], p: &Path) -> Option<(&'a Path, PathBuf)> {
+    let o = outside.iter().find(|o| p.starts_with(&o.dir))?;
+    let rel = p.strip_prefix(&o.dir).ok()?;
+    let rel = match o.kind {
+        Outside::Own => rel.to_path_buf(),
         // `refs/` is watched, and named, from the common dir.
-        let rel = if dir.ends_with("refs") { Path::new("refs").join(rel) } else { rel.to_path_buf() };
-        Some((repo.as_path(), rel))
-    })
+        Outside::Refs => Path::new("refs").join(rel),
+        Outside::Common if rel == Path::new("packed-refs") => rel.to_path_buf(),
+        // The main checkout's, or another worktree's: not this one's status.
+        Outside::Common => return None,
+    };
+    Some((o.repo.as_path(), rel))
 }
 
-fn debounce_loop(
-    root: &Path,
-    outside: &[(PathBuf, PathBuf)],
-    rx: mpsc::Receiver<notify::Event>,
-    window: Duration,
-    on_batch: impl Fn(ChangeBatch),
-) {
+fn debounce_loop(root: &Path, outside: &[OutsideDir], rx: mpsc::Receiver<notify::Event>, window: Duration, on_batch: impl Fn(ChangeBatch)) {
     loop {
         // Block for the first event.
         let Ok(first) = rx.recv() else { return };
@@ -114,8 +135,10 @@ fn debounce_loop(
                 kept = true;
             }
             for p in ev.paths {
-                if let Some((repo, rel)) = outside_git(outside, &p) {
-                    if is_git_status_file(&rel) {
+                if outside.iter().any(|o| p.starts_with(&o.dir)) {
+                    if let Some((repo, rel)) = outside_git(outside, &p)
+                        && is_git_status_file(&rel)
+                    {
                         git_repos.insert(repo.to_path_buf());
                         kept = true;
                     }
@@ -176,8 +199,12 @@ fn is_git_status_file(rel: &Path) -> bool {
     // `index.lock` too: when git gives up a lock without writing `index`,
     // its removal is the only sign that a skipped status can run now. And
     // the config: it decides whether status is safe to run at all. And
-    // `info/exclude`: it ignores files like a `.gitignore`.
-    matches!(s.as_ref(), "HEAD" | "index" | "index.lock" | "config" | "config.worktree" | "info/exclude") || s.starts_with("refs/")
+    // `info/exclude`: it ignores files like a `.gitignore`. `packed-refs`:
+    // where `git pack-refs` (and `gc`) moves the refs a push or fetch
+    // updates. `logs/HEAD`: written on every commit and checkout, a second
+    // sign should the others be missed.
+    matches!(s.as_ref(), "HEAD" | "index" | "index.lock" | "config" | "config.worktree" | "info/exclude" | "packed-refs" | "logs/HEAD")
+        || s.starts_with("refs/")
 }
 
 #[cfg(test)]
@@ -228,14 +255,21 @@ mod tests {
         assert!(is_git_status_file(Path::new("refs/heads/main")));
         assert!(is_git_status_file(Path::new("index.lock")));
         assert!(is_git_status_file(Path::new("config")));
+        assert!(is_git_status_file(Path::new("packed-refs")));
+        assert!(is_git_status_file(Path::new("logs/HEAD")));
         assert!(!is_git_status_file(Path::new("objects/ab/cd")));
     }
 
     #[test]
     fn a_worktrees_outside_git_dirs_belong_to_it() {
-        let outside = [(PathBuf::from("/r/.git/worktrees/w"), PathBuf::from("/w")), (PathBuf::from("/r/.git/refs"), PathBuf::from("/w"))];
+        let o = |dir: &str, kind| OutsideDir { dir: dir.into(), kind, repo: "/w".into() };
+        let outside = [o("/r/.git/worktrees/w", Outside::Own), o("/r/.git/refs", Outside::Refs), o("/r/.git", Outside::Common)];
         assert_eq!(outside_git(&outside, Path::new("/r/.git/worktrees/w/HEAD")), Some((Path::new("/w"), PathBuf::from("HEAD"))));
         assert_eq!(outside_git(&outside, Path::new("/r/.git/refs/heads/main")), Some((Path::new("/w"), PathBuf::from("refs/heads/main"))));
+        assert_eq!(outside_git(&outside, Path::new("/r/.git/packed-refs")), Some((Path::new("/w"), PathBuf::from("packed-refs"))));
+        // The main checkout's HEAD and index, and other worktrees', are not its own.
+        assert_eq!(outside_git(&outside, Path::new("/r/.git/index")), None);
+        assert_eq!(outside_git(&outside, Path::new("/r/.git/worktrees/x/HEAD")), None);
         assert_eq!(outside_git(&outside, Path::new("/r/src/a.rs")), None);
     }
 }

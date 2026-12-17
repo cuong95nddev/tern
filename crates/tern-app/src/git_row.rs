@@ -14,8 +14,9 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::*;
 use tern_fs::git_sync::{self, Pr, Step, Sync};
 
-/// A remote asked this lately is not asked again for an opened card.
-const FRESH: Duration = Duration::from_secs(60);
+/// A remote asked this lately is not asked again: for an opened card, or
+/// the workspace's 30s recheck (a little under, so every tick asks).
+const FRESH: Duration = Duration::from_secs(25);
 /// How long a remote, or `gh`, may take to answer what nobody waits for.
 const LIMIT: Duration = Duration::from_secs(20);
 

@@ -1,70 +1,134 @@
-// A Tern chat drawn as a chat: the entries the server folds from the
-// agent's lines (see chat.rs), the requests that wait for an answer, and a
-// message box. app.js opens it (`ChatUI.open`) and passes the server's chat
-// messages on (`ChatUI.onMessage`); what is sent goes by app.js's `send`.
+// A Tern chat drawn as a chat: the timeline's rows the server builds as
+// the chat tab does (see chat.rs), and the message box's place (the
+// composer, or the card of the request that waits for an answer), all
+// drawn with the app's own templates (template.js). app.js opens it
+// (`ChatUI.open`) and passes the server's chat messages on
+// (`ChatUI.onMessage`); what is sent goes by app.js's `send`.
 "use strict";
 
 const ChatUI = (() => {
   const $ = (id) => document.getElementById(id);
-  // The chat shown, its entries as the server sent them, and its state.
+  // The chat shown and its agent.
   let id = null;
-  let entries = [];
+  let agent = "";
+  // The timeline's rows, as the server sent them.
+  let rows = [];
+  // The message box's place as the server sent it: {vars, slots}.
+  let foot = null;
+  // The foot as last drawn: drawn again only when it changes.
+  let footKey = "";
+  // The request the cards were last drawn for: a new one starts afresh.
+  let footFor = null;
   let state = { busy: false, waiting: false };
   let mayType = false;
-  // Tool rows the user opened, by tool id; thinking opened, by index.
-  const opened = new Set();
-  // Picks of the questions being answered: request id → question → labels.
-  const picks = new Map();
-  // Values of the forms being filled: request id → field → value.
-  const forms = new Map();
-  // Typed text that a redraw must keep: element key → value.
+  // Words typed in a form's field, until the server has them: key → words.
   const typed = new Map();
 
   const scroller = () => $("chat-scroll");
 
+  // The text boxes the cards' slots hold: made once, moved into each
+  // drawing, so what is typed and the caret stay.
+  const boxes = {};
+  function textBox(cls, rows, max, placeholder) {
+    const t = document.createElement("textarea");
+    t.className = `tpl-textarea ${cls}`;
+    t.rows = rows;
+    t.spellcheck = true;
+    t.placeholder = placeholder;
+    t.dataset.max = String(max);
+    t.addEventListener("input", () => grow(t));
+    return t;
+  }
+  // As tall as its lines, up to its most.
+  function grow(t) {
+    t.style.height = "auto";
+    const line = parseFloat(getComputedStyle(t).lineHeight) || 20;
+    t.style.height = `${Math.min(t.scrollHeight, line * +t.dataset.max)}px`;
+    t.style.overflowY = t.scrollHeight > line * +t.dataset.max ? "auto" : "hidden";
+  }
+
+  // A keyboard's Enter does what the app's does; a phone's makes a new line.
+  const enterSends = (e) => e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(pointer: fine)").matches;
+
   function open(chatId) {
     id = chatId;
-    entries = [];
+    rows = [];
+    foot = null;
+    footKey = "";
+    footFor = null;
+    // Each time: the app's theme may have changed.
+    fetch("/chat/look", { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(`the look: ${r.status}`))))
+      .then((l) => {
+        Tpl.setLook(l);
+        dress(l);
+        if (id === chatId) {
+          footKey = "";
+          render(0);
+        }
+      })
+      .catch((e) => console.warn("chat: no look from the app", e));
     state = { busy: false, waiting: false };
-    opened.clear();
-    picks.clear();
-    forms.clear();
     typed.clear();
+    boxes.input.value = "";
+    boxes.reply.value = "";
+    boxes.answer.value = "";
     $("chat-list").replaceChildren();
+    $("chat-foot").replaceChildren();
     $("chat-loading").hidden = false;
-    renderCompose();
   }
 
   function leave() {
     id = null;
-    entries = [];
+    rows = [];
+    foot = null;
+  }
+
+  // The chat's page in the app's colors and fonts.
+  function dress(l) {
+    const v = $("chat-view").style;
+    v.setProperty("--chat-bg", l.colors.background);
+    v.setProperty("--chat-fg", l.colors.foreground);
+    v.setProperty("--chat-font", l.fonts.ui === ".SystemUIFont" ? "system-ui, -apple-system, sans-serif" : `"${l.fonts.ui}", system-ui, sans-serif`);
+    v.setProperty("--chat-size", `${l.fonts.size}px`);
+    v.setProperty("--chat-mono", `"${l.fonts.mono}", ui-monospace, Menlo, monospace`);
+    v.setProperty("--chat-mono-size", `${l.fonts.mono_size}px`);
+    v.setProperty("--chat-muted", l.colors.muted_foreground);
+    v.setProperty("--tpl-input", l.colors.input);
+    v.setProperty("--tpl-ring", l.colors.ring);
+    v.setProperty("--tpl-add-bg", l.colors.success.replace(/,[\d.]+\)$/, ",0.14)"));
+    v.setProperty("--tpl-del-bg", l.colors.danger.replace(/,[\d.]+\)$/, ",0.14)"));
   }
 
   function setRole(canType) {
     mayType = canType;
-    renderCompose();
-    if (id != null) render(0);
+    $("chat-view-only").hidden = mayType;
+    if (id != null) {
+      footKey = "";
+      render(0);
+    }
   }
 
   function onMessage(m) {
     if (m.id !== id) return;
     if (m.t === "chat") {
-      entries = m.entries;
+      rows = m.rows || [];
+      if (m.agent) agent = m.agent;
       $("chat-loading").hidden = true;
       takeState(m);
       render(0, true);
       return;
     }
-    // From `from` on, as they are now.
+    // From `rows_from` on, as they are now.
     const atEnd = nearEnd();
-    entries = entries.slice(0, m.from).concat(m.entries);
+    rows = rows.slice(0, m.rows_from).concat(m.rows || []);
     takeState(m);
-    render(m.from, atEnd);
+    render(m.rows_from ?? 0, atEnd);
   }
 
   function takeState(m) {
     state = { busy: !!m.busy, waiting: !!m.waiting, model: m.model, mode: m.mode, title: m.title };
-    renderCompose();
+    if (m.foot) foot = m.foot;
   }
 
   function nearEnd() {
@@ -72,13 +136,214 @@ const ChatUI = (() => {
     return s.scrollHeight - s.scrollTop - s.clientHeight < 120;
   }
 
-  // Draw the entries from `from` on (the ones before are as they were).
+  // What has the focus in `root`, by its key, to give it back once `root`
+  // is drawn again.
+  function keepFocus(root, draw) {
+    const a = document.activeElement;
+    const key = a && root.contains(a) ? a.dataset.key || (Object.values(boxes).includes(a) ? a : null) : null;
+    const sel = key && typeof a.selectionStart === "number" ? [a.selectionStart, a.selectionEnd] : null;
+    draw();
+    if (!key) return;
+    const e = typeof key === "string" ? root.querySelector(`[data-key="${CSS.escape(key)}"]`) : key;
+    if (!e || !root.contains(e)) return;
+    e.focus({ preventScroll: true });
+    if (sel) e.setSelectionRange(sel[0], sel[1]);
+  }
+
+  // A row of the app's that doesn't fit the phone's width wraps: what
+  // grows in it (a reply box) takes a line of its own, the rest goes under
+  // it. Outer rows first, as each one wrapped makes room in those inside.
+  function fit(root) {
+    for (const e of root.querySelectorAll(".tpl")) {
+      if (e.style.flexDirection !== "row" || e.style.flexWrap === "wrap") continue;
+      if (e.scrollWidth <= e.clientWidth + 1) continue;
+      e.style.flexWrap = "wrap";
+      e.style.rowGap = e.style.rowGap || e.style.gap || "6px";
+      let grows = false;
+      for (const c of e.children) {
+        if (parseFloat(getComputedStyle(c).flexGrow) > 0) {
+          c.style.flexBasis = "100%";
+          grows = true;
+        }
+      }
+      // The buttons under a reply box keep to the right, as beside it.
+      if (grows) e.style.justifyContent = "flex-end";
+    }
+  }
+
+  // Draw the rows from `from` on (the ones before are as they were), and
+  // the message box's place.
   function render(from, toEnd) {
     const list = $("chat-list");
-    while (list.children.length > from) list.lastChild.remove();
-    for (let i = from; i < entries.length; i++) list.append(row(entries[i], i));
-    $("chat-working").hidden = !state.busy || state.waiting;
+    if (!Tpl.look) return;
+    keepFocus(list, () => {
+      while (list.children.length > from) list.lastChild.remove();
+      for (let i = from; i < rows.length; i++) list.append(drawRow(rows[i]) || document.createElement("div"));
+    });
+    for (let i = from; i < list.children.length; i++) fit(list.children[i]);
+    drawFoot();
     if (toEnd) requestAnimationFrame(() => (scroller().scrollTop = scroller().scrollHeight));
+  }
+
+  // The values every row may read beside its own: the app's terminal
+  // colors and fonts, and what this page doesn't do (copied, rewind).
+  function pageVars() {
+    const l = Tpl.look;
+    return { mono: l.fonts.mono, term_bg: l.terminal.bg, term_fg: l.terminal.fg, term_prompt: l.terminal.prompt, copied: false, found: false, rewind: false };
+  }
+
+  const toggle = (what) => send({ t: "toggle", what });
+
+  // Row `r` drawn with its template, its frames, buttons and slots doing
+  // what the chat tab's do.
+  function drawRow(r) {
+    if (r.t == null) {
+      console.warn("chat: a row with no template", r.key);
+      return null;
+    }
+    const scope = { vars: Object.assign(pageVars(), r.vars), slots: r.slots || {} };
+    // The turn that works: its time goes on between the server's messages.
+    if (r.vars.working_ms != null) {
+      if (r.at == null) r.at = Date.now();
+      scope.vars.label = `Working for ${turnTime(r.vars.working_ms + Date.now() - r.at)}`;
+    }
+    let drawn = null;
+    const copyText = () => (r.slots && r.slots.markdown && r.slots.markdown.markdown) || r.vars.text || (r.slots && r.slots.diff && r.slots.diff.patch) || "";
+    const body = r.vars.entry ?? entryOf(r);
+    const form = (m) => send(Object.assign({ t: "form", entry: body }, m));
+    drawn = Tpl.render(r.t, scope, {
+      frame(name, el) {
+        if (name === "toggle" && r.toggle) {
+          el.classList.add("tpl-press");
+          el.addEventListener("click", (e) => {
+            e.stopPropagation();
+            toggle(r.toggle);
+          });
+        } else if (name === "open_agent" && r.agent) {
+          // A subagent's card opens its conversation in this one's place.
+          el.classList.add("tpl-press");
+          el.addEventListener("click", (e) => {
+            e.stopPropagation();
+            toggle(`Agent:${r.agent}`);
+          });
+        } else if (name.startsWith("scroll_")) el.classList.add("tpl-scroll");
+      },
+      button(name, el, item) {
+        const v = (item && item.vars) || {};
+        if (name === "copy") el.addEventListener("click", () => navigator.clipboard && navigator.clipboard.writeText(copyText()));
+        else if (name === "to_top") el.addEventListener("click", () => drawn && drawn.scrollIntoView({ block: "start", behavior: "smooth" }));
+        else if (name === "diff_toggle") el.addEventListener("click", () => toggle(`DiffFile:${body}:${item.index || 0}`));
+        else if (name === "diff_more") el.addEventListener("click", () => toggle(`DiffAll:${body}`));
+        else if (name === "toggle" && r.toggle) el.addEventListener("click", () => toggle(r.toggle));
+        // A form's: a value picked, sent, declined, its page opened.
+        else if (name === "option") {
+          if (!mayType) el.disabled = true;
+          el.addEventListener("click", () => {
+            let value = null;
+            try {
+              value = JSON.parse(v.pick);
+            } catch (_) {
+              return;
+            }
+            form({ pick: [v.field, value] });
+          });
+        } else if (name === "submit" || name === "decline") {
+          if (!mayType) el.disabled = true;
+          el.addEventListener("click", () => {
+            flushForm();
+            form({ submit: name === "submit" });
+          });
+        } else if (name === "open_url") {
+          const url = r.vars.url || "";
+          el.addEventListener("click", () => {
+            if (/^https?:\/\//i.test(url)) window.open(url, "_blank", "noopener,noreferrer");
+          });
+        }
+        // Rewinding is the computer's.
+        else if (name === "rewind") el.hidden = true;
+      },
+      slot(name, item) {
+        const slots = r.slots || {};
+        switch (name) {
+          case "markdown": {
+            const md = slots.markdown;
+            if (!md) return null;
+            const m = markdown(md.markdown || "");
+            if (md.streaming) m.classList.add("streaming");
+            return m;
+          }
+          case "output":
+            return slots.output ? el("pre", "tpl-output", slots.output.text) : null;
+          case "diff": {
+            const patch = (item.vars && item.vars.patch) || (slots.diff && slots.diff.patch);
+            return patch ? diff(patch) : null;
+          }
+          case "icon":
+            return Tpl.icon("file");
+          case "input":
+            return formInput(body, item.vars || {});
+          default:
+            return null;
+        }
+      },
+    });
+    return drawn;
+  }
+
+  // As the app writes a turn's time (timeline::turn_time).
+  function turnTime(ms) {
+    const t = Math.floor(ms / 1000);
+    const h = Math.floor(t / 3600);
+    const m = Math.floor(t / 60) % 60;
+    const sec = t % 60;
+    return h > 0 ? `${h}h ${m}m ${sec}s` : m > 0 ? `${m}m ${sec}s` : `${sec}s`;
+  }
+
+  // Each second, the rows of a turn that works are drawn again.
+  setInterval(() => {
+    if (!Tpl.look || id == null) return;
+    const list = $("chat-list");
+    rows.forEach((r, i) => {
+      if (r.vars && r.vars.working_ms != null && list.children[i]) {
+        const e = drawRow(r);
+        if (e) list.children[i].replaceWith(e);
+      }
+    });
+  }, 1000);
+
+  // The entry a row is about: its key is the row as the server names it
+  // (`Text { ix: 4, .. }`, `Elicit(5)`).
+  const entryOf = (r) => {
+    const m = /\d+/.exec(r.key);
+    return m ? +m[0] : -1;
+  };
+
+  // A form's text field: what is typed goes to the server a moment after.
+  let formTimer = null;
+  let formSend = null;
+  function flushForm() {
+    clearTimeout(formTimer);
+    if (formSend) formSend();
+    formSend = null;
+  }
+  function formInput(entry, v) {
+    const key = `form:${entry}:${v.field}`;
+    const box = document.createElement("input");
+    box.className = "tpl-field";
+    box.dataset.key = key;
+    box.value = typed.has(key) ? typed.get(key) : v.value || "";
+    box.placeholder = v.description || "";
+    box.disabled = !mayType;
+    box.addEventListener("input", () => {
+      typed.set(key, box.value);
+      clearTimeout(formTimer);
+      formSend = () => {
+        send({ t: "form", entry, text: [v.field, box.value] });
+        typed.delete(key);
+      };
+      formTimer = setTimeout(flushForm, 300);
+    });
+    return box;
   }
 
   function el(tag, cls, text) {
@@ -88,312 +353,18 @@ const ChatUI = (() => {
     return e;
   }
 
-  function button(label, cls, onclick) {
-    const b = el("button", cls, label);
-    b.type = "button";
-    b.onclick = onclick;
-    return b;
-  }
-
-  function row(e, i) {
-    switch (e.kind) {
-      case "user": {
-        const r = el("div", "msg user");
-        const b = el("div", "bubble");
-        b.textContent = e.text;
-        if (e.images) b.append(el("div", "meta", `${e.images} image${e.images === 1 ? "" : "s"}`));
-        r.append(b);
-        return r;
-      }
-      case "text": {
-        const r = el("div", `msg agent ${e.streaming ? "streaming" : ""}`);
-        r.append(markdown(e.text));
-        return r;
-      }
-      case "thinking": {
-        const r = el("div", "thinking");
-        const key = `t${i}`;
-        const head = button(e.streaming ? "Thinking…" : "Thought", "row-head", () => {
-          if (!opened.delete(key)) opened.add(key);
-          render(i);
-        });
-        r.append(head);
-        if (opened.has(key)) r.append(el("div", "thinking-text", e.text));
-        return r;
-      }
-      case "tool":
-        return toolRow(e, i);
-      case "ask":
-        return askCard(e, i);
-      case "elicit":
-        return elicitCard(e, i);
-      case "notice":
-        return el("div", `notice ${e.error ? "bad" : ""}`, e.text);
-      case "end": {
-        const text = e.error ? `Failed: ${e.error}` : e.interrupted ? "Stopped" : `Worked for ${e.took}`;
-        return el("div", `turn-end ${e.error ? "bad" : ""}`, text);
-      }
-      case "raw": {
-        const r = el("details", "raw");
-        r.append(el("summary", null, e.title), el("pre", null, e.body));
-        return r;
-      }
-      default:
-        return el("div");
-    }
-  }
-
-  // Lucide icons, by what a tool does (summary::category).
-  const TOOL_ICON = {
-    read: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>',
-    search: '<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
-    list: '<path d="M3 12h18M3 6h18M3 18h18"/>',
-    shell: '<path d="m4 17 6-6-6-6"/><path d="M12 19h8"/>',
-    edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 1 1 3 3L7 19l-4 1 1-4Z"/>',
-    web: '<circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15 15 0 0 1 0 20 15 15 0 0 1 0-20"/>',
-    mcp: '<path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a6 6 0 0 1-12 0V8Z"/>',
-    agent: '<path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2M20 14h2M15 13v2M9 13v2"/>',
-    plan: '<path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>',
-    other: '<circle cx="12" cy="12" r="3"/><path d="M12 1v4M12 19v4M4.2 4.2l2.8 2.8M17 17l2.8 2.8M1 12h4M19 12h4M4.2 19.8 7 17M17 7l2.8-2.8"/>',
-  };
-
-  function svgIcon(path) {
-    const s = el("span", "ic");
-    s.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${path}</svg>`;
-    return s;
-  }
-
-  function toolRow(e, i) {
-    const r = el("div", `tool ${e.running ? "running" : ""} ${e.error ? "failed" : ""}`);
-    const head = el("button", "row-head");
-    head.type = "button";
-    head.append(svgIcon(TOOL_ICON[e.category] || TOOL_ICON.other));
-    const words = el("span", "words");
-    if (e.verb) words.append(el("span", "verb", e.verb + " "));
-    words.append(el("span", "target", e.target));
-    head.append(words);
-    if (e.added != null && (e.added || e.removed)) {
-      const c = el("span", "counts");
-      c.append(el("span", "add", `+${e.added}`), el("span", "del", ` −${e.removed}`));
-      head.append(c);
-    }
-    if (e.running) head.append(el("span", "spinner"));
-    const key = e.id || `${e.name}:${e.target}`;
-    head.onclick = () => {
-      if (!opened.delete(key)) opened.add(key);
-      render(i);
-    };
-    r.append(head);
-    // A running command shows what it prints; the rest open on a tap.
-    if (e.running && e.output) r.append(el("pre", "output live", e.output));
-    if (opened.has(key)) {
-      if (e.patch) r.append(diff(e.patch));
-      else if (e.detail) r.append(el("pre", "output", e.detail));
-      if (!e.running && e.output && !e.detail) r.append(el("pre", "output", e.output));
-    }
-    return r;
-  }
-
+  // A patch as the chat tab's diff shows it: its hunks' lines, added and
+  // removed ones tinted, without the file's header.
   function diff(patch) {
     const pre = el("pre", "output diff");
+    let header = true;
     for (const line of patch.split("\n")) {
+      if (line.startsWith("@@")) header = false;
+      if (header) continue;
       const cls = line.startsWith("+") ? "add" : line.startsWith("-") ? "del" : line.startsWith("@@") ? "hunk" : "";
       pre.append(el("span", cls, line + "\n"));
     }
     return pre;
-  }
-
-  function answered(text) {
-    return el("div", "answered", text);
-  }
-
-  function askCard(e, i) {
-    const card = el("div", `card ask ${e.answer ? "settled" : ""}`);
-    if (e.questions && e.questions.length) return questionCard(e, i, card);
-    if (e.tool === "ExitPlanMode") {
-      card.append(el("div", "card-title", "Plan"));
-      if (e.plan) card.append(markdown(e.plan));
-      if (e.answer) {
-        card.append(answered(e.answer === "allowed" || e.answer === "allowed for the session" ? "Approved" : e.answer === "denied" ? "Kept planning" : "Withdrawn"));
-        return card;
-      }
-      if (!mayType) return card;
-      const actions = el("div", "actions");
-      actions.append(
-        button("Approve", "primary", () => answer(e, "allow")),
-        button("Keep planning", null, () => answer(e, "deny", textOf(`deny:${e.request_id}`))),
-      );
-      card.append(denyBox(e), actions);
-      return card;
-    }
-    const title = el("div", "card-title");
-    title.append(el("span", "verb", `${e.verb || e.tool} `), el("span", "target", e.target));
-    card.append(title);
-    if (e.detail) card.append(el("pre", "output", e.detail));
-    if (e.answer) {
-      card.append(answered(e.answer[0].toUpperCase() + e.answer.slice(1)));
-      return card;
-    }
-    if (!mayType) {
-      card.append(el("div", "answered", "Waiting for an answer"));
-      return card;
-    }
-    const actions = el("div", "actions");
-    actions.append(button("Allow", "primary", () => answer(e, "allow")));
-    if (e.session) actions.append(button("Allow for this session", null, () => answer(e, "session")));
-    actions.append(button("Deny", "danger", () => answer(e, "deny", textOf(`deny:${e.request_id}`))));
-    card.append(denyBox(e), actions);
-    return card;
-  }
-
-  // What to tell the agent instead, with a denial.
-  function denyBox(e) {
-    const key = `deny:${e.request_id}`;
-    const box = el("input", "field");
-    box.placeholder = "Tell it what to do instead (optional)";
-    box.value = typed.get(key) || "";
-    box.oninput = () => typed.set(key, box.value);
-    return box;
-  }
-
-  function textOf(key) {
-    return (typed.get(key) || "").trim() || null;
-  }
-
-  function questionCard(e, i, card) {
-    const mine = picks.get(e.request_id) || new Map();
-    picks.set(e.request_id, mine);
-    for (const q of e.questions) {
-      const key = q.text || q.header;
-      if (q.header) card.append(el("div", "card-kicker", q.header));
-      card.append(el("div", "card-title", q.text));
-      const given = e.answers && e.answers[key];
-      const chosen = mine.get(key) || new Set(given == null ? [] : [].concat(given));
-      mine.set(key, chosen);
-      const opts = el("div", "options");
-      for (const label of q.options) {
-        const b = button(label, `option ${chosen.has(label) ? "on" : ""}`, () => {
-          if (e.answer || !mayType) return;
-          if (q.multi) {
-            if (!chosen.delete(label)) chosen.add(label);
-          } else {
-            const was = chosen.has(label);
-            chosen.clear();
-            if (!was) chosen.add(label);
-          }
-          render(i);
-        });
-        b.disabled = !!e.answer || !mayType;
-        opts.append(b);
-      }
-      card.append(opts);
-      if (!e.answer && mayType) {
-        const tkey = `q:${e.request_id}:${key}`;
-        const other = el("input", "field");
-        other.placeholder = "Other answer";
-        other.value = typed.get(tkey) || "";
-        other.oninput = () => typed.set(tkey, other.value);
-        card.append(other);
-      }
-    }
-    if (e.answer) {
-      card.append(answered(e.answer === "answered" ? "Answered" : e.answer[0].toUpperCase() + e.answer.slice(1)));
-      return card;
-    }
-    if (!mayType) return card;
-    const actions = el("div", "actions");
-    actions.append(
-      button("Send answers", "primary", () => {
-        const answers = {};
-        for (const q of e.questions) {
-          const key = q.text || q.header;
-          const list = [...(mine.get(key) || [])];
-          const other = (typed.get(`q:${e.request_id}:${key}`) || "").trim();
-          if (other) list.push(other);
-          if (list.length) answers[key] = q.multi ? list : list[0];
-        }
-        if (!Object.keys(answers).length) return;
-        send({ t: "answer", request_id: e.request_id, choice: "answers", answers });
-      }),
-      button("Skip", null, () => answer(e, "deny")),
-    );
-    card.append(actions);
-    return card;
-  }
-
-  function answer(e, choice, text) {
-    send({ t: "answer", request_id: e.request_id, choice, text: text || undefined });
-  }
-
-  function elicitCard(e, i) {
-    const card = el("div", `card ask ${e.answer ? "settled" : ""}`);
-    card.append(el("div", "card-kicker", e.server), el("div", "card-title", e.message));
-    if (e.answer) {
-      card.append(answered(e.answer[0].toUpperCase() + e.answer.slice(1)));
-      return card;
-    }
-    if (!mayType) return card;
-    const values = forms.get(e.request_id) || {};
-    forms.set(e.request_id, values);
-    if (e.url) {
-      const a = el("a", "link", "Open the page");
-      if (/^https?:\/\//.test(e.url)) {
-        a.href = e.url;
-        a.target = "_blank";
-        a.rel = "noopener noreferrer";
-      }
-      card.append(a);
-    }
-    for (const f of e.fields) {
-      const label = el("label", "form-field");
-      label.append(el("span", "form-label", f.title + (f.required ? " *" : "")));
-      if (f.description) label.append(el("span", "form-help", f.description));
-      if (!(f.name in values) && f.default != null) values[f.name] = f.default;
-      if (f.kind === "bool") {
-        const box = el("input");
-        box.type = "checkbox";
-        box.checked = !!values[f.name];
-        box.onchange = () => (values[f.name] = box.checked);
-        label.append(box);
-      } else if (f.kind === "choice") {
-        const opts = el("div", "options");
-        const cur = () => [].concat(values[f.name] ?? []);
-        for (const o of f.options) {
-          const on = cur().some((v) => JSON.stringify(v) === JSON.stringify(o.value));
-          opts.append(button(o.label, `option ${on ? "on" : ""}`, () => {
-            if (f.many) {
-              const list = cur().filter((v) => JSON.stringify(v) !== JSON.stringify(o.value));
-              values[f.name] = on ? list : list.concat([o.value]);
-            } else {
-              values[f.name] = o.value;
-            }
-            render(i);
-          }));
-        }
-        label.append(opts);
-      } else {
-        const box = el("input", "field");
-        box.type = f.kind === "text" ? "text" : "number";
-        box.value = values[f.name] ?? "";
-        box.oninput = () => {
-          const v = box.value;
-          values[f.name] = f.kind === "text" ? v : v === "" ? undefined : Number(v);
-        };
-        label.append(box);
-      }
-      card.append(label);
-    }
-    const actions = el("div", "actions");
-    actions.append(
-      button(e.url ? "Done" : "Send", "primary", () => {
-        const out = {};
-        for (const f of e.fields) if (values[f.name] !== undefined && values[f.name] !== "") out[f.name] = values[f.name];
-        send({ t: "elicit", request_id: e.request_id, values: out });
-      }),
-      button("Decline", null, () => send({ t: "elicit", request_id: e.request_id })),
-    );
-    card.append(actions);
-    return card;
   }
 
   // ---- Markdown -----------------------------------------------------------
@@ -575,24 +546,256 @@ const ChatUI = (() => {
     return a;
   }
 
-  // ---- The message box -----------------------------------------------------
+  // ---- The message box's place ---------------------------------------------
+  // The chat template's `foot`: the composer, or the open request's card
+  // (`chat.approval`, `chat.question`, its strip), with the values the
+  // server sent and the page's own (what is typed), as the chat tab's.
 
-  function renderCompose() {
-    const box = $("chat-text");
-    const go = $("chat-send");
-    if (!box) return;
-    $("chat-compose").hidden = !mayType;
-    $("chat-view-only").hidden = mayType;
-    const stop = state.busy && !box.value.trim();
-    go.textContent = stop ? "Stop" : "Send";
-    go.classList.toggle("danger", stop);
-    go.disabled = !stop && !box.value.trim();
-    box.placeholder = state.waiting ? "Answer the request above, or send a message" : state.busy ? "Queue a message" : "Message";
-    $("chat-working").hidden = !state.busy || state.waiting;
+  const words = (t) => t.value.trim() !== "";
+  const agentName = () => (agent ? agent[0].toUpperCase() + agent.slice(1) : "the agent");
+
+  function footVars() {
+    const v = Object.assign(pageVars(), foot.vars);
+    const typedIn = words(boxes.input);
+    v.typed = typedIn;
+    v.stops = !!v.busy && !typedIn && !!v.can_stop;
+    v.ask_words = words(boxes.reply);
+    v.send_tip = v.busy ? "Queue this message" : "Send";
+    return v;
+  }
+
+  // Over a subagent's conversation: back to the one that started it, how it stands.
+  let headKey = null;
+  function drawHead(vars) {
+    const holder = $("chat-head");
+    if (!holder) return;
+    const key = vars.viewing ? JSON.stringify(vars) : null;
+    if (key === headKey) return;
+    headKey = key;
+    holder.replaceChildren();
+    holder.hidden = !vars.viewing;
+    if (!vars.viewing) return;
+    const e = Tpl.render("chat.agent_head", { vars, slots: {} }, {
+      frame() {},
+      button(name, el) {
+        if (name === "agent_back") el.addEventListener("click", () => toggle("AgentBack"));
+        else el.hidden = true;
+      },
+    });
+    if (e) holder.append(e);
+  }
+
+  function drawFoot() {
+    const holder = $("chat-foot");
+    if (!Tpl.look || !foot) return;
+    const vars = footVars();
+    drawHead(vars);
+    // A new request: its boxes start empty.
+    const req = vars.request_id || null;
+    if (req !== footFor) {
+      footFor = req;
+      boxes.reply.value = "";
+      boxes.answer.value = "";
+      clearTimeout(answerTimer);
+      boxes.reply.placeholder = vars.ask_plan ? `Or tell ${agentName()} what to change…` : `Or tell ${agentName()} what to do instead…`;
+    }
+    const card = !!vars.asking || !!vars.questioning;
+    // One that only watches sees the cards, not the composer.
+    const key = JSON.stringify([vars, foot.slots, mayType, agent]);
+    if (key === footKey) return;
+    footKey = key;
+    keepFocus(holder, () => {
+      holder.replaceChildren();
+      if (!card && !mayType) return;
+      const e = Tpl.renderFrame("chat", "foot", { vars, slots: foot.slots || {} }, footHooks(vars));
+      if (e) holder.append(e);
+    });
+    fit(holder);
+    for (const b of Object.values(boxes)) if (b.isConnected) grow(b);
+  }
+
+  function answer(choice, text) {
+    if (!footFor) return;
+    send({ t: "answer", request_id: footFor, choice, text: text || undefined });
+  }
+
+  function denyWithWords() {
+    const w = boxes.reply.value.trim();
+    if (!w) return;
+    boxes.reply.value = "";
+    answer("deny", w);
+  }
+
+  const question = (m) => send(Object.assign({ t: "question" }, m));
+
+  // The words typed for the question shown go to the server a moment after.
+  let answerTimer = null;
+  function flushAnswer() {
+    clearTimeout(answerTimer);
+    answerTimer = null;
+    question({ typed: boxes.answer.value });
+  }
+
+  function footHooks(vars) {
+    const step = Math.max(0, (parseInt(vars.q_pos, 10) || 1) - 1);
+    let advance = null;
+    return {
+      frame(name, el, item, get) {
+        switch (name) {
+          case "q_option":
+            el.classList.add("tpl-press");
+            el.addEventListener("click", () => {
+              if (!mayType) return;
+              question({ pick: item.index });
+              // One answer, newly picked: the card goes on a moment later.
+              if (!get("q_multi") && !get("on")) {
+                clearTimeout(advance);
+                advance = setTimeout(() => question({ advance: true }), 200);
+              }
+            });
+            break;
+          case "q_typed":
+            el.addEventListener("click", () => mayType && boxes.answer.focus());
+            break;
+          case "q_strip":
+            el.classList.add("tpl-press");
+            el.addEventListener("click", () => question({ fold: false }));
+            break;
+          // A subagent running in the background opens its conversation.
+          case "background_open": {
+            const tools = (foot.slots && foot.slots.background_agents) || [];
+            const tool = tools[(item && item.index) || 0];
+            if (tool) {
+              el.classList.add("tpl-press");
+              el.addEventListener("click", () => toggle(`Agent:${tool}`));
+            }
+            break;
+          }
+          case "ask_content":
+            el.classList.add("tpl-scroll");
+            break;
+          default:
+            if (name.startsWith("scroll_")) el.classList.add("tpl-scroll");
+        }
+      },
+      button(name, el, item) {
+        const on = (f) => el.addEventListener("click", f);
+        // What only shows here: q_fold folds the card on the computer too.
+        if (!mayType && name !== "ask_details" && name !== "q_fold" && name !== "q_prev" && name !== "q_next" && name !== "agent_back" && name !== "background_details") {
+          el.disabled = true;
+          return;
+        }
+        switch (name) {
+          case "agent_back":
+            on(() => toggle("AgentBack"));
+            break;
+          // The work running in the background: listed, stopped.
+          case "background_details":
+            on(() => toggle("Background"));
+            break;
+          case "background_stop":
+            on(() => send({ t: "stoptask" }));
+            break;
+          case "background_stop_one": {
+            const ids = (foot.slots && foot.slots.background_ids) || [];
+            const task = ids[(item && item.index) || 0];
+            on((e) => {
+              e.stopPropagation();
+              if (task) send({ t: "stoptask", task });
+            });
+            break;
+          }
+          case "send":
+            on(submit);
+            break;
+          case "stop":
+            on(() => send({ t: "stop" }));
+            break;
+          case "ask_allow":
+            on(() => answer("allow"));
+            break;
+          case "ask_allow_session":
+            on(() => answer("session"));
+            break;
+          case "ask_deny":
+            on(() => answer("deny"));
+            break;
+          case "ask_deny_words":
+            on(denyWithWords);
+            break;
+          case "ask_clear":
+            on(() => {
+              boxes.reply.value = "";
+              grow(boxes.reply);
+              drawFoot();
+              boxes.reply.focus();
+            });
+            break;
+          case "ask_cancel":
+            on(() => {
+              answer("deny");
+              send({ t: "stop" });
+            });
+            break;
+          case "ask_details":
+            on(() => toggle(`Prompt:${vars.ask_ix}`));
+            break;
+          case "q_prev":
+          case "q_back":
+            on(() => question({ go: Math.max(0, step - 1) }));
+            break;
+          case "q_next":
+            on(() => question({ go: step + 1 }));
+            break;
+          case "q_confirm":
+            on(() => {
+              if (answerTimer) flushAnswer();
+              question({ advance: true });
+            });
+            break;
+          case "q_fold":
+            on(() => question({ fold: true }));
+            break;
+          case "q_cancel":
+            on(() => answer("deny"));
+            break;
+          // The model and the permissions are picked on the computer.
+          case "mode":
+          case "exit_plan":
+          case "attach":
+            el.disabled = true;
+            break;
+        }
+      },
+      slot(name) {
+        const slots = foot.slots || {};
+        switch (name) {
+          case "input":
+            return mayType ? boxes.input : null;
+          case "reply":
+            return mayType ? boxes.reply : null;
+          case "answer":
+            return mayType ? boxes.answer : null;
+          case "plan":
+            return slots.plan ? markdown(slots.plan.markdown || "") : null;
+          case "diff":
+            return slots.diff ? diff(slots.diff.patch || "") : null;
+          case "agent_icon": {
+            if (!agent) return null;
+            const img = el("img", "tpl-logo");
+            img.src = `/agent/${encodeURIComponent(agent)}.svg`;
+            img.alt = "";
+            return img;
+          }
+          default:
+            return null;
+        }
+      },
+    };
   }
 
   function submit() {
-    const box = $("chat-text");
+    const box = boxes.input;
     const text = box.value.trim();
     if (!text) {
       if (state.busy) send({ t: "stop" });
@@ -600,29 +803,53 @@ const ChatUI = (() => {
     }
     send({ t: "say", text });
     box.value = "";
-    box.style.height = "auto";
-    renderCompose();
+    grow(box);
+    drawFoot();
     requestAnimationFrame(() => (scroller().scrollTop = scroller().scrollHeight));
   }
 
   function init() {
-    const box = $("chat-text");
-    box.addEventListener("input", () => {
-      box.style.height = "auto";
-      box.style.height = `${box.scrollHeight}px`;
-      renderCompose();
+    let width = innerWidth;
+    addEventListener("resize", () => {
+      if (innerWidth === width || id == null) return;
+      width = innerWidth;
+      footKey = "";
+      render(0);
     });
-    box.addEventListener("keydown", (e) => {
-      // A phone's Enter makes a new line; a keyboard's sends.
-      if (e.key === "Enter" && !e.shiftKey && !e.isComposing && matchMedia("(pointer: fine)").matches) {
+    boxes.input = textBox("tpl-input", 1, 12, "Ask anything");
+    boxes.input.enterKeyHint = "enter";
+    boxes.reply = textBox("tpl-reply", 1, 6, "");
+    boxes.answer = textBox("tpl-answer", 1, 6, "Type your answer");
+    // What is typed changes which buttons show (send or stop, deny or
+    // "deny and send").
+    boxes.input.addEventListener("input", drawFoot);
+    boxes.reply.addEventListener("input", drawFoot);
+    boxes.answer.addEventListener("input", () => {
+      clearTimeout(answerTimer);
+      answerTimer = setTimeout(flushAnswer, 250);
+    });
+    boxes.input.addEventListener("keydown", (e) => {
+      if (enterSends(e)) {
         e.preventDefault();
         submit();
       }
     });
-    $("chat-compose").onsubmit = (e) => {
-      e.preventDefault();
-      submit();
-    };
+    boxes.reply.addEventListener("keydown", (e) => {
+      if (enterSends(e)) {
+        e.preventDefault();
+        denyWithWords();
+      } else if (e.key === "Escape" && boxes.reply.value) {
+        boxes.reply.value = "";
+        drawFoot();
+      }
+    });
+    boxes.answer.addEventListener("keydown", (e) => {
+      if (enterSends(e)) {
+        e.preventDefault();
+        flushAnswer();
+        question({ confirm: true });
+      }
+    });
   }
 
   return { open, leave, onMessage, setRole, init, markdown, get id() { return id; }, get state() { return state; } };

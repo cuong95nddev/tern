@@ -84,6 +84,13 @@ pub fn palette_path() -> PathBuf {
     mux_dir().join("palette")
 }
 
+/// How the app draws a chat, for the web page (`tern --web`) to draw it
+/// the same: the chat's templates and the theme's values, written by the
+/// app whenever its settings apply.
+pub fn web_look_path() -> PathBuf {
+    mux_dir().join("web-look.json")
+}
+
 /// This executable's build: a hash of its bytes, taken on the first call
 /// (call it before an update can replace the file). Tells apart a daemon
 /// left from an earlier build of the same version, and matches the Windows
