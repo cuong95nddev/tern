@@ -120,6 +120,8 @@ pub struct MetalRenderer {
     path_sprites_pipeline_state: metal::RenderPipelineState,
     shadows_pipeline_state: metal::RenderPipelineState,
     quads_pipeline_state: metal::RenderPipelineState,
+    /// The quad shaders with blending off, for holes (Tern patch).
+    holes_pipeline_state: metal::RenderPipelineState,
     underlines_pipeline_state: metal::RenderPipelineState,
     monochrome_sprites_pipeline_state: metal::RenderPipelineState,
     polychrome_sprites_pipeline_state: metal::RenderPipelineState,
@@ -327,6 +329,7 @@ impl MetalRenderer {
             "quad_fragment",
             MTLPixelFormat::BGRA8Unorm,
         );
+        let holes_pipeline_state = build_hole_pipeline_state(&device, &library, MTLPixelFormat::BGRA8Unorm);
         let underlines_pipeline_state = build_pipeline_state(
             &device,
             &library,
@@ -395,6 +398,7 @@ impl MetalRenderer {
             path_sprites_pipeline_state,
             shadows_pipeline_state,
             quads_pipeline_state,
+            holes_pipeline_state,
             underlines_pipeline_state,
             monochrome_sprites_pipeline_state,
             polychrome_sprites_pipeline_state,
@@ -736,6 +740,9 @@ impl MetalRenderer {
                 PrimitiveBatch::Quads(range) => {
                     self.draw_quads(range, instance_bindings, viewport_size, command_encoder)
                 }
+                PrimitiveBatch::Holes(range) => {
+                    self.draw_holes(range, instance_bindings, viewport_size, command_encoder)
+                }
                 PrimitiveBatch::Paths(range) => {
                     let paths = &scene.paths[range];
                     command_encoder.end_encoding();
@@ -920,11 +927,44 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         command_encoder: &metal::RenderCommandEncoderRef,
     ) {
+        self.draw_quads_with(
+            &self.quads_pipeline_state,
+            &instance_bindings.quads,
+            quads,
+            viewport_size,
+            command_encoder,
+        )
+    }
+
+    fn draw_holes(
+        &self,
+        holes: Range<usize>,
+        instance_bindings: &InstanceBindings,
+        viewport_size: Size<DevicePixels>,
+        command_encoder: &metal::RenderCommandEncoderRef,
+    ) {
+        self.draw_quads_with(
+            &self.holes_pipeline_state,
+            &instance_bindings.holes,
+            holes,
+            viewport_size,
+            command_encoder,
+        )
+    }
+
+    fn draw_quads_with(
+        &self,
+        pipeline: &metal::RenderPipelineState,
+        binding: &InstanceBinding,
+        quads: Range<usize>,
+        viewport_size: Size<DevicePixels>,
+        command_encoder: &metal::RenderCommandEncoderRef,
+    ) {
         if quads.is_empty() {
             return;
         }
 
-        command_encoder.set_render_pipeline_state(&self.quads_pipeline_state);
+        command_encoder.set_render_pipeline_state(pipeline);
         command_encoder.set_vertex_buffer(
             QuadInputIndex::Vertices as u64,
             Some(&self.unit_vertices),
@@ -932,13 +972,13 @@ impl MetalRenderer {
         );
         command_encoder.set_vertex_buffer(
             QuadInputIndex::Quads as u64,
-            Some(&instance_bindings.quads.buffer),
-            instance_bindings.quads.offset as u64,
+            Some(&binding.buffer),
+            binding.offset as u64,
         );
         command_encoder.set_fragment_buffer(
             QuadInputIndex::Quads as u64,
-            Some(&instance_bindings.quads.buffer),
-            instance_bindings.quads.offset as u64,
+            Some(&binding.buffer),
+            binding.offset as u64,
         );
         command_encoder.set_vertex_bytes(
             QuadInputIndex::ViewportSize as u64,
@@ -1372,6 +1412,31 @@ fn build_pipeline_state(
         .expect("could not create render pipeline state")
 }
 
+/// The quad shaders writing their color as it is, blending off: a hole's
+/// transparent black replaces what lies under it. Tern patch.
+fn build_hole_pipeline_state(
+    device: &metal::DeviceRef,
+    library: &metal::LibraryRef,
+    pixel_format: metal::MTLPixelFormat,
+) -> metal::RenderPipelineState {
+    let vertex_fn = library
+        .get_function("quad_vertex", None)
+        .expect("error locating vertex function");
+    let fragment_fn = library
+        .get_function("quad_fragment", None)
+        .expect("error locating fragment function");
+    let descriptor = metal::RenderPipelineDescriptor::new();
+    descriptor.set_label("holes");
+    descriptor.set_vertex_function(Some(vertex_fn.as_ref()));
+    descriptor.set_fragment_function(Some(fragment_fn.as_ref()));
+    let color_attachment = descriptor.color_attachments().object_at(0).unwrap();
+    color_attachment.set_pixel_format(pixel_format);
+    color_attachment.set_blending_enabled(false);
+    device
+        .new_render_pipeline_state(&descriptor)
+        .expect("could not create render pipeline state")
+}
+
 fn build_path_sprite_pipeline_state(
     device: &metal::DeviceRef,
     library: &metal::LibraryRef,
@@ -1453,6 +1518,7 @@ struct InstanceBinding {
 
 struct InstanceBindings {
     quads: InstanceBinding,
+    holes: InstanceBinding,
     shadows: InstanceBinding,
     underlines: InstanceBinding,
     monochrome_sprites: InstanceBinding,
@@ -1463,6 +1529,7 @@ struct InstanceBindings {
 fn write_instances(scene: &Scene, writer: &mut InstanceBufferWriter) -> Result<InstanceBindings> {
     Ok(InstanceBindings {
         quads: writer.write(&scene.quads)?,
+        holes: writer.write(&scene.holes)?,
         shadows: writer.write(&scene.shadows)?,
         underlines: writer.write(&scene.underlines)?,
         monochrome_sprites: writer.write(&scene.monochrome_sprites)?,

@@ -22,7 +22,8 @@ use crate::UnixStream;
 use crate::paths;
 use crate::proto::{
     self, AGENT_SPAWN_MINOR, ASK_HANDOFF_MINOR, CHAT_GUARD_MINOR, CHAT_MINOR, ChatExit, ChatInfo, ChatSpec, ClientMsg, Controller,
-    FrameReader, GUARD_MINOR, HANDOFF_MINOR, LIST_CHATS_MINOR, MAJOR, MINOR, MUTE_MINOR, PALETTE_MINOR, Role, ServerMsg, SessionInfo,
+    FrameReader, GUARD_MINOR, HANDOFF_MINOR, LIST_CHATS_MINOR, MAJOR, MINOR, MUTE_MINOR, PALETTE_MINOR, Role, SEEN_MINOR, ServerMsg,
+    SessionInfo,
 };
 
 /// What the client asks who runs in a session's foreground with: the PTY
@@ -112,6 +113,11 @@ pub enum ChatEvent {
     },
     Line(String),
     Exited(ChatExit),
+    /// Its agent went to folder `cwd` (None: it stays), or wrote `paths`.
+    Work {
+        cwd: Option<PathBuf>,
+        paths: Vec<PathBuf>,
+    },
     /// No such chat (the daemon was restarted).
     NotFound,
     Error(String),
@@ -375,6 +381,9 @@ impl MuxClient {
         let sock = paths::socket_path(dir);
         let stream = match UnixStream::connect(&sock) {
             Ok(s) => s,
+            // An elevated daemon's socket: another daemon can't start.
+            #[cfg(windows)]
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(crate::winsec::refused_message(e)),
             Err(e) if !spawn_daemon => return Err(e),
             Err(_) => {
                 spawn()?;
@@ -626,6 +635,14 @@ impl MuxClient {
         }
     }
 
+    /// Tell the daemon the user saw session `id`'s finished turn (an older
+    /// daemon can't: it shows it done again to the next UI).
+    pub fn seen(&self, id: u64) {
+        if self.inner.server_minor >= SEEN_MINOR {
+            let _ = self.inner.send(ClientMsg::Seen { id });
+        }
+    }
+
     /// Whether the daemon takes the user's handoffs (`ask_handoff`,
     /// `resume_handoff`).
     pub fn takes_handoffs(&self) -> bool {
@@ -699,7 +716,7 @@ impl Connector {
             let pid = c.server_pid();
             drop(c);
             *cur = None;
-            kill_process(pid)?;
+            stop_daemon(pid)?;
             let c = MuxClient::connect(&self.dir, true, self.hooks.clone(), self.ui.clone())?;
             *cur = Some(c.clone());
             return Ok(c);
@@ -740,6 +757,14 @@ impl Connector {
     pub fn set_muted(&self, id: u64, muted: bool) {
         if let Some(c) = self.cur.lock().unwrap().as_ref().filter(|c| c.alive()) {
             c.set_muted(id, muted);
+        }
+    }
+
+    /// The user saw session `id`'s finished turn. Only over a live
+    /// connection: without one, the daemon keeps it done until seen again.
+    pub fn seen(&self, id: u64) {
+        if let Some(c) = self.cur.lock().unwrap().as_ref().filter(|c| c.alive()) {
+            c.seen(id);
         }
     }
 
@@ -831,7 +856,7 @@ impl Connector {
             },
         };
         *self.cur.lock().unwrap() = None;
-        kill_process(pid)
+        stop_daemon(pid)
     }
 
     /// Daemons of other protocol majors (an older Tern's) that still run.
@@ -865,7 +890,7 @@ impl OtherDaemon {
 
     /// End it and every program it runs.
     pub fn stop(&self) -> io::Result<()> {
-        kill_process(self.pid)
+        stop_daemon(self.pid)
     }
 }
 
@@ -893,8 +918,20 @@ impl Connector {
 }
 
 /// End process `pid`: asked first, then forced.
-#[cfg(unix)]
 pub fn kill_process(pid: u32) -> io::Result<()> {
+    kill_process_within(pid, Duration::from_secs(2))
+}
+
+/// End daemon `pid` and every program in it. On SIGTERM it ends them as
+/// their tabs' closing would (see `Server::terminate`), which takes a few
+/// seconds: forced only past that.
+pub fn stop_daemon(pid: u32) -> io::Result<()> {
+    kill_process_within(pid, Duration::from_secs(10))
+}
+
+/// `kill_process`, forced after `grace`.
+#[cfg(unix)]
+fn kill_process_within(pid: u32, grace: Duration) -> io::Result<()> {
     let pid = pid as libc::pid_t;
     // SAFETY: plain signals to a pid the daemon gave us.
     let alive = || unsafe { libc::kill(pid, 0) } == 0;
@@ -902,7 +939,7 @@ pub fn kill_process(pid: u32) -> io::Result<()> {
         return Ok(());
     }
     unsafe { libc::kill(pid, libc::SIGTERM) };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + grace;
     while alive() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
@@ -912,15 +949,12 @@ pub fn kill_process(pid: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// End process `pid` and the processes below it, at once (no `taskkill`
+/// child: its ids are held open, so none goes to a new process meanwhile).
 #[cfg(windows)]
-pub fn kill_process(pid: u32) -> io::Result<()> {
-    use std::os::windows::process::CommandExt;
-    // A GUI app's console children would each flash a console window.
-    let status = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
-        .status()?;
-    if status.success() { Ok(()) } else { Err(io::Error::other(format!("taskkill exited with {status}"))) }
+fn kill_process_within(pid: u32, _grace: Duration) -> io::Result<()> {
+    tern_term::procs::ProcessTree::open(pid).end(Duration::ZERO);
+    Ok(())
 }
 
 /// Start the daemon, detached from us.
@@ -968,6 +1002,10 @@ pub fn spawn_background(args: &[&str], log: Option<&Path>) -> io::Result<()> {
         }
     }
     sweep_old_copies(&dir, &copy);
+    // The ConPTY the daemon starts terminals with, beside its copy.
+    if let Err(e) = tern_term::conpty::stage(&exe, &dir) {
+        log::warn!("can't copy the ConPTY for the daemon: {e}");
+    }
     spawn_detached_exe(&copy, args, log)
 }
 
@@ -1018,7 +1056,16 @@ pub fn spawn_detached_exe(exe: &Path, args: &[&str], log: Option<&Path>) -> io::
                 Ok(())
             });
         }
-        cmd.spawn().map(drop)
+        let mut child = cmd.spawn()?;
+        // Our child until it ends (the daemon outlives us, mostly): waited
+        // for, or it stays a zombie for as long as we run.
+        let reaped = std::thread::Builder::new().name("reap".into()).spawn(move || {
+            let _ = child.wait();
+        });
+        if let Err(e) = reaped {
+            log::warn!("can't wait for {}: {e}", exe.display());
+        }
+        Ok(())
     }
     #[cfg(windows)]
     {
@@ -1030,9 +1077,54 @@ pub fn spawn_detached_exe(exe: &Path, args: &[&str], log: Option<&Path>) -> io::
         // would take the daemon with it.
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
         cmd.spawn().map(drop).or_else(|_| {
+            // A job that won't let it out and would end it with us: WMI
+            // starts it outside.
+            if crate::wmi::job_ends_children() {
+                let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
+                for (k, v) in cmd.get_envs() {
+                    env.retain(|(have, _)| !have.eq_ignore_ascii_case(k));
+                    if let Some(v) = v {
+                        env.push((k.to_owned(), v.to_owned()));
+                    }
+                }
+                if let Some(log) = log {
+                    env.push((LOG_ENV.into(), log.into()));
+                }
+                let cwd = std::env::current_dir()?;
+                let pid = crate::wmi::spawn(exe, args, &cwd, &env)?;
+                log::info!("started {} as {pid} through WMI: our job would end it with us", exe.display());
+                return Ok(());
+            }
             cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
             cmd.spawn().map(drop)
         })
+    }
+}
+
+/// The log a process started through WMI writes to: it gets no handles.
+#[cfg(windows)]
+const LOG_ENV: &str = "TERN_LOG_FILE";
+
+/// In a process started through WMI (see [`spawn_detached_exe`]): send its
+/// output to the log it was given. Call first thing in `main`.
+#[cfg(windows)]
+pub fn adopt_log() {
+    use std::os::windows::io::IntoRawHandle;
+
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+    let Some(path) = std::env::var_os(LOG_ENV) else { return };
+    // SAFETY: called before any other thread runs; its programs mustn't see it.
+    unsafe { std::env::remove_var(LOG_ENV) };
+    // SAFETY: plain queries and sets of this process's standard handles.
+    if !unsafe { GetStdHandle(STD_ERROR_HANDLE) }.is_null() {
+        return;
+    }
+    let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
+    let Ok(out) = file.try_clone() else { return };
+    // Rust's stderr looks the handle up at each write, so env_logger finds it.
+    unsafe {
+        SetStdHandle(STD_ERROR_HANDLE, file.into_raw_handle());
+        SetStdHandle(STD_OUTPUT_HANDLE, out.into_raw_handle());
     }
 }
 
@@ -1092,7 +1184,8 @@ fn read_loop(inner: &Arc<Inner>, mut reader: FrameReader) {
             ServerMsg::Reveal { id } => (inner.ui)(UiRequest::Reveal(id)),
             ServerMsg::UiAsk { ask, request } => (inner.ui)(UiRequest::Ask { ask, request }),
             // For observers.
-            ServerMsg::SessionsChanged { .. } | ServerMsg::ChatsChanged { .. } | ServerMsg::Revealed { .. } => {},
+            ServerMsg::SessionsChanged { .. } | ServerMsg::ChatsChanged { .. } | ServerMsg::Revealed { .. } | ServerMsg::Notice { .. } => {
+            },
             // For `services::Services`.
             ServerMsg::ServiceStarted { .. } | ServerMsg::Text { .. } | ServerMsg::UiAnswer { .. } => {},
             ServerMsg::Attached { req, id, token, pid, fd, snapshot } => {
@@ -1179,6 +1272,12 @@ fn read_loop(inner: &Arc<Inner>, mut reader: FrameReader) {
                 let slot = inner.chats.lock().unwrap().get(&id).cloned();
                 if let Some(slot) = slot {
                     (slot.sink)(ChatEvent::Exited(exit));
+                }
+            },
+            ServerMsg::ChatWork { id, cwd, paths } => {
+                let slot = inner.chats.lock().unwrap().get(&id).cloned();
+                if let Some(slot) = slot {
+                    (slot.sink)(ChatEvent::Work { cwd, paths });
                 }
             },
             ServerMsg::Output { id, bytes } => {

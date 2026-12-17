@@ -182,7 +182,7 @@ pub fn stop_all(mux: &Connector) -> std::io::Result<()> {
 pub fn restart(cx: &mut App) {
     let mux = cx.global::<AppServices>().0.mux.clone();
     cx.set_global(Restarted(Instant::now()));
-    // Waits up to a couple of seconds for the daemon to go.
+    // Waits up to ten seconds for the daemon to end its programs and go.
     cx.background_executor()
         .spawn(async move {
             if let Err(e) = stop_all(&mux) {

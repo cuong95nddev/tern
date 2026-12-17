@@ -114,7 +114,7 @@ mod tests {
     use crate::model::Tool;
 
     fn text(s: &str) -> Entry {
-        Entry::Text { text: s.into(), streaming: false }
+        Entry::Text { text: s.into(), streaming: false, at: None }
     }
 
     fn tool(name: &str, input: Value) -> Entry {
@@ -124,7 +124,7 @@ mod tests {
     #[test]
     fn last_text_line_and_the_tool_after_it() {
         let e = vec![
-            Entry::User { text: "fix it".into(), images: vec![] },
+            Entry::User { text: "fix it".into(), images: vec![], at: None, id: None },
             text("Looking at it.\n\nNow let me check **the** `parser`:"),
             tool("Read", serde_json::json!({"file_path": "/p/src/a.rs"})),
             tool("Bash", serde_json::json!({"command": "cargo test", "description": "Run the tests"})),
@@ -136,7 +136,7 @@ mod tests {
 
     #[test]
     fn a_new_message_keeps_the_last_text() {
-        let e = vec![text("Done."), Entry::User { text: "next".into(), images: vec![] }];
+        let e = vec![text("Done."), Entry::User { text: "next".into(), images: vec![], at: None, id: None }];
         assert_eq!(recent(&e, None).text.as_deref(), Some("Done."));
     }
 

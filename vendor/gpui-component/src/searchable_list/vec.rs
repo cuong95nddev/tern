@@ -239,6 +239,10 @@ impl<I: SearchableListItem + 'static> SearchableListDelegate for SearchableVec<S
         use gpui::IntoElement as _;
 
         let (_, group) = self.matched_item(section)?;
+        // A group without a title has no header (no empty row above it).
+        if group.title.is_empty() {
+            return None;
+        }
         Some(group.title.clone().into_any_element())
     }
 

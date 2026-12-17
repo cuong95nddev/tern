@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Agents sidebar — variant A + attention</title>
+<style>
+  :root {
+    --panel: #232323; --hover: #2e2e2e; --sel: #383838;
+    --fg: #ececec; --muted: #8b8b8b; --dim: #6a6a6a; --line: #333;
+    --blue: #5b9cf5; --green: #4fb37a; --amber: #e0a537; --red: #e5534b; --violet: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #151515; color: var(--fg);
+    font: 13px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; }
+  h1 { font-size: 18px; margin: 24px 32px 4px; }
+  p.lead { color: var(--muted); margin: 0 32px 14px; max-width: 1050px; }
+  .controls { margin: 0 32px 18px; display: flex; flex-wrap: wrap; gap: 16px; align-items: center; color: var(--muted); }
+  .controls label { display: flex; gap: 6px; align-items: center; }
+  .controls select { background: #2a2a2a; color: var(--fg); border: 1px solid #3a3a3a; border-radius: 5px; padding: 2px 4px; }
+  .variant { padding: 0 32px 30px; }
+  .variant h2 { font-size: 14px; margin: 0 0 2px; }
+  .variant .why { color: var(--muted); font-size: 12px; margin: 0 0 10px; max-width: 1050px; }
+  .pair { display: flex; gap: 24px; align-items: flex-start; flex-wrap: wrap; }
+  .cap { color: var(--dim); font-size: 11px; margin-bottom: 4px; }
+  .side { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 6px;
+    max-height: 1200px; overflow: auto; }
+  .w-normal { width: var(--w-normal, 300px); } .w-narrow { width: var(--w-narrow, 210px); }
+
+  .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .time { color: var(--dim); font-size: 11.5px; flex: none; font-variant-numeric: tabular-nums;
+    display: flex; gap: 5px; align-items: center; }
+  .branch, .host { color: var(--muted); font-size: 11.5px; white-space: nowrap; min-width: 0;
+    overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; }
+  .branch::before { content: "⑂ "; color: var(--dim); } .host::before { content: "⌂ "; color: var(--dim); }
+  .spin { width: 10px; height: 10px; border: 1.5px solid var(--blue); border-right-color: transparent;
+    border-radius: 50%; animation: s 0.9s linear infinite; flex: none; }
+  @keyframes s { to { transform: rotate(360deg); } }
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+  .st-working { color: var(--blue); } .st-ask { color: var(--amber); } .st-error { color: var(--red); }
+  .st-approve { color: var(--amber); } .st-unread { color: var(--green); } .st-context { color: var(--violet); }
+  .empty { color: var(--dim); font-style: italic; }
+
+  /* icons */
+  .ws { position: relative; display: inline-grid; place-items: center; width: 18px; height: 18px;
+    border-radius: 4px; font-size: 9px; font-weight: 700; flex: none; }
+  .ws.sm { width: 14px; height: 14px; font-size: 7.5px; border-radius: 3px; }
+  .ag { width: 18px; height: 18px; flex: none; display: inline-grid; place-items: center; position: relative; }
+  .ag svg { width: 15px; height: 15px; }
+  .ag.sm svg { width: 12px; height: 12px; } .ag.sm { width: 14px; height: 14px; }
+  .ag .wsmark { position: absolute; right: -5px; bottom: -5px; width: 12px; height: 12px; border-radius: 3px;
+    font-size: 6.5px; font-weight: 800; display: grid; place-items: center; border: 1.5px solid var(--panel); }
+
+  /* session row (variant A) */
+  .row { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 2px 8px;
+    padding: 7px 8px; border-radius: 8px; }
+  .row:hover { background: var(--hover); } .row.sel { background: var(--sel); }
+  .row .title { font-weight: 500; }
+  .row .title.unread::after { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+    background: var(--green); margin-left: 6px; vertical-align: 1px; }
+  .sub { grid-column: 1 / -1; display: flex; gap: 8px; color: var(--muted); font-size: 12px; min-width: 0; }
+  .sub .t { flex: 1; }
+  .meta { grid-column: 1 / -1; display: flex; gap: 8px; min-width: 0; align-items: center; }
+
+  .tag { flex: none; font-size: 10.5px; font-weight: 600; padding: 0 6px; border-radius: 4px; line-height: 16px; white-space: nowrap; }
+  .tag.approve, .tag.ask { background: #4a3a12; color: #f2c94c; }
+  .tag.error { background: #4a1f1d; color: #ff9a94; }
+  .tag.context { background: #33284d; color: #c4b5fd; }
+  .tag.unread { background: #1d3a2a; color: #7ee2a8; }
+  .sub { align-items: center; }
+  .folder { display: inline-flex; gap: 5px; align-items: center; min-width: 0; flex: 0 1 auto; color: var(--muted); font-size: 11.5px; }
+  .ftop { color: var(--muted); font-size: 11.5px; white-space: nowrap; }
+  .ghead { display: flex; align-items: center; gap: 6px; padding: 8px 8px 3px; font-weight: 600; min-width: 0; }
+  .ghead .folder { color: var(--fg); font-size: 12px; }
+  .ghead .n { margin-left: auto; color: var(--dim); font-size: 11px; font-weight: 400; flex: none; }
+  .endlogo { margin-left: auto; flex: none; display: inline-flex; }
+  .time .ag.sm { margin-left: 1px; }
+  /* attention (unused) */
+  .att { margin: 0 0 6px; border-radius: 8px; background: #2a2620; border: 1px solid #3b3326; }
+  .att.calm { background: transparent; border-color: transparent; }
+  .att-h { display: flex; align-items: center; gap: 6px; padding: 7px 8px 4px; font-size: 11.5px;
+    font-weight: 600; color: var(--amber); cursor: pointer; user-select: none; }
+  .att-h .n { background: #4a3a12; color: #f2c94c; border-radius: 8px; padding: 0 6px; font-size: 10.5px; }
+  .att-h .chev { margin-left: auto; color: var(--dim); font-weight: 400; }
+  .att-h .clear { color: var(--dim); font-weight: 400; font-size: 11px; }
+  .att-h .clear:hover { color: var(--fg); }
+  .arow { display: grid; grid-template-columns: 14px minmax(0,1fr) auto; gap: 1px 7px; align-items: center;
+    padding: 5px 8px; border-radius: 6px; }
+  .arow:hover { background: #342e24; }
+  .arow .title { font-size: 12.5px; }
+  .arow .why { grid-column: 2 / 4; font-size: 11.5px; display: flex; gap: 6px; min-width: 0; }
+  .arow .why .t { flex: 1; color: var(--muted); }
+  .arow .why .k { flex: none; font-weight: 600; }
+  .btn { font-size: 11px; padding: 1px 8px; border-radius: 5px; background: #3a3a3a; color: var(--fg);
+    border: 0; flex: none; cursor: pointer; }
+  .btn:hover { background: #4a4a4a; }
+  .btn.primary { background: #5a4a1a; color: #f2c94c; }
+  .more { color: var(--dim); font-size: 11.5px; padding: 3px 8px 7px 29px; cursor: pointer; }
+  .more:hover { color: var(--fg); }
+  .att-calm { color: var(--dim); font-size: 11.5px; padding: 4px 8px 6px; display: flex; gap: 6px; align-items: center; }
+  .divider { height: 1px; background: var(--line); margin: 4px 6px 6px; }
+  .sect { color: var(--dim); font-size: 11px; font-weight: 600; padding: 2px 8px 4px; }
+
+  .notes { padding: 0 32px 40px; color: var(--muted); max-width: 1050px; }
+  .notes b { color: var(--fg); } .notes ul { margin: 6px 0 14px; padding-left: 20px; } .notes li { margin: 3px 0; }
+  code { background: #2a2a2a; padding: 0 4px; border-radius: 3px; }
+</style>
+</head>
+<body>
+<h1>Agents sidebar — A — where the agent logo goes</h1>
+<p class="lead">Variant A (two lines, a meta line only when needed), now showing which agent runs
+each session, and a tag on the row when it needs you (Approve, Needs answer, Error, Context, Done).
+Same edge-case data as before. Hover rows for the full text.</p>
+<div class="controls">
+  <label>Folder name
+    <select id="fm"><option value="meta" selected>F1 · bottom line</option><option value="top">F2 · line 1, before time</option><option value="group">F3 · group header</option></select></label>
+  <label>Normal <input type="range" id="wn" min="240" max="420" value="300"><span id="wnv">300</span>px</label>
+  <label>Narrow <input type="range" id="wr" min="160" max="260" value="210"><span id="wrv">210</span>px</label>
+</div>
+<div id="variants"></div>
+
+<div class="notes">
+  <b>Tags on the row</b> — no separate block; the row itself says it needs you:
+  <ul>
+    <li><span class="tag approve">Approve</span> the agent waits on a permission; line 2 shows the command.</li>
+    <li><span class="tag ask">Needs answer</span> the agent asked a question; line 2 shows the question.</li>
+    <li><span class="tag error">Error</span> the turn ended in an error or the agent died; line 2 shows the error.</li>
+    <li><span class="tag context">Context 92%</span> context near the limit (context guard).</li>
+    <li><span class="tag unread">Done</span> finished a turn you have not looked at; goes away when you open the tab.</li>
+    <li>Working keeps the spinner + blue tool line, no tag (it needs nothing from you).</li>
+  </ul>
+  <b>Rules</b>
+  <ul>
+    <li>The tag sits at the start of line 2 and never shrinks; the preview after it shrinks first. One tag per row: the highest one (Approve &gt; Needs answer &gt; Error &gt; Context &gt; Done).</li>
+    <li>Narrow sidebar: the tag takes its short form (Needs answer → Answer, Context 92% → 92%).</li>
+    <li>Agent logo on every row, even Claude. Unknown agent from <code>agents/*.json</code>: its <code>icon</code>, else its first letter in a circle.</li>
+    <li><b>Folder name</b>: long names middle-truncate (<code>customer-p…legacy</code>); badge color is a hash of the full path, so <code>tern</code> and <code>tern-docs</code> differ.</li>
+    <li>Truncation order: preview → branch/host → folder → title. Never shrinks: icon, tag, status, time.</li>
+  </ul>
+</div>
+
+<script>
+const LOCAL = "VNCPHAMT6L";
+const AG = {
+  claude:   { name: "Claude",   svg: `<svg viewBox="0 0 24 24"><g stroke="#d97757" stroke-width="2.6" stroke-linecap="round">${[0,30,60,90,120,150].map(a=>`<line x1="12" y1="2.5" x2="12" y2="21.5" transform="rotate(${a} 12 12)"/>`).join("")}</g></svg>` },
+  codex:    { name: "Codex",    svg: `<svg viewBox="0 0 24 24"><path d="M12 2.5l8.2 4.75v9.5L12 21.5l-8.2-4.75v-9.5z" fill="none" stroke="#c9d1d9" stroke-width="2"/><path d="M8.5 10l2.5 2-2.5 2M12.5 14.5h3" stroke="#c9d1d9" stroke-width="1.8" fill="none" stroke-linecap="round"/></svg>` },
+  opencode: { name: "OpenCode", svg: `<svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4" fill="none" stroke="#a78bfa" stroke-width="2"/><rect x="8" y="8" width="8" height="8" rx="1" fill="#a78bfa"/></svg>` },
+  gemini:   { name: "Gemini",   svg: `<svg viewBox="0 0 24 24"><path d="M12 2c.6 5.4 4.6 9.4 10 10-5.4.6-9.4 4.6-10 10-.6-5.4-4.6-9.4-10-10 5.4-.6 9.4-4.6 10-10z" fill="#6aa5ff"/></svg>` },
+  myagent:  { name: "my-agent", svg: `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#3a3a3a"/><text x="12" y="16.5" font-size="12" font-weight="700" text-anchor="middle" fill="#ddd" font-family="-apple-system">M</text></svg>` },
+};
+
+const S = [
+  { ws: "talo6-ws", title: "Handoff continuation", preview: "Bạn có muốn mình soạn mô tả PR cho thay đổi này không?", time: "6h", branch: "main", host: LOCAL, agent: "claude", st: "done" },
+  { ws: "talo6-ws", title: "Giá trị unknownAnswer sau 8109", preview: "Ảnh và chi tiết ở bước 6 của \"Luồng trả lời\"", time: "1h", branch: "t6ir-8109-fix", host: LOCAL, agent: "claude", st: "done", unread: true },
+  { ws: "tern", title: "Email trong ô chat", preview: "Rõ, tôi bỏ nút bánh răng cùng thẻ…", tool: "Running: See the local table changes in settings.rs", time: "6m", branch: "main", host: LOCAL, agent: "claude", st: "working" },
+  { ws: "tern", title: "Claude Chat", preview: "", time: "now", branch: "main", host: LOCAL, agent: "claude", st: "idle", sel: true },
+  { ws: "talo6-ws", title: "Migration", preview: "Đã chạy migration xong, 3 bảng được thêm cột", time: "2h", branch: "feature/t6ir-8109-unknown-answer-after-migration-v2", host: LOCAL, agent: "codex", st: "done" },
+  { ws: "customer-portal-backend-monorepo-legacy", title: "Fix flaky login test", preview: "Test chạy 50 lần đều pass", time: "1d", branch: "main", host: LOCAL, agent: "gemini", st: "done" },
+  { ws: "tern-docs", title: "RefactorTemplateEngineSlotResolutionAndFrameBindingForPanels", preview: "Đã tách resolve_slot ra module riêng", time: "3w", branch: "main", host: LOCAL, agent: "claude", st: "done" },
+  { ws: "tern", title: "Sửa lỗi kéo thả panel khi cửa sổ đang ở chế độ toàn màn hình trên màn hình phụ", preview: "", tool: "Running: cargo test -p tern-app panel_drag", time: "12m", branch: "fix/panel-drag-fullscreen-secondary-display", host: LOCAL, agent: "claude", st: "working" },
+  { ws: "talo6-ws", title: "Chọn cách migrate", preview: "Bạn muốn giữ cột cũ hay xoá luôn? Nếu xoá thì cần backup trước khi chạy", time: "4m", branch: "main", host: LOCAL, agent: "claude", st: "ask" },
+  { ws: "tern", title: "Build Windows", preview: "error[E0425]: cannot find value `hwnd` in this scope", time: "20m", branch: "main", host: LOCAL, agent: "codex", st: "error" },
+  { ws: "talo6-ws", title: "Deploy staging", preview: "Đang chờ health check", time: "8m", branch: "main", host: "build-server-ubuntu-22-04-lts", agent: "codex", st: "approve", tool: "Wants to run: kubectl rollout restart deploy/api -n staging" },
+  { ws: "tern", title: "", preview: "", time: "now", branch: "main", host: LOCAL, agent: "opencode", st: "idle" },
+  { ws: "tern", title: "Review PR #412", preview: "Có 2 chỗ cần sửa", time: "3h", worktree: "review-412", host: LOCAL, agent: "myagent", st: "context", ctx: "92%" },
+];
+const ATT = { approve: [0, "Approve", "Approve"], ask: [1, "Needs answer", "Answer"], error: [2, "Error", "Open"], context: [3, "Context", "Handoff"], unread: [4, "Done", "Open"] };
+
+function hash(s) { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) >>> 0; return h; }
+function badge(ws) {
+  const p = ws.split(/[-_ .]+/).filter(Boolean);
+  const txt = (p.length > 1 ? p[0][0] + p[1][0] : ws.slice(0, 2)).toUpperCase(), hue = hash(ws) % 360;
+  return { txt, bg: `hsl(${hue} 35% 26%)`, fg: `hsl(${hue} 80% 78%)` };
+}
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const mid = (s, n) => s.length <= n ? s : s.slice(0, Math.ceil((n - 1) * .45)) + "…" + s.slice(-(n - 1 - Math.ceil((n - 1) * .45)));
+const attKind = s => ATT[s.st] ? s.st : s.unread ? "unread" : null;
+const title = s => s.title ? esc(s.title) : `<span class="empty">Untitled</span>`;
+const tip = s => esc([s.title || "Untitled", s.ws, s.branch || ("worktree " + s.worktree), s.host, AG[s.agent].name].filter(Boolean).join(" · "));
+
+// Leading icon: "agent" = agent logo with workspace mark in its corner; "ws" = workspace badge, logo beside time.
+function lead(s) {
+  return `<span class="ag" title="${esc(AG[s.agent].name)}">${AG[s.agent].svg}</span>`;
+}
+function statusIcon(s) {
+  return s.st === "working" ? `<span class="spin"></span>` : "";
+}
+function wsChip(s, n) {
+  const b = badge(s.ws);
+  return `<span class="folder" title="${esc(s.ws)}"><span class="ws sm" style="background:${b.bg};color:${b.fg}">${b.txt}</span><span class="t">${esc(mid(s.ws, n))}</span></span>`;
+}
+// fm = where the folder name goes: "meta" (line 3, always), "top" (line 1 before time), "group" (headers)
+// ap = where the agent logo goes: "end" (right end of the last line), "folder" (before the folder), "time" (after the time)
+function row(s, fm, narrow, ap) {
+  const n = narrow ? 16 : 26, k = attKind(s);
+  const br = s.worktree ? { txt: mid(s.worktree, n), full: "worktree " + s.worktree } : (s.branch && s.branch !== "main" ? { txt: mid(s.branch, n), full: s.branch } : null);
+  const h = s.host !== LOCAL ? { txt: mid(s.host, n), full: s.host } : null;
+  const working = s.st === "working";
+  const l2 = working && s.tool ? s.tool : s.st === "approve" ? s.tool.replace("Wants to run: ", "") : s.preview;
+  const TAGS = { approve: ["Approve", "Approve"], ask: ["Needs answer", "Answer"], error: ["Error", "Error"], context: ["Context " + s.ctx, s.ctx], unread: ["Done", "Done"] };
+  const tag = k ? `<span class="tag ${k}">${TAGS[k][narrow ? 1 : 0]}</span>` : "";
+  const logo = `<span class="ag sm" title="${esc(AG[s.agent].name)}">${AG[s.agent].svg}</span>`;
+  const folder = fm === "meta" ? wsChip(s, narrow ? 14 : 22) : "";
+  const parts = [ap === "folder" ? logo : "", folder, h ? `<span class="host" title="${esc(h.full)}">${esc(h.txt)}</span>` : "", br ? `<span class="branch" title="${esc(br.full)}">${esc(br.txt)}</span>` : ""].filter(Boolean);
+  // "folder" placement with no folder on the line: the logo alone still leads line 3
+  const hasMeta = parts.length > 0;
+  const endLogo = ap === "end" ? `<span class="endlogo">${logo}</span>` : "";
+  const meta = hasMeta || (ap === "end" && fm === "meta") ? `<div class="meta">${parts.join("")}${endLogo}</div>` : "";
+  const top = fm === "top" ? `<span class="ftop" title="${esc(s.ws)}">${esc(mid(s.ws, narrow ? 8 : 14))}</span>` : "";
+  const subEnd = ap === "end" && !meta ? `<span class="endlogo">${logo}</span>` : "";
+  return `<div class="row ${s.sel ? "sel" : ""}" title="${tip(s)}">
+    <span class="t title">${title(s)}</span>
+    <span class="time ${working ? "st-working" : ""}">${top}${statusIcon(s)}${s.time}${ap === "time" ? logo : ""}</span>
+    <div class="sub">${tag}<span class="t ${working ? "st-working" : k === "error" ? "st-error" : ""}">${l2 ? esc(l2) : `<span class="empty">No messages yet</span>`}</span>${subEnd}</div>${meta}</div>`;
+}
+function side(fm, narrow, ap) {
+  if (fm !== "group") return S.map(s => row(s, fm, narrow, ap)).join("");
+  const g = new Map(); S.forEach(s => { if (!g.has(s.ws)) g.set(s.ws, []); g.get(s.ws).push(s); });
+  return [...g].map(([ws, rows]) => `<div class="ghead" title="${esc(ws)}">${wsChip({ ws }, 40)}<span class="n">${rows.length}</span></div>` + rows.map(s => row(s, fm, narrow, ap)).join("")).join("");
+}
+const V = [
+  ["end", "P1 · Logo at the right end of the last line", "Where the old card had the star. Every line starts at the left edge; the logo reads as a quiet signature, not the first thing you see."],
+  ["folder", "P2 · Logo before the folder on line 3", "Agent and folder read together (\"Claude in talo6-ws\"). All lines start at the left edge; the bottom line starts with two small icons."],
+  ["time", "P3 · Logo after the time on line 1", "The title line ends in time + logo; lines 2 and 3 stay text only. Line 1 loses ~18px for the title."],
+];
+function render() {
+  const fm = document.getElementById("fm").value;
+  document.getElementById("variants").innerHTML = V.map(([ap, h, w]) => `
+    <div class="variant"><h2>${h}</h2><p class="why">${w}</p><div class="pair">
+      <div><div class="cap">normal</div><div class="side w-normal">${side(fm, false, ap)}</div></div>
+      <div><div class="cap">narrow</div><div class="side w-narrow">${side(fm, true, ap)}</div></div>
+    </div></div>`).join("");
+}
+document.addEventListener("change", e => { if (e.target.id === "fm") render(); });
+for (const [id, v, out] of [["wn", "--w-normal", "wnv"], ["wr", "--w-narrow", "wrv"]])
+  document.getElementById(id).addEventListener("input", e => {
+    document.documentElement.style.setProperty(v, e.target.value + "px");
+    document.getElementById(out).textContent = e.target.value;
+  });
+render();
+</script>
+</body>
+</html>

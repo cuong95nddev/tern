@@ -18,14 +18,22 @@
 
 pub mod claude;
 pub mod codex;
+pub mod control;
 mod driver;
 mod model;
 pub mod opencode;
 mod recent;
+pub mod search;
 pub mod sessions;
 pub mod summary;
+pub mod tasks;
+pub mod term_output;
 
 pub use claude::{Launch, new_session_id, read_record, wire};
-pub use driver::{ChatCaps, ChatDriver, ChatFollow, Said, chat_driver, chat_follower, replay};
-pub use model::{Answer, Ask, Elicit, ElicitAnswer, Entry, Field, FieldKind, Model, PermissionMode, Tool, Transcript, TurnEnd, UserImage};
+pub use control::{Control, ControlReply, McpServer, McpStatus, Settings, Usage, UsageLimit};
+pub use driver::{ChatCaps, ChatDriver, ChatFollow, Fork, Said, Start, chat_driver, chat_follower, replay};
+pub use model::{
+    Answer, Ask, Elicit, ElicitAnswer, Entry, FastState, Field, FieldKind, Model, PermissionMode, Tool, Transcript, TurnEnd, UserImage,
+    now_ms,
+};
 pub use recent::{Recent, recent};

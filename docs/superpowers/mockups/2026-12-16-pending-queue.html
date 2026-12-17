@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Pending messages: redesign</title>
+<style>
+  :root {
+    --bg: #212121; --fg: #ececec; --muted: #2f2f2f; --muted-fg: #8f8f8f;
+    --border: #303030; --input-border: #3d3d3d; --accent: #ffffff0d; --accent-2: #ffffff17;
+    --primary: #ffffff; --primary-fg: #0d0d0d; --ring: #3b82f6; --amber: #f5b14c; --green: #4ade80;
+    --line: #ffffff17;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #161616; color: var(--fg); font-size: 13px; }
+  header.page { padding: 20px 28px 8px; display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+  header.page h1 { font-size: 15px; font-weight: 600; margin: 0; }
+  .seg { display: inline-flex; background: var(--muted); border-radius: 8px; padding: 2px; gap: 2px; }
+  .seg button { all: unset; cursor: pointer; padding: 4px 10px; border-radius: 6px; color: var(--muted-fg); font-size: 12px; }
+  .seg button.on { background: var(--accent-2); color: var(--fg); }
+  .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; padding: 12px 28px 40px; }
+  @media (max-width: 1300px) { .grid { grid-template-columns: 1fr; max-width: 720px; } }
+  .variant h2 { font-size: 13px; font-weight: 600; margin: 0 0 2px; }
+  .variant p.about { margin: 0 0 10px; color: var(--muted-fg); font-size: 12px; line-height: 1.5; min-height: 54px; }
+
+  /* The chat tab around each variant */
+  .tab { background: var(--bg); border: 1px solid var(--border); border-radius: 12px; height: 560px;
+         display: flex; flex-direction: column; overflow: hidden; }
+  .timeline { flex: 1; overflow: hidden; padding: 18px 20px 8px; display: flex; flex-direction: column; gap: 14px; justify-content: flex-end; }
+  .user-msg { align-self: flex-end; background: var(--muted); border-radius: 16px; padding: 10px 12px; max-width: 80%; line-height: 1.45; }
+  .reply { color: #ececece6; line-height: 1.55; }
+  .work { display: flex; align-items: center; gap: 8px; color: var(--muted-fg); font-size: 12px; }
+  .spin { width: 12px; height: 12px; border-radius: 50%; border: 1.5px solid #ffffff30; border-top-color: var(--fg); animation: r .9s linear infinite; }
+  @keyframes r { to { transform: rotate(360deg); } }
+  .bottom { padding: 0 14px 14px; }
+  .composer { position: relative; z-index: 2; background: var(--muted); border: 1px solid var(--input-border); border-radius: 18px; padding: 10px 12px 8px; }
+  .composer .ph { color: var(--muted-fg); padding: 2px 2px 14px; }
+  .composer .bar { display: flex; align-items: center; gap: 6px; color: var(--muted-fg); font-size: 12px; }
+  .composer .bar .grow { flex: 1; }
+  .send { width: 28px; height: 28px; border-radius: 50%; background: var(--primary); color: var(--primary-fg); display: grid; place-items: center; }
+  .send.stop { background: var(--fg); }
+  .chip { padding: 3px 8px; border-radius: 999px; background: var(--accent); }
+
+  svg.i { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+  .btn { all: unset; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border-radius: 6px; color: var(--muted-fg); font-size: 12px; }
+  .btn:hover { background: var(--accent-2); color: var(--fg); }
+  .btn.icon { padding: 0; width: 24px; justify-content: center; }
+  .btn.primary { background: var(--primary); color: var(--primary-fg); font-weight: 500; }
+  .btn.primary:hover { background: #e6e6e6; }
+  .kbd { font-size: 11px; color: var(--muted-fg); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
+
+  /* ---------- A: numbered tray ---------- */
+  .a-tray { margin: 0 10px -14px; padding-bottom: 14px; background: #262626; border: 1px solid var(--line); border-bottom: 0; border-radius: 14px 14px 0 0; }
+  .a-head { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 8px 0 12px; }
+  .a-head .title { font-weight: 500; color: var(--fg); }
+  .a-head .sub { color: var(--muted-fg); flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .a-status { display: inline-flex; align-items: center; gap: 6px; }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px #4ade801f; }
+  .dot.paused { background: var(--amber); box-shadow: 0 0 0 3px #f5b14c1f; }
+  .a-list { padding: 0 6px 4px; display: flex; flex-direction: column; gap: 1px; }
+  .a-item { display: flex; align-items: center; gap: 10px; padding: 6px 6px 6px 8px; border-radius: 8px; }
+  .a-item:hover { background: var(--accent); }
+  .num { width: 18px; height: 18px; border-radius: 5px; background: var(--accent-2); color: var(--muted-fg); font-size: 11px; display: grid; place-items: center; flex-shrink: 0; font-variant-numeric: tabular-nums; }
+  .a-item.next .num { background: var(--fg); color: var(--primary-fg); font-weight: 600; }
+  .a-item .txt { flex: 1; min-width: 0; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .a-item .meta { color: var(--muted-fg); font-size: 11px; display: inline-flex; align-items: center; gap: 3px; }
+  .a-item .hover { display: none; gap: 0; }
+  .a-item:hover .hover { display: inline-flex; }
+  .a-item .grip { color: #ffffff40; cursor: grab; display: none; margin-left: -4px; }
+  .a-item:hover .grip { display: inline-flex; }
+  .a-item:hover .num { display: none; }
+
+  /* ---------- B: ghost bubbles in the timeline ---------- */
+  .b-pending { align-self: flex-end; max-width: 80%; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+  .b-label { display: flex; align-items: center; gap: 6px; color: var(--muted-fg); font-size: 11px; }
+  .b-bubble { position: relative; border: 1px dashed #ffffff30; border-radius: 16px; padding: 9px 12px; line-height: 1.45; color: #ececec; background: transparent; }
+  .b-bubble.next { border-style: solid; border-color: #ffffff26; background: #ffffff08; }
+  .b-row { display: flex; align-items: center; gap: 2px; flex-direction: row-reverse; }
+  .b-actions { display: flex; gap: 0; opacity: 0; transition: opacity .12s; }
+  .b-row:hover .b-actions { opacity: 1; }
+  .b-strip { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 6px 0 10px; margin: 0 4px 6px; color: var(--muted-fg); font-size: 12px; }
+  .b-strip .grow { flex: 1; }
+
+  /* ---------- C: one card, the next message large ---------- */
+  .c-card { margin: 0 10px -14px; padding: 10px 10px 22px; background: #262626; border: 1px solid var(--line); border-bottom: 0; border-radius: 14px 14px 0 0; }
+  .c-top { display: flex; align-items: center; gap: 8px; color: var(--muted-fg); font-size: 11.5px; margin-bottom: 6px; padding-left: 2px; }
+  .c-top .grow { flex: 1; }
+  .c-next { display: flex; gap: 10px; align-items: flex-start; padding: 8px 10px; border-radius: 10px; background: var(--accent); }
+  .c-next .txt { flex: 1; min-width: 0; color: var(--fg); line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .c-next .acts { display: flex; gap: 0; margin: -3px -4px 0 0; }
+  .thumbs { display: flex; gap: 4px; margin-top: 6px; }
+  .thumb { width: 26px; height: 26px; border-radius: 5px; background: linear-gradient(135deg, #3b4a5f, #2a2f38); border: 1px solid var(--line); }
+  .c-more { display: flex; flex-direction: column; margin-top: 4px; }
+  .c-more .row { display: flex; align-items: center; gap: 10px; padding: 5px 10px; border-radius: 8px; color: #ecececbf; }
+  .c-more .row:hover { background: var(--accent); color: var(--fg); }
+  .c-more .row .txt { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .c-more .row .hover { display: none; }
+  .c-more .row:hover .hover { display: inline-flex; }
+  .c-more .n { color: var(--muted-fg); font-size: 11px; width: 14px; text-align: right; font-variant-numeric: tabular-nums; }
+
+  /* editing */
+  .edit { padding: 6px 6px 6px 8px; display: flex; flex-direction: column; gap: 6px; }
+  .edit .box { background: var(--bg); border: 1px solid var(--ring); border-radius: 10px; padding: 8px 10px; min-height: 52px; line-height: 1.45; color: var(--fg); outline: none; }
+  .edit .foot { display: flex; align-items: center; gap: 6px; justify-content: flex-end; color: var(--muted-fg); font-size: 11px; }
+  .edit .foot .grow { flex: 1; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<header class="page">
+  <h1>Pending messages: three directions</h1>
+  <div class="seg" id="state">
+    <button data-s="busy" class="on">Agent working</button>
+    <button data-s="paused">Paused (stopped)</button>
+    <button data-s="folded">Folded</button>
+    <button data-s="editing">Editing #2</button>
+    <button data-s="one">One message</button>
+  </div>
+</header>
+
+<svg width="0" height="0" style="position:absolute">
+  <symbol id="pencil" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></symbol>
+  <symbol id="trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
+  <symbol id="steer" viewBox="0 0 24 24"><polyline points="15 10 20 15 15 20"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/></symbol>
+  <symbol id="send" viewBox="0 0 24 24"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></symbol>
+  <symbol id="play" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3"/></symbol>
+  <symbol id="up" viewBox="0 0 24 24"><path d="m18 15-6-6-6 6"/></symbol>
+  <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  <symbol id="grip" viewBox="0 0 24 24"><circle cx="9" cy="6" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="9" cy="18" r="1"/><circle cx="15" cy="6" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="18" r="1"/></symbol>
+  <symbol id="image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/></symbol>
+  <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></symbol>
+  <symbol id="square" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor"/></symbol>
+  <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+</svg>
+
+<div class="grid">
+  <!-- A -->
+  <section class="variant">
+    <h2>A · Numbered tray</h2>
+    <p class="about">The tray behind the box stays, tidied up. Every message has a number for its turn, and the next one is filled in. A dot shows whether the queue is moving (green) or paused (amber). Hovering a row shows a drag handle to reorder, plus Edit and Delete. Steer only appears on the next message.</p>
+    <div class="tab"><div class="timeline" data-tl></div><div class="bottom" id="A"></div></div>
+  </section>
+  <!-- B -->
+  <section class="variant">
+    <h2>B · Pending bubbles in the conversation</h2>
+    <p class="about">Pending messages sit at the end of the conversation as dashed-outline bubbles, where they will land. The bubble that goes next has a solid outline. The message box stays clean, with just a thin line above it to resume or clear the queue. Hovering a bubble shows Steer, Edit and Delete.</p>
+    <div class="tab"><div class="timeline" id="Btl"></div><div class="bottom" id="B"></div></div>
+  </section>
+  <!-- C -->
+  <section class="variant">
+    <h2>C · Next message up front</h2>
+    <p class="about">One card puts the next message first: two lines of text, image thumbnails, and Steer and Edit always visible. The messages after it are small, dim rows underneath. Use this when you mostly care about what goes next.</p>
+    <div class="tab"><div class="timeline" data-tl></div><div class="bottom" id="C"></div></div>
+  </section>
+</div>
+
+<script>
+const ic = (id, cls = 'i') => `<svg class="${cls}"><use href="#${id}"/></svg>`;
+const MSGS = [
+  { t: 'Also run clippy on Windows via cargo xwin before you push, and fix whatever it flags', img: 0 },
+  { t: 'Then make the chat width setting show in the chat header menu too, next to the model picker', img: 2 },
+  { t: 'Write a short handoff when you are done', img: 0 },
+];
+let state = 'busy';
+
+const timeline = () => `
+  <div class="user-msg">Rework the pending messages panel so it reads better while the agent works.</div>
+  <div class="reply">I'll start with the tray template in <code>templates.json</code> and the queue's elements in <code>style.rs</code>, then wire the new buttons in <code>chat_view.rs</code>.</div>
+  ${state === 'paused' ? '<div class="work">Stopped by you · 3 messages waiting</div>' : '<div class="work"><span class="spin"></span>Editing chat_view.rs · 42s</div>'}`;
+
+const composer = () => `
+  <div class="composer">
+    <div class="ph">Ask for follow-up changes…</div>
+    <div class="bar"><span class="btn icon">${ic('plus')}</span><span class="chip">Opus 5.5</span><span class="chip">High</span><span class="grow"></span>
+      ${state === 'paused' ? `<span class="send">${ic('send')}</span>` : `<span class="send stop" style="color:#0d0d0d">${ic('square')}</span>`}</div>
+  </div>`;
+
+const list = () => state === 'one' ? MSGS.slice(0, 1) : MSGS;
+const busy = () => state !== 'paused';
+const editBox = (m) => `
+  <div class="edit">
+    <div class="box" contenteditable="true">${m.t}</div>
+    <div class="foot">${m.img ? `${ic('image')} ${m.img} images` : ''}<span class="grow"></span><span class="kbd">Esc</span><button class="btn">Cancel</button><button class="btn primary">Save <span class="kbd" style="border-color:#0002;color:#0008">↵</span></button></div>
+  </div>`;
+
+function A() {
+  const ms = list();
+  const folded = state === 'folded';
+  const status = busy()
+    ? `<span class="a-status"><span class="dot"></span><span class="title">${ms.length} pending</span></span><span class="sub">· sends after this turn</span>`
+    : `<span class="a-status"><span class="dot paused"></span><span class="title">Paused</span></span><span class="sub">· ${ms.length} waiting</span>`;
+  const right = busy()
+    ? `<button class="btn icon" title="${folded ? 'Show' : 'Hide'}">${ic(folded ? 'up' : 'down')}</button>`
+    : `<button class="btn">${ic('trash')}Clear</button><button class="btn primary">${ic('play')}Resume</button>`;
+  const rows = folded ? '' : `<div class="a-list">${ms.map((m, i) => (state === 'editing' && i === 1) ? editBox(m) : `
+      <div class="a-item ${i === 0 ? 'next' : ''}">
+        <span class="grip">${ic('grip')}</span><span class="num">${i + 1}</span>
+        <span class="txt">${m.t}</span>
+        ${m.img ? `<span class="meta">${ic('image')}${m.img}</span>` : ''}
+        <span class="hover"><button class="btn icon" title="Edit">${ic('pencil')}</button><button class="btn icon" title="Delete">${ic('trash')}</button></span>
+        ${i === 0 ? `<button class="btn" title="${busy() ? 'Send now, while the agent keeps working' : 'Send now'}">${ic(busy() ? 'steer' : 'send')}${busy() ? 'Steer' : 'Send'}</button>` : ''}
+      </div>`).join('')}</div>`;
+  return `<div class="a-tray"><div class="a-head">${status}${right}</div>${rows}</div>${composer()}`;
+}
+
+function B() {
+  const ms = list();
+  const folded = state === 'folded';
+  const bubbles = folded ? `<div class="b-pending"><div class="b-label">${ic('clock')} ${ms.length} pending · <a style="color:var(--fg);cursor:pointer">show</a></div></div>` :
+    `<div class="b-pending"><div class="b-label">${ic('clock')} ${busy() ? 'Pending · sends after this turn' : 'Paused · not sent'}</div>
+    ${ms.map((m, i) => (state === 'editing' && i === 1) ? `<div style="width:100%">${editBox(m)}</div>` : `
+      <div class="b-row"><div class="b-bubble ${i === 0 ? 'next' : ''}">${m.t}${m.img ? `<div class="thumbs">${'<span class="thumb"></span>'.repeat(m.img)}</div>` : ''}</div>
+        <div class="b-actions">${i === 0 ? `<button class="btn icon" title="Steer">${ic(busy() ? 'steer' : 'send')}</button>` : ''}<button class="btn icon">${ic('pencil')}</button><button class="btn icon">${ic('trash')}</button></div></div>`).join('')}</div>`;
+  document.getElementById('Btl').innerHTML = timeline() + bubbles;
+  const strip = busy() ? '' : `<div class="b-strip"><span class="dot paused"></span><span>Paused · ${ms.length} waiting</span><span class="grow"></span><button class="btn">${ic('trash')}Clear</button><button class="btn primary">${ic('play')}Resume</button></div>`;
+  return strip + composer();
+}
+
+function C() {
+  const ms = list();
+  const folded = state === 'folded';
+  const [first, ...rest] = ms;
+  const top = `<div class="c-top">${busy() ? '<span class="dot"></span>Up next · after this turn' : '<span class="dot paused"></span>Paused'}<span class="grow"></span>
+      ${busy() ? '' : `<button class="btn">${ic('trash')}Clear</button><button class="btn primary">${ic('play')}Resume</button>`}
+      ${rest.length && busy() ? `<button class="btn">${folded ? `+${rest.length} more ${ic('up')}` : `${ic('down')}`}</button>` : ''}</div>`;
+  const next = `<div class="c-next"><div style="flex:1;min-width:0"><div class="txt">${first.t}</div>${first.img ? `<div class="thumbs">${'<span class="thumb"></span>'.repeat(first.img)}</div>` : ''}</div>
+      <div class="acts"><button class="btn">${ic(busy() ? 'steer' : 'send')}${busy() ? 'Steer' : 'Send'}</button><button class="btn icon">${ic('pencil')}</button><button class="btn icon">${ic('x')}</button></div></div>`;
+  const more = (folded || !rest.length) ? '' : `<div class="c-more">${rest.map((m, i) => (state === 'editing' && i === 0) ? editBox(m) : `
+      <div class="row"><span class="n">${i + 2}</span><span class="txt">${m.t}</span>${m.img ? `<span style="color:var(--muted-fg);display:inline-flex;gap:3px;font-size:11px">${ic('image')}${m.img}</span>` : ''}
+      <span class="hover"><button class="btn icon">${ic('pencil')}</button><button class="btn icon">${ic('trash')}</button></span></div>`).join('')}</div>`;
+  return `<div class="c-card">${top}${next}${more}</div>${composer()}`;
+}
+
+function draw() {
+  document.querySelectorAll('[data-tl]').forEach(t => t.innerHTML = timeline());
+  document.getElementById('A').innerHTML = A();
+  document.getElementById('B').innerHTML = B();
+  document.getElementById('C').innerHTML = C();
+}
+document.getElementById('state').addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  state = b.dataset.s;
+  document.querySelectorAll('#state button').forEach(x => x.classList.toggle('on', x === b));
+  draw();
+});
+draw();
+</script>
+</body>
+</html>

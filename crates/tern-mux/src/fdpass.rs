@@ -88,6 +88,12 @@ pub fn recv_with_fds(sock: &UnixStream, buf: &mut [u8], fds: &mut VecDeque<Owned
             }
             cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
         }
+        // Fds that didn't fit were closed by the kernel: the ones queued no
+        // longer line up with the frames that name them.
+        if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+            fds.clear();
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "file descriptors were cut off"));
+        }
         Ok(n)
     }
 }

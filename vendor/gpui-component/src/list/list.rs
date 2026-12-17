@@ -450,19 +450,20 @@ where
                 .layout_as_root(available_space, window, cx);
         }
 
-        if let Some(mut el) = self
-            .delegate
-            .render_section_header(0, window, cx)
-            .map(|r| r.into_any_element())
-        {
-            measured_size.section_header_size = el.layout_as_root(available_space, window, cx);
-        }
-        if let Some(mut el) = self
-            .delegate
-            .render_section_footer(0, window, cx)
-            .map(|r| r.into_any_element())
-        {
-            measured_size.section_footer_size = el.layout_as_root(available_space, window, cx);
+        // Each section's own header and footer: a section may have none.
+        for section in 0..sections_count {
+            let header = self.delegate.render_section_header(section, window, cx).map(|r| r.into_any_element());
+            let header = match header {
+                Some(mut el) => el.layout_as_root(available_space, window, cx),
+                None => gpui::Size::default(),
+            };
+            measured_size.section_header_sizes.push(header);
+            let footer = self.delegate.render_section_footer(section, window, cx).map(|r| r.into_any_element());
+            let footer = match footer {
+                Some(mut el) => el.layout_as_root(available_space, window, cx),
+                None => gpui::Size::default(),
+            };
+            measured_size.section_footer_sizes.push(footer);
         }
 
         self.rows_cache

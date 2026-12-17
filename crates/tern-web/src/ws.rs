@@ -1,8 +1,8 @@
 //! Just enough WebSocket (RFC 6455) for one browser page: the handshake,
 //! and frames read and written on separate threads (no extensions).
 
+use crate::conn::Conn;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
 use std::sync::Mutex;
 
 use base64::Engine;
@@ -34,11 +34,11 @@ const OP_PONG: u8 = 0xA;
 
 /// The sending half, shared by the threads that send.
 pub struct Sender {
-    stream: Mutex<TcpStream>,
+    stream: Mutex<Conn>,
 }
 
 impl Sender {
-    pub fn new(stream: TcpStream) -> Self {
+    pub fn new(stream: Conn) -> Self {
         Self { stream: Mutex::new(stream) }
     }
 
@@ -52,7 +52,7 @@ impl Sender {
 
     pub fn close(&self) {
         let _ = self.frame(OP_CLOSE, &[]);
-        let _ = self.stream.lock().unwrap().shutdown(std::net::Shutdown::Both);
+        self.stream.lock().unwrap().shutdown();
     }
 
     fn frame(&self, op: u8, payload: &[u8]) -> io::Result<()> {
@@ -142,7 +142,7 @@ pub fn read_message(r: &mut impl Read, sender: &Sender) -> io::Result<Message> {
 mod tests {
     use super::*;
     use std::io::Cursor;
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
 
     /// A browser's frame: masked.
     fn client_frame(fin: bool, op: u8, payload: &[u8]) -> Vec<u8> {
@@ -164,7 +164,7 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
         let (b, _) = l.accept().unwrap();
-        (Sender::new(a), b)
+        (Sender::new(Conn::Plain(a)), b)
     }
 
     #[test]

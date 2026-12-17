@@ -58,6 +58,8 @@ pub struct GitLog {
     error: Option<String>,
     scroll: UniformListScrollHandle,
     files_scroll: UniformListScrollHandle,
+    /// The repository asked for, until they are found.
+    wanted: Option<PathBuf>,
     focus: FocusHandle,
     _load: Option<Task<()>>,
     _details: Option<Task<()>>,
@@ -100,6 +102,7 @@ impl GitLog {
             error: None,
             scroll: UniformListScrollHandle::new(),
             files_scroll: UniformListScrollHandle::new(),
+            wanted: None,
             focus: cx.focus_handle(),
             _load: None,
             _details: None,
@@ -109,6 +112,7 @@ impl GitLog {
         this
     }
 
+    #[cfg(debug_assertions)]
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -120,9 +124,9 @@ impl GitLog {
         self._load = Some(cx.spawn(async move |this, cx| {
             let repos = cx.background_spawn(async move { tern_fs::git::find_repos(&root) }).await;
             let _ = this.update(cx, |this, cx| {
-                let current = this.repos.get(this.repo).cloned();
-                this.repo = current.and_then(|c| repos.iter().position(|r| *r == c)).unwrap_or(0);
+                let current = this.wanted.take().or_else(|| this.repos.get(this.repo).cloned());
                 this.repos = repos;
+                this.repo = current.map_or(0, |c| this.place_of(&c));
                 this.load(cx);
             });
         }));
@@ -261,6 +265,31 @@ impl GitLog {
         self.selected_file = Some(fi);
         cx.emit(GitLogEvent::PreviewDiff { repo: repo.clone(), hash: d.hash.clone(), file });
         cx.notify();
+    }
+
+    /// Where `repo` is in the list; one not below the folder (a worktree's)
+    /// joins it, when there is one.
+    fn place_of(&mut self, repo: &Path) -> usize {
+        if let Some(at) = self.repos.iter().position(|r| r == repo) {
+            return at;
+        }
+        if !repo.join(".git").exists() {
+            return 0;
+        }
+        self.repos.push(repo.to_owned());
+        self.repos.len() - 1
+    }
+
+    /// Show the log of `repo`.
+    pub fn show_repo(&mut self, repo: &Path, cx: &mut Context<Self>) {
+        if self.repos.is_empty() {
+            self.wanted = Some(repo.to_owned());
+            return;
+        }
+        let at = self.place_of(repo);
+        if at != self.repo {
+            self.set_repo(at, cx);
+        }
     }
 
     fn set_repo(&mut self, repo: usize, cx: &mut Context<Self>) {

@@ -60,13 +60,14 @@ echo "Installed $APP_DIR/Tern.app and $BIN_DIR/tern"
 # Not pgrep: it skips its own ancestors, and the daemon may be one.
 RESTART='
 exe=$1
-# Pids of $exe run as the UI (no arguments or a folder) or as "server".
+# Pids of $exe run as the UI (no arguments or a folder) or as "server"
+# (a daemon that took over from an older one runs with --adopt).
 pids() {
     ps -axo pid=,args= | awk -v exe="$exe" -v kind="$1" "{
         pid = \$1; \$1 = \"\"; sub(/^ /, \"\")
         if (index(\$0, exe) != 1) next
         rest = substr(\$0, length(exe) + 1)
-        if (kind == \"server\" ? rest == \" --server\" : (rest == \"\" || rest ~ /^ [^-]/)) print pid
+        if (kind == \"server\" ? (rest == \" --server\" || rest == \" --server --adopt\") : (rest == \"\" || rest ~ /^ [^-]/)) print pid
     }"
 }
 [ "$2" = check ] && { [ -n "$(pids ui)$(pids server)" ]; exit; }
@@ -75,8 +76,10 @@ if [ -n "$(pids ui)" ]; then
     for _ in $(seq 50); do [ -n "$(pids ui)" ] || break; sleep 0.2; done
     reopen=1
 fi
+# On SIGTERM the daemon ends its programs first (a hangup, then SIGTERM,
+# then SIGKILL): give it the time that takes.
 p=$(pids server); [ -n "$p" ] && kill -TERM $p
-for _ in $(seq 25); do [ -n "$(pids server)" ] || break; sleep 0.2; done
+for _ in $(seq 50); do [ -n "$(pids server)" ] || break; sleep 0.2; done
 p=$(pids server); [ -n "$p" ] && kill -KILL $p
 [ -n "${reopen:-}" ] && open "$2"
 '

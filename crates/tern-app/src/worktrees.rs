@@ -391,9 +391,45 @@ pub fn archive(main: &Path, path: &Path) -> Result<String, String> {
     Err(format!("its archive script ({command}) failed ({}), so it is kept:\n{}", out.status, tail.join("\n")))
 }
 
+/// The worktree of `root`'s project worked in last, but for `root` itself
+/// (T3 Code's "Previous worktree"): its folder and branch.
+pub fn previous(root: &Path) -> Option<(PathBuf, Option<String>)> {
+    let real = |p: &Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+    let here = real(root);
+    let main = worktree::linked(&here).map_or_else(|| here.clone(), |(main, _)| main);
+    root_worktree::below(&main)
+        .into_iter()
+        // Those of the project as a whole, not of one repository in it.
+        .filter(|b| b.repo.is_none() && real(&b.path) != here)
+        .max_by_key(|b| worktree::last_used(&b.path))
+        .map(|b| (b.path, b.branch))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_previous_worktree_is_the_one_used_last() {
+        let d = std::env::temp_dir().join(format!("tern-previous-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let r = dunce::canonicalize(&d).unwrap();
+        let git = |args: &[&str]| {
+            let id = ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"];
+            let out = std::process::Command::new("git").current_dir(&r).args(id).args(args).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        assert_eq!(previous(&r), None);
+        let a = make(&r, Some("a"), None, None).unwrap().path;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let b = make(&r, Some("b"), None, None).unwrap().path;
+        assert_eq!(previous(&r), Some((b.clone(), Some("tern/b".to_owned()))));
+        // From inside it, the other one.
+        assert_eq!(previous(&b).map(|p| p.0), Some(a));
+        std::fs::remove_dir_all(r).unwrap();
+    }
 
     #[test]
     fn picks_a_roots_repositories() {

@@ -14,11 +14,13 @@ use tern_bridge::context::Reading;
 
 use super::rollout;
 use crate::claude::launch;
-use crate::driver::{ChatCaps, ChatDriver, ChatFollow, Said};
-use crate::model::{Answer, Ask, Elicit, ElicitAnswer, Entry, Field, PermissionMode, Tool, Transcript, TurnEnd};
+use crate::driver::{ChatCaps, ChatDriver, ChatFollow, Said, Start};
+use crate::model::{Answer, Ask, Elicit, ElicitAnswer, Entry, Field, Model, PermissionMode, Tool, Transcript, TurnEnd};
 
 /// The id of the request that opens the conversation.
 const OPEN: u64 = 1;
+/// The id of the request for its models.
+const MODELS: &str = "models";
 /// The JSON-RPC error for a method the client doesn't have.
 const NO_METHOD: i64 = -32601;
 /// How many characters of the first message title a notification.
@@ -150,6 +152,45 @@ pub struct CodexDriver {
     /// The tools of other threads' running items, by item id: shown once one
     /// asks for approval, for the user to see what they are allowing.
     others: HashMap<String, Vec<Tool>>,
+    /// What the user picked, said with each turn.
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+/// The models a `model/list` answer names.
+fn models(result: &Value) -> Vec<Model> {
+    let all = result.get("data").and_then(Value::as_array).into_iter().flatten();
+    all.filter(|m| m.get("hidden").and_then(Value::as_bool) != Some(true) && !str_at(m, "/model").is_empty())
+        .map(|m| Model {
+            value: str_at(m, "/model").to_owned(),
+            name: str_at(m, "/displayName").to_owned(),
+            description: str_at(m, "/description").to_owned(),
+            efforts: m
+                .get("supportedReasoningEfforts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|e| str_at(e, "/reasoningEffort").to_owned())
+                .filter(|e| !e.is_empty())
+                .collect(),
+            default_effort: Some(str_at(m, "/defaultReasoningEffort").to_owned()).filter(|e| !e.is_empty()),
+            resolved: str_at(m, "/model").to_owned(),
+            is_default: m.get("isDefault").and_then(Value::as_bool) == Some(true),
+            ..Default::default()
+        })
+        .collect()
+}
+
+/// The lines before any other.
+fn hello_lines() -> Vec<String> {
+    let hello =
+        json!({ "id": 0, "method": "initialize", "params": { "clientInfo": { "name": "tern", "version": env!("CARGO_PKG_VERSION") } } });
+    vec![hello.to_string(), json!({ "method": "initialized" }).to_string()]
+}
+
+/// The question for its models.
+fn models_line() -> String {
+    request(MODELS, "model/list", json!({}))
 }
 
 impl CodexDriver {
@@ -157,8 +198,16 @@ impl CodexDriver {
     fn turn_line(&self, thread: &str, text: &str) -> (String, String) {
         let id = crate::new_session_id();
         let method = if self.turn.is_some() { "turn/steer" } else { "turn/start" };
-        let line = request(&id, method, json!({ "threadId": thread, "input": [{ "type": "text", "text": text }] }));
-        (id, line)
+        let mut params = json!({ "threadId": thread, "input": [{ "type": "text", "text": text }] });
+        if self.turn.is_none() {
+            if let Some(model) = &self.model {
+                params["model"] = json!(model);
+            }
+            if let Some(effort) = &self.effort {
+                params["effort"] = json!(effort);
+            }
+        }
+        (id.clone(), request(&id, method, params))
     }
 
     fn item_started(&mut self, t: &mut Transcript, item: &Value) {
@@ -206,15 +255,15 @@ impl CodexDriver {
             "agentMessage" => {
                 let text = str_at(item, "/text").to_owned();
                 match self.items.remove(id).and_then(|ix| ix.first().copied()).and_then(|i| t.entries.get_mut(i)) {
-                    Some(Entry::Text { text: shown, streaming }) => (*shown, *streaming) = (text, false),
-                    _ => t.entries.push(Entry::Text { text, streaming: false }),
+                    Some(Entry::Text { text: shown, streaming, .. }) => (*shown, *streaming) = (text, false),
+                    _ => t.entries.push(Entry::Text { text, streaming: false, at: Some(crate::now_ms()) }),
                 }
             },
             "userMessage" => {
                 let text = user_text(item);
                 match self.sent.iter().position(|s| *s == text) {
                     Some(i) => drop(self.sent.remove(i)),
-                    None => t.entries.push(Entry::User { text, images: Vec::new() }),
+                    None => t.entries.push(Entry::User { text, images: Vec::new(), at: Some(crate::now_ms()), id: None }),
                 }
             },
             "contextCompaction" => t.entries.push(Entry::Notice { text: "Conversation compacted".into(), error: false }),
@@ -235,7 +284,7 @@ impl CodexDriver {
         match self.items.get(id).and_then(|ix| ix.first()).and_then(|&i| t.entries.get_mut(i)) {
             Some(Entry::Text { text, .. }) => text.push_str(piece),
             _ => {
-                t.entries.push(Entry::Text { text: piece.to_owned(), streaming: true });
+                t.entries.push(Entry::Text { text: piece.to_owned(), streaming: true, at: Some(crate::now_ms()) });
                 self.items.insert(id.to_owned(), vec![t.entries.len() - 1]);
             },
         }
@@ -270,6 +319,13 @@ impl CodexDriver {
             "item/started" => self.item_started(t, &params["item"]),
             "item/completed" => self.item_completed(t, &params["item"]),
             "item/agentMessage/delta" => self.delta(t, params),
+            // What a running command prints, as it prints it.
+            "item/commandExecution/outputDelta" => {
+                let (id, piece) = (str_at(params, "/itemId"), str_at(params, "/delta"));
+                if let Some(Entry::Tool(tool)) = self.items.get(id).and_then(|ix| ix.first()).and_then(|&i| t.entries.get_mut(i)) {
+                    tool.push_output(piece.as_bytes());
+                }
+            },
             "thread/tokenUsage/updated" => t.context = reading(v).or(t.context),
             "serverRequest/resolved" => {
                 let id = params.get("requestId").map(id_text).unwrap_or_default();
@@ -340,6 +396,13 @@ impl CodexDriver {
 
     /// An answer: to a request of ours, or one of the user's, replayed.
     fn response(&mut self, t: &mut Transcript, v: &Value) -> Option<String> {
+        if v.get("id").and_then(Value::as_str) == Some(MODELS) {
+            // A Codex too old to say has none to pick.
+            if let Some(result) = v.get("result") {
+                t.models = models(result);
+            }
+            return None;
+        }
         if let Some(error) = v.get("error") {
             let opening = std::mem::take(&mut self.opening);
             let message = str_at(error, "/message");
@@ -354,6 +417,9 @@ impl CodexDriver {
             if self.thread.as_deref().is_some_and(|old| old != thread) {
                 t.handoff = Some(None);
                 t.context = None;
+            }
+            if let Some(model) = result.get("model").and_then(Value::as_str) {
+                t.model = Some(model.to_owned());
             }
             self.thread = Some(thread.to_owned());
             t.session_id = Some(thread.to_owned());
@@ -381,10 +447,10 @@ impl ChatDriver for CodexDriver {
     }
 
     fn caps(&self) -> ChatCaps {
-        ChatCaps { permission_modes: false, models: false, elicitation: true, images: false, interrupt: true }
+        ChatCaps { permission_modes: false, models: true, elicitation: true, images: false, interrupt: true, steer: true, rewind: false }
     }
 
-    fn command(&self, user_args: &str, _: &str, _: bool, _: Option<&str>, _: Option<PermissionMode>, quote: fn(&str) -> String) -> String {
+    fn command(&self, user_args: &str, _: &Start, quote: fn(&str) -> String) -> String {
         // Its descriptor's command and args: a user file may change them.
         let registry = tern_agent::registry();
         let mut line = registry.get(tern_agent::CODEX).map_or_else(|| tern_agent::CODEX.to_owned(), |d| launch::start(d, quote));
@@ -405,8 +471,9 @@ impl ChatDriver for CodexDriver {
             // It runs in the chat's folder.
             json!({ "id": OPEN, "method": "thread/start", "params": {} }).to_string()
         };
-        let hello = json!({ "id": 0, "method": "initialize", "params": { "clientInfo": { "name": "tern", "version": env!("CARGO_PKG_VERSION") } } });
-        vec![hello.to_string(), json!({ "method": "initialized" }).to_string(), open]
+        let mut lines = hello_lines();
+        lines.extend([open, models_line()]);
+        lines
     }
 
     fn fold_line(&mut self, t: &mut Transcript, line: &str) -> Option<String> {
@@ -446,7 +513,7 @@ impl ChatDriver for CodexDriver {
         let decision = match answer {
             Answer::Allow => "accept",
             Answer::AllowSession => "acceptForSession",
-            Answer::Deny => "decline",
+            Answer::Deny | Answer::DenyWith(_) => "decline",
             Answer::Answered(_) | Answer::Withdrawn => return None,
         };
         Some(json!({ "id": wire_id(&ask.request_id), "result": { "decision": decision } }).to_string())
@@ -473,8 +540,21 @@ impl ChatDriver for CodexDriver {
         None
     }
 
+    fn choose(&mut self, model: Option<&str>, effort: Option<&str>) {
+        (self.model, self.effort) = (model.map(str::to_owned), effort.map(str::to_owned));
+    }
+
+    fn probe(&mut self, quote: fn(&str) -> String) -> Option<(String, Vec<String>)> {
+        let registry = tern_agent::registry();
+        let start = registry.get(tern_agent::CODEX).map_or_else(|| tern_agent::CODEX.to_owned(), |d| launch::start(d, quote));
+        let mut lines = hello_lines();
+        lines.push(models_line());
+        Some((format!("{start} app-server"), lines))
+    }
+
     fn reset(&mut self) {
-        *self = Self::default();
+        // What the user picked outlives the conversation.
+        *self = Self { model: self.model.take(), effort: self.effort.take(), ..Self::default() };
     }
 
     fn load(&mut self, t: &mut Transcript, path: &Path, before: Option<u64>, _: Vec<(u64, Value)>) -> io::Result<()> {
@@ -502,7 +582,10 @@ impl ChatFollow for CodexFollow {
         }
         let Some(method) = v.get("method").and_then(Value::as_str) else {
             if v.get("error").is_some() {
-                out.push(Said::TurnEnded);
+                // The question for its models is no turn.
+                if v.get("id").and_then(Value::as_str) != Some(MODELS) {
+                    out.push(Said::TurnEnded);
+                }
             } else if let Some(thread) = v.pointer("/result/thread/id").and_then(Value::as_str) {
                 self.thread = Some(thread.to_owned());
                 out.push(Said::Session(thread.to_owned()));
@@ -629,6 +712,29 @@ mod tests {
     }
 
     #[test]
+    fn a_picked_model_goes_with_each_turn() {
+        let (mut d, mut t) = fed(1);
+        let answer = json!({"id": MODELS, "result": {"data": [
+            {"model": "gpt-6-luna", "displayName": "GPT-6-Luna", "description": "Fast", "hidden": false, "defaultReasoningEffort": "medium",
+             "supportedReasoningEfforts": [{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}]},
+            {"model": "secret", "displayName": "Secret", "hidden": true}]}});
+        d.fold_line(&mut t, &answer.to_string());
+        assert_eq!(t.models.len(), 1);
+        assert_eq!((t.models[0].efforts.len(), t.models[0].default_effort.as_deref()), (2, Some("medium")));
+        // One too old to say is no failed turn.
+        let entries = t.entries.len();
+        let refused = json!({"id": MODELS, "error": {"code": -32601, "message": "unknown method"}});
+        d.fold_line(&mut t, &refused.to_string());
+        assert_eq!((t.entries.len(), t.models.len()), (entries, 1));
+        let mut out = Vec::new();
+        CodexFollow::default().follow(&refused, &mut out);
+        assert_eq!(out, []);
+        d.choose(Some("gpt-6-luna"), Some("low"));
+        let line: Value = serde_json::from_str(&d.user_line(THREAD, "hi", &[]).1).unwrap();
+        assert_eq!((&line["params"]["model"], &line["params"]["effort"]), (&json!("gpt-6-luna"), &json!("low")));
+    }
+
+    #[test]
     fn a_line_of_another_thread_is_left_out() {
         let (mut d, mut t) = fed(1);
         let turn = json!({"method": "turn/started", "params": {"threadId": "sub", "turn": {"id": "x"}}}).to_string();
@@ -683,7 +789,7 @@ mod tests {
         let texts: Vec<_> = t
             .entries
             .iter()
-            .filter_map(|e| if let Entry::Text { text, streaming } = e { Some((text.as_str(), *streaming)) } else { None })
+            .filter_map(|e| if let Entry::Text { text, streaming, .. } = e { Some((text.as_str(), *streaming)) } else { None })
             .collect();
         assert_eq!(texts.last(), Some(&("Done.", false)));
         assert!(texts.iter().all(|(_, streaming)| !streaming));
@@ -809,6 +915,22 @@ mod tests {
     }
 
     #[test]
+    fn a_running_command_streams_its_output() {
+        let (mut d, mut t) = fed(1);
+        let started = json!({"method": "item/started", "params": {"threadId": THREAD, "item": {"id": "c1", "type": "commandExecution", "command": "/bin/zsh -lc 'cargo build'"}}});
+        d.fold_line(&mut t, &started.to_string());
+        for piece in ["\u{1b}[32mCompiling\u{1b}[0m a\n", "Compiling b\n"] {
+            let delta =
+                json!({"method": "item/commandExecution/outputDelta", "params": {"threadId": THREAD, "itemId": "c1", "delta": piece}});
+            d.fold_line(&mut t, &delta.to_string());
+        }
+        let tool = tools(&t).into_iter().find(|t| t.id == "c1").unwrap();
+        assert_eq!(String::from_utf8_lossy(&tool.stream), "\u{1b}[32mCompiling\u{1b}[0m a\nCompiling b\n");
+        assert_eq!(tool.streamed, tool.stream.len() as u64);
+        assert!(!tool.done());
+    }
+
+    #[test]
     fn a_request_of_another_thread_is_still_asked() {
         let (mut d, mut t) = fed(1);
         let line = json!({"id": 9, "method": "item/commandExecution/requestApproval",
@@ -876,7 +998,7 @@ mod tests {
         let (mut d, mut t) = (CodexDriver::default(), Transcript::default());
         let text = "Run ls. Then create b.txt containing hi with apply_patch. Then say Done.";
         d.user_line(THREAD, text, &[]);
-        t.push_user(text, Vec::new());
+        t.push_user(text, Vec::new(), None);
         for line in server_lines(1) {
             d.fold_line(&mut t, &line);
         }

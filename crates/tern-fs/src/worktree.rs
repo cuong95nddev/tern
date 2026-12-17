@@ -124,9 +124,30 @@ pub fn branch_of(root: &Path) -> Option<String> {
     head.trim().strip_prefix("ref: refs/heads/").map(str::to_owned)
 }
 
+/// The default branch of the repository checkout `root` is of: the one
+/// `origin/HEAD` names, else `main` or `master`, whichever it has (git's
+/// own defaults), read from its refs without running git. None when it
+/// has neither.
+pub fn default_branch(root: &Path) -> Option<String> {
+    let (_, common) = git_dirs(root)?;
+    if let Ok(head) = std::fs::read_to_string(common.join("refs/remotes/origin/HEAD"))
+        && let Some(b) = head.trim().strip_prefix("ref: refs/remotes/origin/")
+    {
+        return Some(b.to_owned());
+    }
+    let packed = std::fs::read_to_string(common.join("packed-refs")).unwrap_or_default();
+    ["main", "master"]
+        .into_iter()
+        .find(|b| {
+            let name = format!("refs/heads/{b}");
+            common.join(&name).is_file() || packed.lines().any(|l| l.split_once(' ').is_some_and(|(_, r)| r == name))
+        })
+        .map(str::to_owned)
+}
+
 /// Git, run in `dir` for a command the user (or an agent for them) asked
 /// for: no prompt for a password ever waits on a terminal nobody sees.
-fn git(dir: &Path) -> Command {
+pub(crate) fn git(dir: &Path) -> Command {
     let mut c = Command::new("git");
     c.current_dir(dir).env("GIT_TERMINAL_PROMPT", "0");
     #[cfg(windows)]
@@ -291,6 +312,28 @@ pub fn merged(repo: &Path, name: &str) -> bool {
     git(repo).args(["merge-base", "--is-ancestor", &format!("refs/heads/{name}"), "HEAD"]).status().is_ok_and(|s| s.success())
 }
 
+/// How many commits checkout `path` has that no remote has: what removing
+/// it, and its branch, would lose but for the commits merged elsewhere. 0
+/// when git can't tell.
+pub fn unpushed(path: &Path) -> usize {
+    run({
+        let mut c = git(path);
+        c.args(["rev-list", "--count", "HEAD", "--not", "--remotes"]);
+        c
+    })
+    .ok()
+    .and_then(|out| out.trim().parse().ok())
+    .unwrap_or(0)
+}
+
+/// When checkout `path` was last worked in, as near as git tells: when its
+/// index last changed (a commit, a checkout, a stage), else when its folder
+/// did.
+pub fn last_used(path: &Path) -> Option<std::time::SystemTime> {
+    let index = git_dirs(path).map(|(own, _)| own.join("index"));
+    index.and_then(|i| std::fs::metadata(i).ok()).or_else(|| std::fs::metadata(path).ok()).and_then(|m| m.modified().ok())
+}
+
 /// Forget the worktrees whose folders are gone (`git worktree prune`).
 pub fn prune(repo: &Path) -> Result<(), String> {
     run({
@@ -400,6 +443,27 @@ mod tests {
         git_ok(r, &["add", "."]);
         git_ok(r, &["commit", "-q", "-m", "one"]);
         d
+    }
+
+    #[test]
+    fn the_default_branch_is_origins_head_else_main_or_master() {
+        let d = repo();
+        let r = d.path();
+        assert_eq!(default_branch(r).as_deref(), Some("main"));
+        git_ok(r, &["branch", "-m", "main", "trunk"]);
+        assert_eq!(default_branch(r), None);
+        git_ok(r, &["update-ref", "refs/remotes/origin/trunk", "HEAD"]);
+        git_ok(r, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk"]);
+        assert_eq!(default_branch(r).as_deref(), Some("trunk"));
+        // A linked worktree asks its repository.
+        let wt = r.join(".worktrees/x");
+        create(r, &wt, "tern/x", None).unwrap();
+        assert_eq!(default_branch(&wt).as_deref(), Some("trunk"));
+        // A packed `master` counts as well.
+        let d = repo();
+        git_ok(d.path(), &["branch", "-m", "main", "master"]);
+        git_ok(d.path(), &["pack-refs", "--all"]);
+        assert_eq!(default_branch(d.path()).as_deref(), Some("master"));
     }
 
     #[test]

@@ -40,6 +40,17 @@ pub struct Applied {
 /// More changes than this in one folder and it is read again instead.
 const MAX_ONE_BY_ONE: usize = 256;
 
+/// What a search shows of the tree ([`filter`]): the matching entries and the
+/// folders down to them, open.
+#[derive(Debug, Default)]
+pub struct Filter {
+    query: String,
+    /// The folders with matches under them, each with the entries to show.
+    children: HashMap<PathBuf, Vec<Entry>>,
+    /// The open folders, apart from the tree's own.
+    expanded: HashSet<PathBuf>,
+}
+
 #[derive(Debug)]
 pub struct FileTree {
     root: PathBuf,
@@ -52,6 +63,7 @@ pub struct FileTree {
     /// Folders being read elsewhere, each with whether a change in it came
     /// in meanwhile (which the listing may have missed).
     loading: HashMap<PathBuf, bool>,
+    filter: Option<Filter>,
 }
 
 impl FileTree {
@@ -75,6 +87,7 @@ impl FileTree {
             rows: vec![],
             widest: 0,
             loading: HashMap::new(),
+            filter: None,
         }
     }
 
@@ -97,12 +110,45 @@ impl FileTree {
     }
 
     pub fn is_expanded(&self, path: &Path) -> bool {
-        self.expanded.contains(path)
+        self.open().contains(path)
+    }
+
+    pub fn is_filtered(&self) -> bool {
+        self.filter.is_some()
+    }
+
+    /// Show only what `filter` holds, or everything again. Folders opened and
+    /// closed while filtered are the filter's: the tree's own come back with
+    /// it gone, and a new filter for the same query keeps them.
+    pub fn set_filter(&mut self, mut filter: Option<Filter>) {
+        if let (Some(new), Some(old)) = (&mut filter, &self.filter)
+            && new.query == old.query
+        {
+            new.expanded.retain(|d| !old.children.contains_key(d) || old.expanded.contains(d));
+            new.expanded.extend(old.expanded.iter().filter(|d| !old.children.contains_key(*d)).cloned());
+        }
+        self.filter = filter;
+        self.rebuild_rows();
+    }
+
+    /// The folders open in the rows: the filter's while there is one.
+    fn open(&self) -> &HashSet<PathBuf> {
+        self.filter.as_ref().map_or(&self.expanded, |f| &f.expanded)
+    }
+
+    fn open_mut(&mut self) -> &mut HashSet<PathBuf> {
+        self.filter.as_mut().map_or(&mut self.expanded, |f| &mut f.expanded)
+    }
+
+    /// What the rows show in `dir`: its matches, or all of it if none is
+    /// under it (a folder that matched by its own name).
+    fn listing(&self, dir: &Path) -> Option<&Vec<Entry>> {
+        self.filter.as_ref().and_then(|f| f.children.get(dir)).or_else(|| self.children.get(dir))
     }
 
     /// `dir`, if it is a folder not read yet: what [`FileTree::expand`] reads.
     pub fn unread(&self, dir: &Path) -> Vec<PathBuf> {
-        if self.children.contains_key(dir) || !dir.is_dir() { vec![] } else { vec![dir.to_path_buf()] }
+        if self.listing(dir).is_some() || !dir.is_dir() { vec![] } else { vec![dir.to_path_buf()] }
     }
 
     /// The folders, the root down to `path`'s parent, not read yet: what
@@ -147,7 +193,7 @@ impl FileTree {
     }
 
     pub fn toggle(&mut self, path: &Path) {
-        if self.expanded.contains(path) {
+        if self.is_expanded(path) {
             self.collapse(path);
         } else {
             self.expand(path);
@@ -158,20 +204,21 @@ impl FileTree {
         if !path.is_dir() {
             return;
         }
-        if !self.children.contains_key(path) {
+        if self.listing(path).is_none() {
             self.load_dir(path);
         }
-        self.expanded.insert(path.to_path_buf());
+        self.open_mut().insert(path.to_path_buf());
         self.rebuild_rows();
     }
 
     pub fn collapse(&mut self, path: &Path) {
-        if path != self.root && self.expanded.remove(path) {
+        if path != self.root && self.open_mut().remove(path) {
             self.rebuild_rows();
         }
     }
 
-    /// Expand every ancestor of `path` so it becomes visible; returns its row index.
+    /// Expand every ancestor of `path` so it becomes visible; returns its row
+    /// index. A filter isn't touched: `None` when it leaves `path` out.
     pub fn reveal(&mut self, path: &Path) -> Option<usize> {
         for dir in self.unread_above(path) {
             self.load_dir(&dir);
@@ -232,7 +279,7 @@ impl FileTree {
 
     /// Fold every folder back to the root's children.
     pub fn collapse_all(&mut self) {
-        self.expanded = HashSet::from([self.root.clone()]);
+        *self.open_mut() = HashSet::from([self.root.clone()]);
         self.rebuild_rows();
     }
 
@@ -302,15 +349,71 @@ impl FileTree {
     }
 
     fn push_children(&self, dir: &Path, depth: usize, rows: &mut Vec<Row>) {
-        let Some(children) = self.children.get(dir) else { return };
+        let Some(children) = self.listing(dir) else { return };
         for e in children {
-            let expanded = e.is_dir && self.expanded.contains(&*e.path);
+            let expanded = e.is_dir && self.is_expanded(&e.path);
             rows.push(Row { entry: e.clone(), depth, expanded });
             if expanded {
                 self.push_children(&e.path, depth + 1, rows);
             }
         }
     }
+}
+
+/// The `files` (relative to `root`) and folders above them whose name has
+/// `query` in it, case ignored; with a `/` in it, the files whose path has.
+pub fn filter(root: &Path, files: &[PathBuf], query: &str) -> Filter {
+    let query = query.trim().to_lowercase().replace('\\', "/");
+    let by_path = query.contains('/');
+    let name_of = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let hit = |p: &Path| name_of(p).to_lowercase().contains(&query);
+    let abs = |p: &Path| if p.as_os_str().is_empty() { root.to_path_buf() } else { root.join(p) };
+
+    let mut children: HashMap<&Path, Vec<Entry>> = HashMap::from([(Path::new(""), vec![])]);
+    let mut shown: HashSet<&Path> = HashSet::new();
+    // Show an entry, and the folders down to it.
+    let mut show = |path, is_dir| {
+        let mut at: (&Path, bool) = (path, is_dir);
+        while let Some(parent) = at.0.parent()
+            && shown.insert(at.0)
+        {
+            children.entry(parent).or_default().push(Entry { path: abs(at.0).into(), name: name_of(at.0).into(), is_dir: at.1 });
+            at = (parent, true);
+        }
+    };
+    let mut seen: HashSet<&Path> = HashSet::new();
+    for f in files {
+        if by_path {
+            if format!("/{}", f.to_string_lossy().replace('\\', "/")).to_lowercase().contains(&query) {
+                show(f, false);
+            }
+            continue;
+        }
+        if hit(f) {
+            show(f, false);
+        }
+        // Each folder once: those above one seen were too.
+        for dir in f.ancestors().skip(1).take_while(|d| !d.as_os_str().is_empty()) {
+            if !seen.insert(dir) {
+                break;
+            }
+            if hit(dir) {
+                show(dir, true);
+            }
+        }
+    }
+    let children: HashMap<PathBuf, Vec<Entry>> = children
+        .into_iter()
+        .map(|(dir, mut entries)| {
+            sort(&mut entries);
+            (abs(dir), entries)
+        })
+        .collect();
+    Filter { query, expanded: children.keys().cloned().collect(), children }
+}
+
+fn sort(entries: &mut [Entry]) {
+    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase(), e.name.clone()));
 }
 
 /// Display order: folders first, then by name ignoring case.
@@ -340,7 +443,7 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> Vec<Entry> {
             (!rules.ignored(&path, is_dir)).then(|| Entry { name: name.to_string_lossy().into(), path: path.into(), is_dir })
         })
         .collect();
-    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase(), e.name.clone()));
+    sort(&mut entries);
     entries
 }
 
@@ -450,6 +553,52 @@ mod tests {
         let idx = t.reveal(&d.path().join("src/nested/x.rs")).unwrap();
         assert_eq!(&*t.rows()[idx].entry.name, "x.rs");
         assert_eq!(t.rows()[idx].depth, 2);
+    }
+
+    fn search(t: &FileTree, query: &str) -> Filter {
+        let files = crate::search::files(t.root(), usize::MAX, &std::sync::atomic::AtomicBool::new(false));
+        filter(t.root(), &files, query)
+    }
+
+    #[test]
+    fn a_filter_shows_matches_under_their_folders() {
+        let d = fixture();
+        let mut t = FileTree::new(d.path());
+        let mut shows = |query: &str| {
+            let f = search(&t, query);
+            t.set_filter(Some(f));
+            names(&t)
+        };
+        // Folders never opened are searched, ignored files are not.
+        assert_eq!(shows("X.R"), ["src", "  nested", "    x.rs"]);
+        assert_eq!(shows(".rs"), ["src", "  nested", "    x.rs", "  main.rs"]);
+        assert_eq!(shows("debug"), Vec::<String>::new());
+        // With a slash, the path is matched.
+        assert_eq!(shows("src/m"), ["src", "  main.rs"]);
+        assert_eq!(shows("/read"), ["README.md"]);
+        t.set_filter(None);
+        assert_eq!(names(&t), ["src", ".gitignore", "b.txt", "README.md"]);
+    }
+
+    #[test]
+    fn a_folder_found_by_name_opens_to_all_it_has() {
+        let d = fixture();
+        let mut t = FileTree::new(d.path());
+        t.set_filter(Some(search(&t, "nest")));
+        assert_eq!(names(&t), ["src", "  nested"]);
+        let nested = d.path().join("src/nested");
+        assert_eq!(t.unread(&nested), vec![nested.clone()]);
+        t.expand(&nested);
+        assert_eq!(names(&t), ["src", "  nested", "    x.rs"]);
+        // Searched again after a change on disk, it stays open.
+        t.set_filter(Some(search(&t, "nest")));
+        assert_eq!(names(&t), ["src", "  nested", "    x.rs"]);
+        t.collapse(&d.path().join("src"));
+        t.set_filter(Some(search(&t, "nest")));
+        assert_eq!(names(&t), ["src"]);
+        // None of it is left in the tree without the filter.
+        t.set_filter(None);
+        assert_eq!(names(&t), ["src", ".gitignore", "b.txt", "README.md"]);
     }
 
     #[test]

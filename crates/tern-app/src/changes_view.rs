@@ -1,9 +1,8 @@
 //! Right pane: git changes of every repository under the opened folder
 //! (the enclosing repo plus nested repos), grouped per repo. Clicking a file
-//! previews its diff in a popup. Under the list, the commit box commits the
+//! shows its diff in the preview tab, a double click keeps that tab. Under the list, the commit box commits the
 //! checked files (as IntelliJ does: changed files start checked, new ones
-//! not), each repo's in that repo. The expand button opens the same list
-//! and commit box beside the selected file's diff ([`crate::changes_review`]).
+//! not), each repo's in that repo.
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -31,21 +30,40 @@ const MAX_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub enum ChangesEvent {
-    PreviewDiff(PathBuf, GitStatus),
+    /// Show a file's diff in a center tab; `pin` (a double click) keeps it.
+    OpenDiff { path: PathBuf, pin: bool },
     /// New status available; payload is the explorer's path → status map.
     Updated(HashMap<PathBuf, GitStatus>),
     /// The header's close button: hide the panel.
     Hide,
     /// The header's log button: open the Git Log.
     OpenLog,
-    /// The header's expand button: review the changes in a full-window dialog.
-    Review,
 }
 
 #[derive(Clone, Copy)]
 enum RowKind {
     Repo(usize),
     File(usize, usize),
+}
+
+/// What changed in a workspace's repos, in sum (the Workspace Status widget).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChangeSummary {
+    pub repos: usize,
+    /// Changed files, those past the listing limit included.
+    pub files: usize,
+    pub added: u64,
+    pub removed: u64,
+}
+
+/// `repos` in sum.
+pub fn summarize(repos: &[RepoChanges]) -> ChangeSummary {
+    repos.iter().fold(ChangeSummary { repos: repos.len(), ..Default::default() }, |s, r| ChangeSummary {
+        files: s.files + r.files.len() + r.left_out,
+        added: s.added + r.added,
+        removed: s.removed + r.removed,
+        ..s
+    })
 }
 
 pub struct ChangesView {
@@ -80,9 +98,8 @@ pub struct ChangesView {
     committing: bool,
     /// The last commit's summary, or why it failed.
     commit_result: Option<Result<String, String>>,
-    /// The review dialog shows the list and the commit box: the panel leaves
-    /// the message field out, one field is drawn in one place.
-    reviewing: bool,
+    /// A worktree's changes (not its workspace folder's): its name, in the title.
+    worktree: Option<SharedString>,
     _timer: Option<Task<()>>,
     _task: Option<Task<()>>,
     _commit: Option<Task<()>>,
@@ -197,11 +214,19 @@ impl ChangesView {
             amend: false,
             committing: false,
             commit_result: None,
-            reviewing: false,
+            worktree: None,
             _timer: None,
             _task: None,
             _commit: None,
             _message_sub: message_sub,
+        }
+    }
+
+    /// Show it as worktree `name`'s changes (None: a folder's).
+    pub fn set_worktree(&mut self, name: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.worktree != name {
+            self.worktree = name;
+            cx.notify();
         }
     }
 
@@ -483,52 +508,50 @@ impl ChangesView {
         }));
     }
 
-    pub fn set_reviewing(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.reviewing = on;
-        cx.notify();
-    }
-
     pub fn message(&self) -> &Entity<TextareaState> {
         &self.message
     }
 
-    pub fn refreshing(&self) -> bool {
-        self.refreshing
+    /// The repositories, as last read.
+    pub fn repos(&self) -> &[RepoChanges] {
+        &self.repos
     }
 
-    pub fn row_count(&self) -> usize {
-        self.rows.len()
-    }
-
-    /// The selected file, while it is still listed.
-    pub fn selected(&self) -> Option<&Path> {
-        self.selected.as_deref().filter(|s| self.repos.iter().any(|r| r.files.iter().any(|(p, _)| p == s)))
-    }
-
-    /// Select the file `delta` file rows from the selected one (the first
-    /// file when none is), and return its row.
-    pub fn step(&mut self, delta: isize, cx: &mut Context<Self>) -> Option<usize> {
-        let files: Vec<usize> = (0..self.rows.len()).filter(|&ix| matches!(self.rows[ix], RowKind::File(..))).collect();
-        let at = self.selected().and_then(|s| files.iter().position(|&ix| self.row_path(ix) == Some(s)));
-        let next = match at {
-            Some(at) => at.saturating_add_signed(delta).min(files.len().checked_sub(1)?),
-            None => 0,
-        };
-        let ix = *files.get(next)?;
-        self.selected = self.row_path(ix).map(Path::to_path_buf);
-        cx.notify();
-        Some(ix)
-    }
-
-    fn row_path(&self, ix: usize) -> Option<&Path> {
-        match self.rows.get(ix)? {
-            RowKind::File(ri, fi) => Some(&self.repos[*ri].files[*fi].0),
-            RowKind::Repo(_) => None,
+    /// Bring the files of the repository at `root` in sight.
+    pub fn show_repo(&mut self, root: &Path, cx: &mut Context<Self>) {
+        if self.collapsed.remove(root) {
+            self.rebuild_rows();
         }
+        let at = self.rows.iter().position(|r| matches!(r, RowKind::Repo(ri) if self.repos[*ri].root == root));
+        if let Some(at) = at {
+            self.scroll.scroll_to_item(at, ScrollStrategy::Top);
+        }
+        cx.notify();
+    }
+
+    /// Check the changed files of the repository at `root` alone, its new
+    /// ones too when nothing else changed there.
+    pub fn check_only(&mut self, root: &Path, cx: &mut Context<Self>) {
+        for r in self.repos.clone() {
+            let here = r.root == root;
+            let all_new = r.files.iter().all(|(_, st)| *st == GitStatus::Untracked);
+            for (p, st) in &r.files {
+                if !here || *st != GitStatus::Untracked || all_new {
+                    self.set_checked(p, *st, here);
+                }
+            }
+        }
+        self.recount();
+        self.show_repo(root, cx);
+    }
+
+    /// What changed, in sum.
+    pub fn summary(&self) -> ChangeSummary {
+        summarize(&self.repos)
     }
 
     /// The commit box's values (`changes.commit`), in `scope`.
-    pub fn commit_scope(&self, scope: template::Scope, cx: &App) -> template::Scope {
+    fn commit_scope(&self, scope: template::Scope, cx: &App) -> template::Scope {
         let checked: usize = self.on.iter().sum();
         let count_text = match (checked, self.amend) {
             (0, true) => "Message only".to_owned(),
@@ -551,9 +574,9 @@ impl ChangesView {
             .var("error", error)
     }
 
-    /// A row clicked: a repo folds; a file is selected, and outside the
-    /// review its diff previews in a popup.
-    fn click(&mut self, ix: usize, review: bool, cx: &mut Context<Self>) {
+    /// A row clicked: a repo folds; a file is selected and its diff shown,
+    /// in a tab that stays when double-clicked.
+    fn click(&mut self, ix: usize, pin: bool, cx: &mut Context<Self>) {
         match self.rows.get(ix).copied() {
             Some(RowKind::Repo(ri)) => {
                 let root = self.repos[ri].root.clone();
@@ -563,23 +586,16 @@ impl ChangesView {
                 self.rebuild_rows();
             },
             Some(RowKind::File(ri, fi)) => {
-                let (path, status) = self.repos[ri].files[fi].clone();
+                let path = self.repos[ri].files[fi].0.clone();
                 self.selected = Some(path.clone());
-                if !review {
-                    cx.emit(ChangesEvent::PreviewDiff(path, status));
-                }
+                cx.emit(ChangesEvent::OpenDiff { path, pin });
             },
             None => {},
         }
         cx.notify();
     }
 
-    fn render_rows(&mut self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        self.rows_for(range, false, window, cx)
-    }
-
-    /// The rows in `range`; in the `review` dialog a file click selects it.
-    pub fn rows_for(&mut self, range: Range<usize>, review: bool, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_rows(&mut self, range: Range<usize>, _: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = cx.theme();
         range
             .filter_map(|ix| {
@@ -635,9 +651,10 @@ impl ChangesView {
                     name,
                     scope,
                     &mut |name, _, f| match (name, f) {
-                        ("row", Framed::Box(d)) => {
-                            d.id(ix).on_click(cx.listener(move |this, _, _, cx| this.click(ix, review, cx))).into_any_element()
-                        },
+                        ("row", Framed::Box(d)) => d
+                            .id(ix)
+                            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| this.click(ix, ev.click_count() > 1, cx)))
+                            .into_any_element(),
                         ("check", Framed::Button(b)) => {
                             let row = self.rows.get(ix).copied();
                             b.on_click(cx.listener(move |this, _, _, cx| {
@@ -680,10 +697,14 @@ impl Render for ChangesView {
             .var("refreshing", self.refreshing)
             .var("hide_key", crate::platform::shortcut("⌘⇧G"));
         let me = cx.entity().downgrade();
+        let title: SharedString = match &self.worktree {
+            Some(name) => format!("Changes · {name}").into(),
+            None => "Changes".into(),
+        };
         let header = crate::dock::panel_header(
             "changes",
             "changes.header",
-            "Changes",
+            title,
             Some(total),
             buttons,
             &mut |name, _, f| match (name, f) {
@@ -692,9 +713,6 @@ impl Render for ChangesView {
                 },
                 ("refresh", Framed::Button(b)) => {
                     b.on_click(on_event(&me, |this, _: &ClickEvent, _, cx| this.refresh(true, cx))).into_any_element()
-                },
-                ("review", Framed::Button(b)) => {
-                    b.on_click(on_event(&me, |_, _: &ClickEvent, _, cx| cx.emit(ChangesEvent::Review))).into_any_element()
                 },
                 ("hide", Framed::Button(b)) => {
                     b.on_click(on_event(&me, |_, _: &ClickEvent, _, cx| cx.emit(ChangesEvent::Hide))).into_any_element()
@@ -707,10 +725,8 @@ impl Render for ChangesView {
             .commit_scope(template::Scope::new("changes"), cx)
             .var("empty", self.repos.is_empty())
             .var("refreshing", self.refreshing)
-            .slot("header", header);
-        if !self.reviewing {
-            scope = scope.slot("input", Textarea::new(&self.message).small());
-        }
+            .slot("header", header)
+            .slot("input", Textarea::new(&self.message).small());
         if !self.repos.is_empty() {
             let list = uniform_list("changes", self.rows.len(), cx.processor(Self::render_rows)).track_scroll(&self.scroll).flex_1();
             scope = scope.slot("list", style::el("changes.list", cx).apply(list));
@@ -742,7 +758,22 @@ mod tests {
     use tern_fs::GitStatus;
     use tern_fs::git::RepoChanges;
 
-    use super::{Dirty, MAX_WAIT, QUIET, merge};
+    use super::{ChangeSummary, Dirty, MAX_WAIT, QUIET, merge, summarize};
+
+    #[test]
+    fn summary_adds_up_the_repos() {
+        let rc = |root: &str, n: usize, left_out: usize, added: u64, removed: u64| RepoChanges {
+            root: root.into(),
+            files: vec![(PathBuf::from("f"), GitStatus::Modified); n],
+            left_out,
+            added,
+            removed,
+            ..Default::default()
+        };
+        let repos = [rc("/r", 2, 3, 5, 1), rc("/r/a", 1, 0, 2, 0)];
+        assert_eq!(summarize(&repos), ChangeSummary { repos: 2, files: 6, added: 7, removed: 1 });
+        assert_eq!(summarize(&[]), ChangeSummary::default());
+    }
 
     #[test]
     fn plans_only_the_repos_that_changed() {

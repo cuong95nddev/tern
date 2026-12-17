@@ -1,0 +1,464 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Chat prompt cards — trust, approval, question</title>
+<style>
+  :root {
+    --bg: #212121; --fg: #ececec; --muted: #8f8f8f; --border: #303030; --input-border: #3d3d3d;
+    --primary: #ffffff; --primary-fg: #0d0d0d; --primary-hover: #e6e6e6;
+    --accent: rgba(255,255,255,.05); --secondary: #2f2f2f;
+    --success: #40c977; --warning: #e5a54b; --danger: #ff6b6b; --ring: #3b82f6;
+    --f4: rgba(236,236,236,.04); --f5: rgba(236,236,236,.05); --f8: rgba(236,236,236,.08);
+    --f9: rgba(236,236,236,.09); --f10: rgba(236,236,236,.10); --f12: rgba(236,236,236,.12);
+    --p9: rgba(255,255,255,.09); --p28: rgba(255,255,255,.28);
+    --mono: "SF Mono", ui-monospace, Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #171717; color: var(--fg); font: 14px/1.45 -apple-system, "SF Pro Text", system-ui, sans-serif; }
+  main { max-width: 1240px; margin: 0 auto; padding: 32px 28px 80px; }
+  h1 { font-size: 22px; margin: 0 0 6px; }
+  h2 { font-size: 17px; margin: 48px 0 6px; padding-top: 20px; border-top: 1px solid var(--border); }
+  h3 { font-size: 13px; color: var(--muted); font-weight: 500; margin: 22px 0 8px; }
+  p.lead { color: var(--muted); margin: 0 0 8px; max-width: 900px; }
+  .notes { background: #1c1c1c; border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; margin: 12px 0 18px; max-width: 940px; }
+  .notes li { margin: 4px 0; }
+  .notes b.bad { color: var(--danger); font-weight: 600; }
+  .notes b.ok { color: var(--success); font-weight: 600; }
+  .notes b.fix { color: var(--warning); font-weight: 600; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  .grid.three { grid-template-columns: 1fr 1fr 1fr; }
+  .tag { display: inline-block; font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 99px; margin-right: 6px; }
+  .tag.now { background: rgba(255,107,107,.15); color: var(--danger); }
+  .tag.new { background: rgba(64,201,119,.15); color: var(--success); }
+  .tag.same { background: var(--f8); color: var(--muted); }
+
+  /* A chat pane */
+  .pane { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; display: flex; flex-direction: column; }
+  .pane .transcript { padding: 18px 16px 6px; display: flex; flex-direction: column; gap: 10px; min-height: 90px; }
+  .pane .slot { padding: 8px 16px 14px; }
+  .pane.narrow { width: 360px; }
+  .lane { max-width: 720px; margin: 0 auto; width: 100%; }
+  .msg-user { align-self: flex-end; background: var(--secondary); border-radius: 14px; padding: 7px 12px; max-width: 70%; }
+  .msg-agent { color: var(--fg); }
+  .faint { color: var(--muted); }
+  .row-receipt { display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: 13px; }
+  .row-receipt svg { width: 14px; height: 14px; }
+
+  svg.i { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+  svg.i.s14 { width: 14px; height: 14px; }
+  svg.i.s12 { width: 12px; height: 12px; }
+
+  /* Composer */
+  .checkout { display: flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; padding: 0 6px 8px; }
+  .composer { border: 1px solid var(--f9); background: var(--f4); border-radius: 14px; padding: 6px; }
+  .composer .input { padding: 8px 10px 10px; color: var(--muted); }
+  .composer .bar { display: flex; align-items: center; gap: 10px; padding: 0 4px; color: var(--muted); font-size: 13px; }
+  .composer .bar .grow { flex: 1; }
+  .send { width: 28px; height: 28px; border-radius: 99px; background: var(--f10); display: grid; place-items: center; color: var(--muted); }
+
+  /* Buttons */
+  .btn { font: inherit; border: 0; cursor: pointer; border-radius: 6px; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+  .btn.xs { height: 24px; padding: 0 10px; font-size: 12px; font-weight: 500; }
+  .btn.md { padding: 6px 16px; font-size: 14px; font-weight: 600; }
+  .btn.q { height: 32px; min-width: 92px; padding: 0 14px; border-radius: 8px; font-size: 13px; font-weight: 600; justify-content: center; }
+  .btn.primary { background: var(--primary); color: var(--primary-fg); }
+  .btn.primary:hover { background: var(--primary-hover); }
+  .btn.ghost { background: transparent; color: var(--muted); }
+  .btn.ghost:hover { background: var(--accent); color: var(--fg); }
+  .btn.secondary { background: var(--f5); color: var(--fg); }
+  .btn.outline { background: var(--bg); color: var(--fg); border: 1px solid var(--border); }
+  .btn.qoutline { background: transparent; color: var(--fg); border: 1px solid var(--f12); }
+  .btn.icon { width: 24px; height: 24px; padding: 0; justify-content: center; background: transparent; color: var(--muted); }
+  .btn.icon:hover { background: var(--accent); color: var(--fg); }
+  .kh { font-size: 10px; font-weight: 500; opacity: .7; }
+
+  /* Current trust card (as built: chat.ask) */
+  .ask-now { border: 1px solid rgba(229,165,75,.5); background: rgba(229,165,75,.05); border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .ask-now .t { font-weight: 600; word-break: break-all; }
+  .ask-now .btns { display: flex; justify-content: flex-end; gap: 6px; }
+  .btn.small-now { height: 28px; padding: 0 12px; font-size: 14px; font-weight: 500; border-radius: 6px; background: var(--primary); color: var(--primary-fg); }
+
+  /* Full card: Orca's approval card read off a terminal screen (folder trust, startup menus) */
+  .full { border: 1px solid var(--f10); background: color-mix(in srgb, var(--fg) 4.5%, var(--bg)); border-radius: 8px; padding: 12px 16px; display: flex; flex-direction: column; gap: 8px; box-shadow: 0 1px 2px rgba(0,0,0,.25); }
+  .full .head { display: flex; gap: 8px; align-items: flex-start; }
+  .full .head svg { margin-top: 2px; color: var(--muted); }
+  .full .title { flex: 1; min-width: 0; font-weight: 600; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+  .full .content { color: var(--muted); display: flex; flex-direction: column; gap: 8px; font-size: 14px; }
+  .full .path { font-family: var(--mono); font-size: 12.5px; color: rgba(236,236,236,.85); overflow-wrap: anywhere; }
+  .full .path b { font-family: -apple-system, system-ui, sans-serif; font-size: 14px; font-weight: 500; color: var(--fg); }
+  .full .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .full .err { color: var(--danger); font-size: 13px; }
+  .spin { width: 14px; height: 14px; border: 2px solid rgba(13,13,13,.25); border-top-color: var(--primary-fg); border-radius: 99px; animation: s 1s linear infinite; }
+  @keyframes s { to { transform: rotate(360deg); } }
+
+  /* Quiet approval card (chat.approval, as built) */
+  .appr { border: 1px solid var(--f10); background: var(--f4); border-radius: 8px; padding: 6px 10px 8px; display: flex; flex-direction: column; gap: 6px; font-size: 14px; }
+  .appr .head { display: flex; gap: 6px; align-items: flex-start; min-height: 24px; }
+  .appr .head > svg { margin-top: 5px; color: var(--muted); }
+  .appr .title { flex: 1; line-height: 24px; font-weight: 500; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+  .appr .content { padding-left: 20px; color: var(--muted); display: flex; flex-direction: column; gap: 6px; }
+  .appr .detail { font-family: var(--mono); font-size: 12px; line-height: 18px; color: rgba(236,236,236,.85); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .appr .detail.clamp { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+  .appr .more { padding-left: 14px; }
+  .appr .foot { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 2px -10px -8px; padding: 6px 8px 6px 22px; border-top: 1px solid var(--border); }
+  .appr .foot .reply { flex: 1; min-width: 160px; padding: 2px 0; color: var(--muted); }
+  .appr .foot .reply.typed { color: var(--fg); }
+  .appr .foot .btns { display: flex; gap: 6px; margin-left: auto; }
+  .appr .plan { color: var(--fg); background: rgba(0,0,0,.15); border-radius: 6px; padding: 8px 10px; font-size: 13px; }
+  .appr .plan h4 { margin: 0 0 4px; font-size: 13px; }
+  .appr .plan ol { margin: 0; padding-left: 18px; }
+
+  /* Question card (chat.question, as built) */
+  .qc { border: 1px solid var(--p28); background: var(--f4); border-radius: 12px; box-shadow: 0 1px 3px rgba(0,0,0,.3); font-size: 14px; overflow: hidden; }
+  .qc .band { display: flex; gap: 6px; align-items: flex-start; min-height: 36px; padding: 8px 6px 8px 14px; background: var(--p9); }
+  .qc .band > svg.qi { margin-top: 3px; color: var(--primary); }
+  .qc .band .t { flex: 1; font-weight: 500; min-width: 0; overflow-wrap: anywhere; }
+  .qc .band .step { font-size: 12px; font-weight: 500; line-height: 20px; color: var(--muted); white-space: nowrap; }
+  .qc .band .done { color: var(--success); margin-top: 4px; }
+  .qc .opts { display: flex; flex-direction: column; gap: 6px; padding: 10px 14px 4px; }
+  .qc .opt { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: 10px; background: var(--f5); border: 1.5px solid transparent; cursor: pointer; }
+  .qc .opt:hover { background: var(--f8); }
+  .qc .opt.on { background: var(--accent); border-color: rgba(236,236,236,.45); }
+  .qc .badge { width: 22px; height: 22px; border-radius: 6px; border: 1px solid var(--f12); background: var(--bg); font-size: 12px; font-weight: 600; display: grid; place-items: center; flex-shrink: 0; }
+  .qc .picked { width: 22px; height: 22px; border-radius: 6px; background: var(--primary); color: var(--primary-fg); display: grid; place-items: center; flex-shrink: 0; }
+  .qc .lbl { font-weight: 500; overflow-wrap: anywhere; }
+  .qc .rec { display: inline-block; margin-left: 6px; padding: 0 6px; border-radius: 99px; background: rgba(64,201,119,.16); color: var(--success); font-size: 11px; line-height: 16px; font-weight: 600; vertical-align: 1px; }
+  .qc .about { margin-top: 1px; font-size: 13px; color: var(--muted); }
+  .qc .answer { display: flex; gap: 10px; align-items: center; margin: 8px 14px 0; padding: 8px 12px; border-radius: 10px; background: var(--f5); color: var(--muted); }
+  .qc .answer .pen { width: 22px; height: 22px; display: grid; place-items: center; }
+  .qc .answer.typed { color: var(--fg); }
+  .qc .foot { display: flex; align-items: center; gap: 8px; padding: 12px 14px 14px; }
+  .qc .foot .grow { flex: 1; }
+  .qstrip { display: flex; align-items: center; gap: 6px; height: 36px; padding: 0 14px; border-radius: 12px; border: 1px solid var(--p28); background: var(--p9); font-size: 14px; }
+  .qstrip .t { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 500; }
+  .qstrip svg.qi { color: var(--primary); }
+  .cap { font-size: 12px; color: var(--muted); margin: 6px 2px 0; }
+</style>
+</head>
+<body>
+<main>
+<svg width="0" height="0" style="position:absolute">
+  <defs>
+    <symbol id="shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M9.1 9a3 3 0 0 1 5.82 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></symbol>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></symbol>
+    <symbol id="x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+    <symbol id="chev-d" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="chev-u" viewBox="0 0 24 24"><path d="m18 15-6-6-6 6"/></symbol>
+    <symbol id="chev-l" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+    <symbol id="chev-r" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+    <symbol id="pencil" viewBox="0 0 24 24"><path d="M21.17 6.81a1 1 0 0 0-3.99-3.99L3.84 16.17a2 2 0 0 0-.5.83l-1.32 4.35a.5.5 0 0 0 .62.62l4.35-1.32a2 2 0 0 0 .83-.5z"/></symbol>
+    <symbol id="qmark" viewBox="0 0 24 24"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/></symbol>
+    <symbol id="laptop" viewBox="0 0 24 24"><path d="M18 5a2 2 0 0 1 2 2v8.5H4V7a2 2 0 0 1 2-2z"/><path d="M2 19h20"/></symbol>
+    <symbol id="clip" viewBox="0 0 24 24"><path d="m16 6-8.41 8.41a2 2 0 0 0 2.83 2.83l8.41-8.41a4 4 0 0 0-5.66-5.66l-8.41 8.41a6 6 0 1 0 8.49 8.49L21 12"/></symbol>
+    <symbol id="up" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7M12 19V5"/></symbol>
+  </defs>
+</svg>
+
+<h1>Chat: thẻ Trust, Approval, Question</h1>
+<p class="lead">Đối chiếu với Orca (<code>refs/orca/…/native-chat/prompts/</code>): <code>NativeChatApprovalCard</code> ở dạng <b>full</b> (dạng Orca dùng cho folder trust và menu lúc khởi động đọc từ màn hình terminal) và dạng <b>quiet</b> (khi tool xin quyền), cùng với <code>NativeChatQuestionCard</code>. Màu theo theme Codex Dark. Phần “Hiện tại” tôi vẽ lại từ <code>templates.json</code> + <code>style.rs</code>, không phải screenshot chạy thật (riêng Trust thì khớp ảnh bạn gửi).</p>
+
+<!-- ============================== TRUST ============================== -->
+<h2>1. Trust folder: vì sao lạc quẻ</h2>
+<ul class="notes">
+  <li><b class="bad">Màu vàng cảnh báo</b> (<code>chat.ask</code>: viền <code>$warning/50</code>, nền <code>$warning/5</code>, bo 14). Không thẻ nào khác trong chat dùng màu này. Approval dùng viền <code>$foreground/10</code> bo 8, còn question dùng viền <code>$primary/28</code> bo 12.</li>
+  <li><b class="bad">Nằm sai chỗ</b>: thẻ ở đầu transcript (<code>chat.row</code>), trong khi ô chat bên dưới vẫn hiện và gõ được, nhưng bấm gửi thì chỉ báo lỗi “Trust this folder first”. Approval với question thì <b>thay chỗ ô chat</b>. Orca cũng làm vậy với folder trust.</li>
+  <li><b class="bad">Không có icon</b>: approval có khiên, question có bong bóng. Trust thì chỉ có chữ.</li>
+  <li><b class="bad">Đường dẫn nằm trong tiêu đề</b>: đường dẫn dài sẽ xuống dòng giữa chừng và đè chữ “Do you trust”. Orca giữ tiêu đề ngắn (tối đa 2 dòng) và đưa đường dẫn xuống dòng riêng, font mono.</li>
+  <li><b class="bad">Nút</b>: <code>size small</code> chữ 14 nhưng chỉ weight 500, căn phải, và đứng một mình. Ở card full của Orca, nút nằm ngay dưới phần chữ, căn trái, <code>px-4 py-1.5 font-semibold</code>.</li>
+  <li><b class="fix">“Current checkout”</b> vẫn hiện phía trên trong lúc chưa trust. Nó thuộc về ô chat, nên khi thẻ trust chiếm chỗ ô chat thì ẩn nó luôn.</li>
+  <li><b class="fix">Thẻ elicit (form của MCP server)</b> cũng đang dùng chung <code>chat.ask</code> vàng này, nên đề xuất cho nó dùng chung khung với card full luôn (xem cuối mục 1).</li>
+</ul>
+
+<div class="grid">
+  <div>
+    <h3><span class="tag now">Hiện tại</span>như ảnh bạn gửi</h3>
+    <div class="pane">
+      <div class="transcript">
+        <div class="lane">
+          <div class="ask-now">
+            <div class="t">Do you trust /private/tmp?</div>
+            <div class="faint">Claude Code runs this folder's hooks and tools as soon as it starts. Trust it only if you know where its code comes from.</div>
+            <div class="btns"><button class="btn small-now">Trust This Folder</button></div>
+          </div>
+        </div>
+        <div style="height:30px"></div>
+      </div>
+      <div class="slot"><div class="lane">
+        <div class="checkout"><svg class="i s14"><use href="#laptop"/></svg>Current checkout<svg class="i s14"><use href="#chev-d"/></svg></div>
+        <div class="composer"><div class="input">Ask anything. @ files, / commands</div>
+          <div class="bar"><svg class="i"><use href="#clip"/></svg><span>you@example.com 5h 22%</span><span class="grow"></span><span>✳ Claude</span><div class="send"><svg class="i s14"><use href="#up"/></svg></div></div></div>
+      </div></div>
+    </div>
+  </div>
+  <div>
+    <h3><span class="tag new">Đề xuất</span>card full kiểu Orca, thay chỗ ô chat</h3>
+    <div class="pane">
+      <div class="transcript"><div class="lane faint" style="text-align:center;padding-top:40px">(chat mới, chưa có tin nhắn)</div></div>
+      <div class="slot"><div class="lane">
+        <div class="full">
+          <div class="head"><svg class="i"><use href="#shield"/></svg><div class="title">Trust this folder?</div></div>
+          <div class="content">
+            <div class="path">/private/tmp</div>
+            <div>Claude Code runs this folder's hooks and tools as soon as it starts. Trust it only if you know where its code comes from.</div>
+          </div>
+          <div class="actions"><button class="btn md primary">Trust folder</button></div>
+        </div>
+      </div></div>
+    </div>
+  </div>
+</div>
+
+<h3>Đề xuất: các trường hợp khó</h3>
+<div class="grid">
+  <div>
+    <div class="pane"><div class="slot" style="padding-top:14px"><div class="lane">
+      <div class="full">
+        <div class="head"><svg class="i"><use href="#shield"/></svg><div class="title">Trust this folder?</div></div>
+        <div class="content">
+          <div class="path">/Users/cuongpham/ws/tern-ws/tern/.worktrees/agent-worktree-binding-with-a-very-long-name/crates/tern-app</div>
+          <div>Claude Code runs this folder's hooks and tools as soon as it starts. Trust it only if you know where its code comes from.</div>
+        </div>
+        <div class="actions"><button class="btn md primary">Trust folder</button></div>
+      </div>
+    </div></div></div>
+    <p class="cap">Đường dẫn dài: tự xuống dòng ở bất kỳ ký tự nào, tiêu đề không bị ảnh hưởng.</p>
+  </div>
+  <div>
+    <div class="pane"><div class="slot" style="padding-top:14px"><div class="lane">
+      <div class="full">
+        <div class="head"><svg class="i"><use href="#shield"/></svg><div class="title">Trust this folder?</div></div>
+        <div class="content">
+          <div class="path">/private/tmp</div>
+          <div>Claude Code runs this folder's hooks and tools as soon as it starts. Trust it only if you know where its code comes from.</div>
+        </div>
+        <div class="actions"><button class="btn md primary" style="opacity:.6"><span class="spin"></span>Trust folder</button></div>
+      </div>
+    </div></div></div>
+    <p class="cap">Đang gửi: nút có vòng xoay và bị khóa (giống <code>sending</code> trong Orca).</p>
+  </div>
+  <div>
+    <div class="pane"><div class="slot" style="padding-top:14px"><div class="lane">
+      <div class="full">
+        <div class="head"><svg class="i"><use href="#shield"/></svg><div class="title">Trust this folder?</div></div>
+        <div class="content">
+          <div class="path">/private/tmp</div>
+          <div>Claude Code runs this folder's hooks and tools as soon as it starts. Trust it only if you know where its code comes from.</div>
+          <div class="err">Could not save the trust: ~/.claude.json is read-only.</div>
+        </div>
+        <div class="actions"><button class="btn md primary">Try again</button></div>
+      </div>
+    </div></div></div>
+    <p class="cap">Lỗi khi ghi file trust: báo lỗi ngay trong card, nút đổi thành “Try again”.</p>
+  </div>
+  <div>
+    <div class="pane">
+      <div class="transcript"><div class="lane"><div class="row-receipt"><svg class="i"><use href="#check"/></svg>You trusted /private/tmp</div></div></div>
+      <div class="slot"><div class="lane">
+        <div class="checkout"><svg class="i s14"><use href="#laptop"/></svg>Current checkout<svg class="i s14"><use href="#chev-d"/></svg></div>
+        <div class="composer"><div class="input">Ask anything. @ files, / commands</div>
+          <div class="bar"><svg class="i"><use href="#clip"/></svg><span class="grow"></span><span>✳ Claude</span><div class="send"><svg class="i s14"><use href="#up"/></svg></div></div></div>
+      </div></div>
+    </div>
+    <p class="cap">Sau khi trust: card biến mất, ô chat quay lại, transcript ghi một dòng receipt (<code>chat.receipt</code>, giống “You allowed Bash”).</p>
+  </div>
+</div>
+
+<h3>Đề xuất: khung hẹp (360px)</h3>
+<div class="grid">
+  <div class="pane narrow"><div class="slot" style="padding-top:14px"><div class="lane">
+    <div class="full">
+      <div class="head"><svg class="i"><use href="#shield"/></svg><div class="title">Trust this folder?</div></div>
+      <div class="content">
+        <div class="path">/Users/cuongpham/ws/tern-ws/tern</div>
+        <div>Claude Code runs this folder's hooks and tools as soon as it starts. Trust it only if you know where its code comes from.</div>
+      </div>
+      <div class="actions"><button class="btn md primary">Trust folder</button></div>
+    </div>
+  </div></div></div>
+  <div>
+    <div class="pane"><div class="slot" style="padding-top:14px"><div class="lane">
+      <div class="full">
+        <div class="head"><svg class="i"><use href="#shield"/></svg><div class="title">github wants more information</div></div>
+        <div class="content">
+          <div>Choose the account to sign in with.</div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn xs secondary"><svg class="i s12"><use href="#check"/></svg>Personal</button><button class="btn xs outline">Work</button></div>
+        </div>
+        <div class="actions"><button class="btn md primary">Submit</button><button class="btn md ghost">Decline</button></div>
+      </div>
+    </div></div></div>
+    <p class="cap">Elicit (form của MCP) cũng dùng card full này thay cho khung vàng. Như Orca: nút chính đứng đầu và được tô đậm.</p>
+  </div>
+</div>
+
+<!-- ============================== APPROVAL ============================== -->
+<h2>2. Approval: đã gần đúng Orca, chỉ còn chi tiết</h2>
+<ul class="notes">
+  <li><b class="ok">Khớp</b> card quiet của Orca: khiên 14px ở <code>mt 5</code>, tiêu đề 500 tối đa 2 dòng, nội dung thụt 20, lệnh font mono tối đa 3 dòng + nút Details, footer có đường kẻ, ô trả lời và các nút căn phải, nút chính ở bên phải.</li>
+  <li><b class="fix">Thiếu gợi ý phím ↵</b> trên nút chính khi card có ô trả lời. Orca vẽ <code>ButtonKeyHint</code> ngay trong nút, Tern chỉ để trong tooltip “Enter”, nên phải hover mới thấy.</li>
+  <li><b class="fix">Nút “Cancel” khi đã gõ chữ</b>: Orca có thêm nhãn nhỏ “Esc” ngay trong nút, Tern chỉ để trong tooltip.</li>
+  <li><b class="fix">Plan approval</b> trong Orca dùng card <b>full</b> (px-16 py-12, tiêu đề 600, icon 16px), không dùng card quiet. Tern dùng chung card quiet cho mọi loại, nên plan trông chật. Sau khi làm card full cho trust thì plan dùng lại được luôn.</li>
+</ul>
+<div class="grid">
+  <div>
+    <h3><span class="tag same">Hiện tại</span>Bash, có ô trả lời</h3>
+    <div class="pane"><div class="slot" style="padding-top:14px"><div class="lane">
+      <div class="appr">
+        <div class="head"><svg class="i s14"><use href="#shield"/></svg><div class="title">Allow Bash?</div><button class="btn icon"><svg class="i s14"><use href="#x"/></svg></button></div>
+        <div class="content"><div class="detail clamp">cargo test -p tern-app --lib chat_view::tests -- --nocapture</div></div>
+        <div class="foot"><div class="reply">Tell Claude what to do instead</div>
+          <div class="btns"><button class="btn xs ghost">Deny</button><button class="btn xs secondary">Allow for this session</button><button class="btn xs primary">Allow</button></div></div>
+      </div>
+    </div></div></div>
+  </div>
+  <div>
+    <h3><span class="tag new">Đề xuất</span>thêm ↵ vào nút chính</h3>
+    <div class="pane"><div class="slot" style="padding-top:14px"><div class="lane">
+      <div class="appr">
+        <div class="head"><svg class="i s14"><use href="#shield"/></svg><div class="title">Allow Bash?</div><button class="btn icon"><svg class="i s14"><use href="#x"/></svg></button></div>
+        <div class="content"><div class="detail clamp">cargo test -p tern-app --lib chat_view::tests -- --nocapture</div></div>
+        <div class="foot"><div class="reply">Tell Claude what to do instead</div>
+          <div class="btns"><button class="btn xs ghost">Deny</button><button class="btn xs secondary">Allow for this session</button><button class="btn xs primary">Allow <span class="kh">↵</span></button></div></div>
+      </div>
+    </div></div></div>
+  </div>
+  <div>
+    <h3><span class="tag new">Đề xuất</span>đã gõ lời nhắn: Cancel Esc, Deny ↵</h3>
+    <div class="pane"><div class="slot" style="padding-top:14px"><div class="lane">
+      <div class="appr">
+        <div class="head"><svg class="i s14"><use href="#shield"/></svg><div class="title">Allow Edit?</div><button class="btn icon"><svg class="i s14"><use href="#x"/></svg></button></div>
+        <div class="content"><div class="detail clamp">crates/tern-app/src/templates.json</div></div>
+        <div class="foot"><div class="reply typed">Don't touch templates.json, change style.rs instead</div>
+          <div class="btns"><button class="btn xs ghost">Cancel <span class="kh">Esc</span></button><button class="btn xs primary">Deny with note <span class="kh">↵</span></button></div></div>
+      </div>
+    </div></div></div>
+  </div>
+  <div>
+    <h3><span class="tag same">Hiện tại</span>lệnh dài, tiêu đề dài, Details mở</h3>
+    <div class="pane"><div class="slot" style="padding-top:14px"><div class="lane">
+      <div class="appr">
+        <div class="head"><svg class="i s14"><use href="#shield"/></svg><div class="title">Allow mcp__claude_ai_Claude_Docs__batch to change the document “Quarterly planning for the infrastructure migration and its rollout”?</div><button class="btn icon"><svg class="i s14"><use href="#x"/></svg></button></div>
+        <div class="content"><div class="detail">find . -name "*.rs" -not -path "./target/*" -exec grep -l "chat.ask" {} \; | xargs sed -i '' 's/chat.ask/chat.prompt/g'
+&amp;&amp; cargo fmt --all
+&amp;&amp; cargo clippy --workspace --all-targets -- -D warnings
+&amp;&amp; cargo test --workspace</div></div>
+        <div class="more"><button class="btn xs ghost">Details <svg class="i s14"><use href="#chev-u"/></svg></button></div>
+        <div class="foot"><div class="reply">Tell Claude what to do instead</div>
+          <div class="btns"><button class="btn xs ghost">Deny</button><button class="btn xs primary">Allow</button></div></div>
+      </div>
+    </div></div></div>
+  </div>
+  <div>
+    <h3><span class="tag now">Hiện tại</span>plan dùng card quiet</h3>
+    <div class="pane"><div class="slot" style="padding-top:14px"><div class="lane">
+      <div class="appr">
+        <div class="head"><svg class="i s14"><use href="#shield"/></svg><div class="title">Ready to code?</div><button class="btn icon"><svg class="i s14"><use href="#x"/></svg></button></div>
+        <div class="content"><div class="plan"><h4>Plan</h4><ol><li>Move trust to the composer slot</li><li>Add a full card element</li><li>Hide Current checkout while it shows</li></ol></div></div>
+        <div class="foot"><div class="reply">Tell Claude what to change</div>
+          <div class="btns"><button class="btn xs ghost">Keep planning</button><button class="btn xs primary">Yes, auto-accept edits</button></div></div>
+      </div>
+    </div></div></div>
+  </div>
+  <div>
+    <h3><span class="tag new">Đề xuất</span>plan dùng card full (giống Orca)</h3>
+    <div class="pane"><div class="slot" style="padding-top:14px"><div class="lane">
+      <div class="full">
+        <div class="head"><svg class="i"><use href="#shield"/></svg><div class="title">Ready to code?</div><button class="btn icon"><svg class="i"><use href="#x"/></svg></button></div>
+        <div class="content"><div class="plan" style="color:var(--fg)"><h4>Plan</h4><ol><li>Move trust to the composer slot</li><li>Add a full card element</li><li>Hide Current checkout while it shows</li></ol></div>
+          <div class="path"><b>Plan file: </b>~/.claude/plans/trust-card.md</div></div>
+        <div class="actions"><button class="btn md primary">Yes, auto-accept edits</button><button class="btn md outline">Yes, ask for edits</button><button class="btn md ghost">Keep planning</button></div>
+      </div>
+    </div></div></div>
+  </div>
+</div>
+<h3>Khung hẹp (360px)</h3>
+<div class="pane narrow"><div class="slot" style="padding-top:14px"><div class="lane">
+  <div class="appr">
+    <div class="head"><svg class="i s14"><use href="#shield"/></svg><div class="title">Allow Bash?</div><button class="btn icon"><svg class="i s14"><use href="#x"/></svg></button></div>
+    <div class="content"><div class="detail clamp">git push origin main --force-with-lease</div></div>
+    <div class="foot"><div class="reply">Tell Claude what to do instead</div>
+      <div class="btns"><button class="btn xs ghost">Deny</button><button class="btn xs secondary">Allow for this session</button><button class="btn xs primary">Allow <span class="kh">↵</span></button></div></div>
+  </div>
+</div></div></div>
+<p class="cap">Hẹp: ô trả lời chiếm một dòng riêng (min 160px), các nút xuống dòng dưới và căn phải. Đây là cách Tern đang làm, đã giống Orca.</p>
+
+<!-- ============================== QUESTION ============================== -->
+<h2>3. Question (select): khớp Orca, chỉ còn nút ở footer</h2>
+<ul class="notes">
+  <li><b class="ok">Khớp</b>: dải đầu <code>$primary/9</code>, viền <code>$primary/28</code> bo 12, các option có ô số 22px, option đã chọn có vòng 1.5px và dấu check, nhãn “Recommended” màu xanh, ô tự gõ có bút chì, có “1 of 3”, có thể thu gọn thành một dải.</li>
+  <li><b class="fix">Nút footer</b>: Orca dùng nút cao 32, bo 8, <code>min-w-23</code> (92px) và hiện ↵ khi đã chọn, nhờ vậy khi “Skip” đổi thành “Submit” thì ô không bị nhảy. Tern dùng <code>size small</code>, không có bề rộng tối thiểu và không có ↵.</li>
+  <li><b class="fix">Back</b>: Orca cũng cao 32, bo 8, weight 600, màu muted. Tern dùng ghost small, nhìn thấp hơn nút bên cạnh.</li>
+</ul>
+<div class="grid">
+  <div>
+    <h3><span class="tag same">Hiện tại</span>chưa chọn</h3>
+    <div class="pane"><div class="slot" style="padding-top:14px"><div class="lane">
+      <div class="qc">
+        <div class="band"><svg class="i s14 qi"><use href="#qmark"/></svg><div class="t">Which card look should the trust prompt use?</div><button class="btn icon"><svg class="i s14"><use href="#chev-d"/></svg></button><button class="btn icon"><svg class="i s14"><use href="#x"/></svg></button></div>
+        <div class="opts">
+          <div class="opt"><div class="badge">1</div><div><div class="lbl">Full approval card<span class="rec">Recommended</span></div><div class="about">Same frame as Orca's folder trust, in the message box's place.</div></div></div>
+          <div class="opt"><div class="badge">2</div><div><div class="lbl">Keep the warning card</div><div class="about">Yellow border, in the transcript.</div></div></div>
+        </div>
+        <div class="answer"><div class="pen"><svg class="i s14"><use href="#pencil"/></svg></div>Type your own answer</div>
+        <div class="foot"><span class="grow"></span><button class="btn xs outline" style="height:28px;font-size:13px">Skip</button></div>
+      </div>
+    </div></div></div>
+  </div>
+  <div>
+    <h3><span class="tag new">Đề xuất</span>đã chọn: nút 32px, min-width, ↵</h3>
+    <div class="pane"><div class="slot" style="padding-top:14px"><div class="lane">
+      <div class="qc">
+        <div class="band"><svg class="i s14 qi"><use href="#qmark"/></svg><div class="t">Which card look should the trust prompt use?</div><button class="btn icon"><svg class="i s14"><use href="#chev-d"/></svg></button><button class="btn icon"><svg class="i s14"><use href="#x"/></svg></button></div>
+        <div class="opts">
+          <div class="opt on"><div class="picked"><svg class="i s14" style="stroke-width:3"><use href="#check"/></svg></div><div><div class="lbl">Full approval card<span class="rec">Recommended</span></div><div class="about">Same frame as Orca's folder trust, in the message box's place.</div></div></div>
+          <div class="opt"><div class="badge">2</div><div><div class="lbl">Keep the warning card</div><div class="about">Yellow border, in the transcript.</div></div></div>
+        </div>
+        <div class="answer"><div class="pen"><svg class="i s14"><use href="#pencil"/></svg></div>Type your own answer</div>
+        <div class="foot"><span class="grow"></span><button class="btn q primary">Submit <span class="kh">↵</span></button></div>
+      </div>
+    </div></div></div>
+  </div>
+  <div>
+    <h3><span class="tag new">Đề xuất</span>nhiều câu (2 of 3), câu dài, Back</h3>
+    <div class="pane"><div class="slot" style="padding-top:14px"><div class="lane">
+      <div class="qc">
+        <div class="band"><svg class="i s14 qi"><use href="#qmark"/></svg><div class="t">When the folder is not trusted and the user types a message anyway, should Tern keep the text in the box until they trust it, or drop it?</div><svg class="i s12 done"><use href="#check"/></svg><span class="step">2 of 3</span><button class="btn icon"><svg class="i s14"><use href="#chev-l"/></svg></button><button class="btn icon"><svg class="i s14"><use href="#chev-r"/></svg></button><button class="btn icon"><svg class="i s14"><use href="#chev-d"/></svg></button><button class="btn icon"><svg class="i s14"><use href="#x"/></svg></button></div>
+        <div class="opts">
+          <div class="opt"><div class="badge">1</div><div><div class="lbl">Keep it</div></div></div>
+          <div class="opt"><div class="badge">2</div><div><div class="lbl">Drop it</div></div></div>
+        </div>
+        <div class="answer typed"><div class="picked"><svg class="i s14" style="stroke-width:3"><use href="#check"/></svg></div>Keep it, and send it right after trusting</div>
+        <div class="foot"><button class="btn q ghost">Back</button><span class="grow"></span><button class="btn q primary">Next <span class="kh">↵</span></button></div>
+      </div>
+    </div></div></div>
+  </div>
+  <div>
+    <h3><span class="tag same">Hiện tại</span>thu gọn (Esc)</h3>
+    <div class="pane"><div class="slot" style="padding-top:14px"><div class="lane">
+      <div class="qstrip"><svg class="i s14 qi"><use href="#qmark"/></svg><div class="t">When the folder is not trusted and the user types a message anyway, should Tern keep the text</div><svg class="i s14 faint"><use href="#chev-u"/></svg></div>
+    </div></div></div>
+    <h3><span class="tag new">Đề xuất</span>khung hẹp (360px)</h3>
+    <div class="pane narrow"><div class="slot" style="padding-top:14px"><div class="lane">
+      <div class="qc">
+        <div class="band"><svg class="i s14 qi"><use href="#qmark"/></svg><div class="t">Which card look?</div><span class="step">1 of 3</span><button class="btn icon"><svg class="i s14"><use href="#chev-r"/></svg></button><button class="btn icon"><svg class="i s14"><use href="#x"/></svg></button></div>
+        <div class="opts">
+          <div class="opt"><div class="badge">1</div><div><div class="lbl">Full approval card<span class="rec">Recommended</span></div><div class="about">Same frame as Orca's folder trust.</div></div></div>
+        </div>
+        <div class="answer"><div class="pen"><svg class="i s14"><use href="#pencil"/></svg></div>Type your own answer</div>
+        <div class="foot"><span class="grow"></span><button class="btn q qoutline">Skip</button></div>
+      </div>
+    </div></div></div>
+  </div>
+</div>
+
+<h2>Tóm tắt phần sẽ sửa (sau khi bạn duyệt)</h2>
+<ul class="notes">
+  <li><b>Trust</b>: chuyển sang chỗ của ô chat (composer slot), dùng element mới <code>chat.prompt</code> (card full: viền <code>$foreground/10</code>, bo 8, padding 12×16, shadow xs, khiên 16px, tiêu đề 600). Đường dẫn để dòng riêng font mono. Nút “Trust folder” có trạng thái đang gửi và lỗi. Ẩn “Current checkout” khi card hiện. Sau khi trust thì ghi receipt vào transcript.</li>
+  <li><b>Elicit</b> và <b>plan approval</b> cũng dùng card full này. Bỏ <code>chat.ask</code> vàng.</li>
+  <li><b>Approval</b>: hiện ↵ trên nút chính khi có ô trả lời, hiện Esc trên Cancel.</li>
+  <li><b>Question</b>: nút footer cao 32, bo 8, min-width 92, hiện ↵ khi đã chọn. Back cùng chiều cao.</li>
+</ul>
+</main>
+</body>
+</html>

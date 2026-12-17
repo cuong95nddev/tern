@@ -4,7 +4,7 @@
 //! Clicking a row opens its terminal in a tab; its buttons open the port in
 //! the browser, restart it, and stop it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -50,12 +50,12 @@ pub enum ServicesEvent {
 
 pub struct ServicesView {
     rows: Vec<ServiceRow>,
-    /// What the agents panel calls the agent of each terminal, by session.
-    agents: HashMap<u64, String>,
     /// The session last opened.
     selected: Option<u64>,
     /// The services seen, from the first poll on (`None` before it).
     seen: Option<HashSet<u64>>,
+    /// Those the user starts, by name and folder: no news either.
+    expected: HashSet<(String, PathBuf)>,
     mux: Arc<Connector>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
@@ -75,9 +75,9 @@ impl ServicesView {
     pub fn inert(mux: Arc<Connector>, cx: &mut Context<Self>) -> Self {
         Self {
             rows: Vec::new(),
-            agents: HashMap::new(),
             selected: None,
             seen: None,
+            expected: HashSet::new(),
             mux,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -107,7 +107,7 @@ impl ServicesView {
         let seen = self.seen.get_or_insert_with(|| rows.iter().map(|r| r.id).collect());
         let mut started = false;
         for r in rows.iter().filter(|r| !r.exited) {
-            started |= seen.insert(r.id);
+            started |= seen.insert(r.id) && !self.expected.contains(&(r.spec.name.clone(), r.spec.cwd.clone()));
         }
         if started {
             cx.emit(ServicesEvent::Started);
@@ -119,12 +119,14 @@ impl ServicesView {
         }
     }
 
-    /// The names of the agents in the workspace's terminals, by session.
-    pub fn set_agents(&mut self, agents: HashMap<u64, String>, cx: &mut Context<Self>) {
-        if agents != self.agents {
-            self.agents = agents;
-            cx.notify();
-        }
+    /// The user starts service `name` in `cwd`: the panel stays as it is.
+    pub fn expect(&mut self, name: String, cwd: PathBuf) {
+        self.expected.insert((name, cwd));
+    }
+
+    /// The services that run (not exited).
+    pub fn running(&self) -> impl Iterator<Item = &ServiceRow> {
+        self.rows.iter().filter(|r| !r.exited)
     }
 
     /// Whether session `id` runs a service (its tab only lets go of it).
@@ -140,7 +142,7 @@ impl ServicesView {
     }
 
     /// Stop it (a running one) or forget it (an ended one).
-    fn stop(&mut self, id: u64, cx: &mut Context<Self>) {
+    pub fn stop(&mut self, id: u64, cx: &mut Context<Self>) {
         let mux = self.mux.clone();
         self.rows.retain(|r| r.id != id);
         cx.notify();
@@ -152,7 +154,7 @@ impl ServicesView {
         .detach();
     }
 
-    fn restart(&mut self, row: ServiceRow, cx: &mut Context<Self>) {
+    pub fn restart(&mut self, row: ServiceRow, cx: &mut Context<Self>) {
         let task = cx.background_spawn(async move { crate::agent_cli::restart(row.id, row.spec) });
         cx.spawn(async move |_, cx| {
             if let Err(e) = task.await {
@@ -181,19 +183,15 @@ impl ServicesView {
                     (true, None) => "ended".to_owned(),
                 };
                 let port = row.ports.first().copied();
-                let mut scope = template::Scope::new(ROW)
+                let scope = template::Scope::new(ROW)
                     .var("indent", indent)
                     .var("selected", self.selected == Some(row.id))
                     .var("name", row.spec.name.as_str())
-                    .var("command", crate::shells_view::first_line(&row.spec.command))
                     .var("state", state)
                     .var("exited", row.exited)
                     .var("ports", row.ports.iter().map(|p| format!(":{p}")).collect::<Vec<_>>().join(" "))
                     .var("port", port.map_or(String::new(), |p| format!("http://localhost:{p}")))
                     .slot("icon", style::row_icon(ROW, AssetIcon::Server, color, cx));
-                if let Some(agent) = row.spec.by.and_then(|by| self.agents.get(&by)) {
-                    scope = scope.var("agent", agent.as_str());
-                }
                 let id = row.id;
                 Some(template::render(
                     ROW,
@@ -203,11 +201,16 @@ impl ServicesView {
                             d.id(ix).on_click(cx.listener(move |this, _, _, cx| this.click(ix, cx))).into_any_element()
                         },
                         ("open", Framed::Button(b)) => b
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |ev, window, cx| {
                                 // The row under it would take the click too.
                                 cx.stop_propagation();
                                 if let Some(p) = port {
-                                    cx.open_url(&format!("http://localhost:{p}"));
+                                    crate::browser::open(
+                                        &format!("http://localhost:{p}"),
+                                        crate::browser::system_held(&ev.modifiers()),
+                                        window,
+                                        cx,
+                                    );
                                 }
                             })
                             .into_any_element(),

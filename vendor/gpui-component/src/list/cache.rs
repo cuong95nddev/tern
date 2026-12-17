@@ -11,11 +11,13 @@ pub(crate) enum RowEntry {
     SectionFooter(usize),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct MeasuredEntrySize {
     pub(crate) item_size: Size<Pixels>,
-    pub(crate) section_header_size: Size<Pixels>,
-    pub(crate) section_footer_size: Size<Pixels>,
+    /// Each section's header and footer: sections differ (one without a
+    /// title has no header).
+    pub(crate) section_header_sizes: Vec<Size<Pixels>>,
+    pub(crate) section_footer_sizes: Vec<Size<Pixels>>,
 }
 
 impl RowEntry {
@@ -192,7 +194,7 @@ impl RowsCache {
 
         let mut entries_sizes = vec![];
         let mut total_items_count = 0;
-        self.measured_size = measured_size;
+        self.measured_size = measured_size.clone();
         self.sections = Rc::new(new_sections);
         self.entities = Rc::new(
             self.sections
@@ -206,7 +208,7 @@ impl RowsCache {
                     }
 
                     children.push(RowEntry::SectionHeader(section));
-                    entries_sizes.push(measured_size.section_header_size);
+                    entries_sizes.push(measured_size.section_header_sizes.get(section).copied().unwrap_or_default());
                     for row in 0..*items_count {
                         children.push(RowEntry::Entry(IndexPath {
                             section,
@@ -216,7 +218,7 @@ impl RowsCache {
                         entries_sizes.push(measured_size.item_size);
                     }
                     children.push(RowEntry::SectionFooter(section));
-                    entries_sizes.push(measured_size.section_footer_size);
+                    entries_sizes.push(measured_size.section_footer_sizes.get(section).copied().unwrap_or_default());
                     children
                 })
                 .collect(),

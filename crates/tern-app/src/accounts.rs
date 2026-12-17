@@ -66,6 +66,11 @@ pub struct AccountStore {
     next: u32,
 }
 
+/// The account a chat or tab runs as unless one is named: the first on.
+pub fn on(cx: &mut App) -> String {
+    store(cx).read(cx).active().first().map_or_else(|| DEFAULT.to_owned(), |a| a.id.clone())
+}
+
 /// The account list, made on first use. Its accounts' folders are brought
 /// up to date in the background, and those of removed accounts a `claude`
 /// still ran in are cleared away once none does.
@@ -355,11 +360,33 @@ pub fn claude_json(id: &str) -> Vec<PathBuf> {
 }
 
 /// The account's email, from Claude Code's settings once it signed in.
+/// Asked while drawing (account names, the usage panel), so each file is read
+/// once per change: `.claude.json` holds Claude Code's whole state, hundreds
+/// of KB, rewritten as it runs.
 pub fn email(id: &str) -> Option<String> {
-    claude_json(id).iter().find_map(|p| {
-        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(p).ok()?).ok()?;
-        v["oauthAccount"]["emailAddress"].as_str().map(str::to_owned)
-    })
+    claude_json(id).iter().find_map(|p| email_in(p))
+}
+
+/// The email in one `.claude.json`, remembered while the file's modification
+/// time and size stay the same.
+fn email_in(path: &Path) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    type Seen = (std::time::SystemTime, u64, Option<String>);
+    static SEEN: Mutex<Option<HashMap<PathBuf, Seen>>> = Mutex::new(None);
+    let meta = std::fs::metadata(path).ok()?;
+    let stamp = (meta.modified().ok()?, meta.len());
+    if let Some((at, len, email)) = SEEN.lock().ok()?.get_or_insert_default().get(path)
+        && (*at, *len) == stamp
+    {
+        return email.clone();
+    }
+    let email = std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v["oauthAccount"]["emailAddress"].as_str().map(str::to_owned));
+    SEEN.lock().ok()?.get_or_insert_default().insert(path.to_path_buf(), (stamp.0, stamp.1, email.clone()));
+    email
 }
 
 /// The keychain item Claude Code keeps an account's sign-in in: its own
@@ -464,7 +491,24 @@ fn merge_missing(into: &mut serde_json::Map<String, serde_json::Value>, from: se
 
 #[cfg(test)]
 mod tests {
-    use super::{Account, DEFAULT, merge_missing, normalized};
+    use super::{Account, DEFAULT, email_in, merge_missing, normalized};
+
+    #[test]
+    fn email_follows_the_file() {
+        let d = std::env::temp_dir().join(format!("tern-email-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join(".claude.json");
+        assert_eq!(email_in(&p), None);
+        std::fs::write(&p, r#"{"oauthAccount":{"emailAddress":"a@x.dev"}}"#).unwrap();
+        assert_eq!(email_in(&p).as_deref(), Some("a@x.dev"));
+        assert_eq!(email_in(&p).as_deref(), Some("a@x.dev"));
+        // Another size: read again even when the clock gives the same time.
+        std::fs::write(&p, r#"{"oauthAccount":{"emailAddress":"bb@x.dev"}}"#).unwrap();
+        assert_eq!(email_in(&p).as_deref(), Some("bb@x.dev"));
+        std::fs::write(&p, "{}").unwrap();
+        assert_eq!(email_in(&p), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn acc(id: &str, active: bool) -> Account {
         Account { id: id.into(), name: id.into(), active }

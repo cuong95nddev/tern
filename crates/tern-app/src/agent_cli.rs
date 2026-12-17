@@ -5,7 +5,8 @@
 //! how Tern looks (asking the window, see `agent_ui`); `tern --task` gives
 //! a task to another agent in a new tab and waits for its answer
 //! (`agent_tasks`); `tern --worktree` makes, lists and removes git
-//! worktrees in the one place Tern keeps them (`worktrees`).
+//! worktrees in the one place Tern keeps them (`worktrees`); `tern --script`
+//! gives the user commands to run with a click (`scripts`).
 //!
 //! Each one does its work and exits: nothing stays running beside an agent,
 //! which on Windows would keep `tern.exe` from being replaced by an update.
@@ -51,7 +52,18 @@ state, ports and first output.
   {tern} --service restart NAME       stop it and start its command again
 NAME is a service of your folder, or the id of any folder's.
 
-To change how Tern looks, edit the files in Tern's config folder (its README.md tells how).
+Tern's scripts are the commands the user runs with a click, from the details card of their project: dev, test, build, \
+... Add one when the user asks for it, or asks to set the project up in Tern; run one yourself with --service run.
+  {tern} --script add NAME [--everywhere] [--replace] COMMAND   add COMMAND (quoted as one argument) as script NAME of \
+the project you are in, or of every project with --everywhere. It runs in the project's folder, or in the worktree the \
+user is in: cd from there when it belongs elsewhere. --replace changes the script that has the name.
+  {tern} --script add NAME --agent AGENT [--everywhere] [--replace] PROMPT   a script that gives PROMPT to AGENT \
+(claude, codex, ...) in a new chat
+  {tern} --script ls         the project's scripts
+  {tern} --script rm NAME    remove one you added, or the user asked you to
+
+To change how Tern looks, make a theme of your own in Tern's config folder, starting from Dark or Light with \
+\"base\" (its README.md tells how): Dark and Light come with Tern and can't be changed.
   {tern} --theme        apply the settings and theme files as saved and print the theme in use, every theme there is, \
 what is wrong in the files, and where they are. Run it after editing them.
   {tern} --theme NAME   switch to a theme, saved in settings.json
@@ -95,6 +107,9 @@ into each. --repos A,B takes only those (needed when it holds more than {max}).
   {tern} --worktree add [NAME] REPO...   add repositories to the worktree of such a folder you are in (or, from the \
 folder, to worktree NAME), on its branch
   {tern} --worktree ls                  your repository's worktrees, with their branches and uncommitted changes
+  {tern} --worktree use [NAME|-]        tell Tern which worktree you work in (NAME, or its folder; none: the one your \
+shell is in; -: your folder again), so it shows your tab's changes there. One you create is yours already: use it \
+when you go to work in another, or back in your folder
   {tern} --worktree rm NAME [--force]   close it in Tern and remove it; its branch is deleted only when merged into \
 another. One with uncommitted changes stays unless --force, which loses them. Remove only worktrees you made or the \
 user asked you to.
@@ -116,7 +131,7 @@ pub fn guide() -> String {
 pub fn run() -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (flag, rest) = args.split_first()?;
-    if !matches!(flag.as_str(), "--service" | "--theme" | "--shot" | "--skill" | "--agents" | "--task" | "--worktree") {
+    if !matches!(flag.as_str(), "--service" | "--theme" | "--shot" | "--skill" | "--agents" | "--task" | "--worktree" | "--script") {
         return None;
     }
     let ctx = Context {
@@ -214,6 +229,23 @@ enum Command {
         force: bool,
     },
     WorktreePrune,
+    ScriptAdd {
+        name: String,
+        /// The command, or the prompt to `agent`.
+        body: String,
+        agent: Option<String>,
+        everywhere: bool,
+        replace: bool,
+    },
+    ScriptList,
+    ScriptRemove {
+        name: String,
+    },
+    /// `use [NAME|-]`: the caller's tab works in that worktree (none: the
+    /// one it is in; `-`: its folder).
+    WorktreeUse {
+        name: Option<String>,
+    },
 }
 
 fn parse(flag: &str, args: &[String]) -> Result<Command, String> {
@@ -223,6 +255,7 @@ fn parse(flag: &str, args: &[String]) -> Result<Command, String> {
         "--agents" => Ok(Command::Agents),
         "--task" => parse_task(args),
         "--worktree" => parse_worktree(args),
+        "--script" => parse_script(args),
         "--theme" => match args {
             [] => Ok(Command::Theme { name: None }),
             names => Ok(Command::Theme { name: Some(names.join(" ")) }),
@@ -285,6 +318,39 @@ fn parse_service(args: &[String]) -> Result<Command, String> {
         },
         "stop" => Ok(Command::Stop { name: named(&mut rest)? }),
         "restart" => Ok(Command::Restart { name: named(&mut rest)? }),
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn parse_script(args: &[String]) -> Result<Command, String> {
+    const USAGE: &str = "usage: tern --script add|ls|rm (tern --skill tells more)";
+    match args {
+        [verb, name, rest @ ..] if verb == "add" => {
+            if name.starts_with('-') {
+                return Err("a script's name comes first: tern --script add NAME COMMAND".into());
+            }
+            let (mut rest, mut agent, mut everywhere, mut replace) = (rest, None, false, false);
+            loop {
+                match rest {
+                    [flag, id, tail @ ..] if flag == "--agent" => (agent, rest) = (Some(id.clone()), tail),
+                    [flag, tail @ ..] if flag == "--everywhere" => (everywhere, rest) = (true, tail),
+                    [flag, tail @ ..] if flag == "--replace" => (replace, rest) = (true, tail),
+                    [flag, tail @ ..] if flag == "--" => {
+                        rest = tail;
+                        break;
+                    },
+                    _ => break,
+                }
+            }
+            let body = rest.join(" ");
+            if body.trim().is_empty() {
+                return Err(if agent.is_some() { "a prompt is required" } else { "a command is required" }.into());
+            }
+            Ok(Command::ScriptAdd { name: name.clone(), body, agent, everywhere, replace })
+        },
+        [verb] if verb == "add" || verb == "rm" => Err("a script's name is required".into()),
+        [verb] if verb == "ls" => Ok(Command::ScriptList),
+        [verb, name @ ..] if verb == "rm" => Ok(Command::ScriptRemove { name: name.join(" ") }),
         _ => Err(USAGE.into()),
     }
 }
@@ -395,7 +461,7 @@ fn parse_task(args: &[String]) -> Result<Command, String> {
 }
 
 fn parse_worktree(args: &[String]) -> Result<Command, String> {
-    const USAGE: &str = "usage: tern --worktree create|add|ls|rm|prune (tern --skill tells more)";
+    const USAGE: &str = "usage: tern --worktree create|add|ls|use|rm|prune (tern --skill tells more)";
     let list = |s: &str| s.split(',').map(str::trim).filter(|r| !r.is_empty()).map(str::to_owned).collect::<Vec<_>>();
     let (verb, mut rest) = args.split_first().ok_or(USAGE)?;
     match verb.as_str() {
@@ -438,6 +504,11 @@ fn parse_worktree(args: &[String]) -> Result<Command, String> {
             [] => Ok(Command::WorktreePrune),
             _ => Err(USAGE.into()),
         },
+        "use" => match rest {
+            [] => Ok(Command::WorktreeUse { name: None }),
+            [name] => Ok(Command::WorktreeUse { name: Some(name.clone()) }),
+            _ => Err(USAGE.into()),
+        },
         "rm" => match rest {
             [name] => Ok(Command::WorktreeRemove { name: name.clone(), force: false }),
             [a, b] if a == "--force" || b == "--force" => {
@@ -476,11 +547,11 @@ fn call(ctx: &Context, command: &Command) -> Result<String, String> {
         Command::WorktreeCreate { name, branch, base, repos } => {
             let made = match root_worktree::find_root(&ctx.cwd) {
                 Some((root, _)) => describe_made_root(
-                    &make_root_worktree(ctx, &root, name.as_deref(), repos.as_deref(), branch.as_deref(), base.as_deref())?,
+                    &make_root_worktree(ctx, &root, name.as_deref(), repos.as_deref(), branch.as_deref(), base.as_deref(), true)?,
                     "Made",
                 ),
                 None if repos.is_some() => return Err("--repos is for a folder of repositories (yours is in one repository)".into()),
-                None => describe_made(&make_worktree(ctx, name.as_deref(), branch.as_deref(), base.as_deref())?),
+                None => describe_made(&make_worktree(ctx, name.as_deref(), branch.as_deref(), base.as_deref(), true)?),
             };
             Ok(format!("{made}\nWork in that folder: cd there, or give it to your tools."))
         },
@@ -497,8 +568,40 @@ fn call(ctx: &Context, command: &Command) -> Result<String, String> {
             Some((root, here)) => Ok(prune_root_worktrees(&root, here.as_ref())),
             None => prune_worktrees(ctx),
         },
+        Command::WorktreeUse { name } => use_worktree(ctx, name.as_deref()),
+        Command::ScriptAdd { name, body, agent, everywhere, replace } => {
+            let body_key = if agent.is_some() { "prompt" } else { "run" };
+            let a = ask_ui(json!({
+                "op": "script_add", "folder": ctx.cwd, "name": name, "agent": agent, body_key: task_text(body)?,
+                "everywhere": everywhere, "replace": replace,
+            }))?;
+            let done = if a["replaced"].as_bool().unwrap_or(false) { "Changed" } else { "Added" };
+            let place =
+                if a["everywhere"].as_bool().unwrap_or(false) { "every project" } else { a["project"].as_str().unwrap_or_default() };
+            Ok(format!("{done} script {} in {place}. The user runs it from Tern's details card.", describe_script(&a)))
+        },
+        Command::ScriptList => {
+            let a = ask_ui(json!({ "op": "script_list", "folder": ctx.cwd }))?;
+            let lines: Vec<String> = a["scripts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|s| describe_script(s) + if s["everywhere"].as_bool().unwrap_or(false) { " (every project)" } else { "" })
+                .collect();
+            let project = a["project"].as_str().unwrap_or_default();
+            Ok(if lines.is_empty() { format!("No scripts in {project}.") } else { format!("Scripts in {project}:\n{}", lines.join("\n")) })
+        },
+        Command::ScriptRemove { name } => {
+            let a = ask_ui(json!({ "op": "script_remove", "folder": ctx.cwd, "name": name }))?;
+            Ok(format!("Removed script {}.", describe_script(&a)))
+        },
         _ => services_call(ctx, command),
     }
+}
+
+/// A script as the window tells of it: its name and what it does.
+fn describe_script(s: &Value) -> String {
+    format!("{}: {}", s["name"].as_str().unwrap_or_default(), s["line"].as_str().unwrap_or_default())
 }
 
 /// The task text: `-` reads it from stdin (for one with quotes and lines).
@@ -507,8 +610,8 @@ fn task_text(prompt: &str) -> Result<String, String> {
         return Ok(prompt.to_owned());
     }
     let mut text = String::new();
-    io::Read::read_to_string(&mut io::stdin(), &mut text).map_err(|e| format!("can't read the task from stdin: {e}"))?;
-    if text.trim().is_empty() { Err("the task read from stdin is empty".into()) } else { Ok(text) }
+    io::Read::read_to_string(&mut io::stdin(), &mut text).map_err(|e| format!("can't read it from stdin: {e}"))?;
+    if text.trim().is_empty() { Err("what stdin gave is empty".into()) } else { Ok(text) }
 }
 
 fn task_call(ctx: &Context, command: &Command) -> Result<String, String> {
@@ -549,7 +652,7 @@ fn task_call(ctx: &Context, command: &Command) -> Result<String, String> {
                             },
                             (None, _) => None,
                         };
-                        let m = make_root_worktree(ctx, root, name.as_deref(), None, None, None)?;
+                        let m = make_root_worktree(ctx, root, name.as_deref(), None, None, None, false)?;
                         Some((m.rw.path.clone(), describe_made_root(&m, "Made")))
                     },
                     (Some(name), None) => {
@@ -564,7 +667,7 @@ fn task_call(ctx: &Context, command: &Command) -> Result<String, String> {
                             (Some(n), None) => Some(crate::worktrees::free_name(&ctx.cwd, &n)?),
                             (None, _) => None,
                         };
-                        let m = make_worktree(ctx, name.as_deref(), None, None)?;
+                        let m = make_worktree(ctx, name.as_deref(), None, None, false)?;
                         Some((m.path.clone(), describe_made(&m)))
                     },
                     (None, _) => None,
@@ -624,12 +727,65 @@ fn task_call(ctx: &Context, command: &Command) -> Result<String, String> {
 
 /// Make a worktree of the caller's repository and show it in Tern, under
 /// its repository (when Tern runs: the worktree is made either way).
-fn make_worktree(ctx: &Context, name: Option<&str>, branch: Option<&str>, base: Option<&str>) -> Result<crate::worktrees::Made, String> {
+/// `work_in`: the caller works there (`--worktree create`), as opposed to
+/// making it for a task's new tab: its tab is shown working there.
+fn make_worktree(
+    ctx: &Context,
+    name: Option<&str>,
+    branch: Option<&str>,
+    base: Option<&str>,
+    work_in: bool,
+) -> Result<crate::worktrees::Made, String> {
     let made = crate::worktrees::make(&ctx.cwd, name, branch, base)?;
-    if let Err(e) = ask_ui(json!({ "op": "worktree_open", "path": made.path, "by": ctx.by })) {
+    if let Err(e) = ask_ui(json!({ "op": "worktree_open", "path": made.path, "by": ctx.by, "work_in": work_in })) {
         log::warn!("worktree {} not opened in Tern: {e}", made.path.display());
     }
     Ok(made)
+}
+
+/// `use [NAME|-]`: show the caller's tab working in worktree NAME (a name,
+/// a branch or a folder; none: the worktree it is in), or with `-` in its
+/// folder, until it says otherwise.
+fn use_worktree(ctx: &Context, name: Option<&str>) -> Result<String, String> {
+    let by = ctx.by.ok_or("use is for an agent's tab in Tern: run it with your shell tool there")?;
+    let path = match name {
+        Some("-") => None,
+        Some(what) => Some(resolve_worktree(&ctx.cwd, what)?),
+        None => Some(
+            ctx.cwd
+                .ancestors()
+                .find(|a| {
+                    a.parent().and_then(Path::file_name).is_some_and(|f| f == tern_fs::worktree::DIR) && root_worktree::owner(a).is_some()
+                })
+                .map(Path::to_path_buf)
+                .ok_or("you are in no worktree: name one (--worktree ls lists them), or - for your folder")?,
+        ),
+    };
+    let a = ask_ui(json!({ "op": "worktree_use", "path": path, "by": by }))?;
+    let folder = a.get("folder").and_then(Value::as_str).unwrap_or_default();
+    Ok(match path {
+        Some(p) => format!(
+            "Tern shows your tab working in worktree {}: its Changes panel shows that worktree's. \
+`--worktree use -` when you work in your folder {folder} again.",
+            p.display()
+        ),
+        None => format!("Tern shows your tab working in your folder {folder}."),
+    })
+}
+
+/// The worktree `what` names from `cwd`: its folder, or a worktree of the
+/// folder of repositories (or the repository) `cwd` is in by name or branch.
+fn resolve_worktree(cwd: &Path, what: &str) -> Result<PathBuf, String> {
+    let as_path = absolute(cwd, what);
+    if as_path.is_dir() {
+        return Ok(dunce::canonicalize(&as_path).unwrap_or(as_path));
+    }
+    if let Some((root, _)) = root_worktree::find_root(cwd)
+        && let Ok(rw) = crate::worktrees::find_root_worktree(&root, what)
+    {
+        return Ok(rw.path);
+    }
+    crate::worktrees::find(cwd, what).map(|(_, w)| w.path)
 }
 
 /// A worktree just made, for reading.
@@ -673,9 +829,10 @@ fn make_root_worktree(
     repos: Option<&[String]>,
     branch: Option<&str>,
     base: Option<&str>,
+    work_in: bool,
 ) -> Result<crate::worktrees::MadeRoot, String> {
     let made = crate::worktrees::make_root(root, name, repos, branch, base)?;
-    if let Err(e) = ask_ui(json!({ "op": "worktree_open", "path": made.rw.path, "by": ctx.by })) {
+    if let Err(e) = ask_ui(json!({ "op": "worktree_open", "path": made.rw.path, "by": ctx.by, "work_in": work_in })) {
         log::warn!("worktree {} not opened in Tern: {e}", made.rw.path.display());
     }
     Ok(made)
@@ -1200,6 +1357,23 @@ pub fn run_service(spec: ServiceSpec) -> Result<(), String> {
     s.run(spawn_config(&spec), spec).map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// Run a script of the user's as service `spec`: the session of the one that
+/// runs already, or of a new one, and of the ended one that took the place of.
+pub fn run_script(spec: ServiceSpec) -> Result<(u64, Option<u64>), String> {
+    let mut s = Services::connect(&tern_mux::paths::mux_dir(), true).map_err(|e| e.to_string())?;
+    let list = s.list().map_err(|e| e.to_string())?;
+    let old = list.into_iter().filter(|i| i.service.as_ref().is_some_and(|sv| sv.name == spec.name && sv.cwd == spec.cwd));
+    let mut ended = None;
+    for i in old {
+        if !i.exited {
+            return Ok((i.id, None));
+        }
+        s.close(i.id).map_err(|e| e.to_string())?;
+        ended = Some(i.id);
+    }
+    s.run(spawn_config(&spec), spec).map(|(id, _)| (id, ended)).map_err(|e| e.to_string())
+}
+
 /// Stop service `id` and start `spec` again (the Services panel's Restart).
 pub fn restart(id: u64, spec: ServiceSpec) -> Result<(), String> {
     let mut s = Services::connect(&tern_mux::paths::mux_dir(), true).map_err(|e| e.to_string())?;
@@ -1345,9 +1519,34 @@ mod tests {
     }
 
     #[test]
+    fn parses_the_script_commands() {
+        let script = |line: &str| parse("--script", &args(line));
+        let add = |body: &str, agent: Option<&str>, everywhere, replace| Command::ScriptAdd {
+            name: "dev".into(),
+            body: body.into(),
+            agent: agent.map(str::to_owned),
+            everywhere,
+            replace,
+        };
+        assert_eq!(script("add dev npm run dev"), Ok(add("npm run dev", None, false, false)));
+        assert_eq!(script("add dev --replace --everywhere make"), Ok(add("make", None, true, true)));
+        assert_eq!(script("add dev --agent claude Review it"), Ok(add("Review it", Some("claude"), false, false)));
+        // The command's own options are its own.
+        assert_eq!(script("add dev vite --replace"), Ok(add("vite --replace", None, false, false)));
+        assert_eq!(script("add dev -- --replace x"), Ok(add("--replace x", None, false, false)));
+        assert!(script("add dev").unwrap_err().contains("command"));
+        assert!(script("add dev --agent claude").unwrap_err().contains("prompt"));
+        assert!(script("add --replace dev x").unwrap_err().contains("name"));
+        assert!(script("add").unwrap_err().contains("name"));
+        assert_eq!(script("ls"), Ok(Command::ScriptList));
+        assert_eq!(script("rm my dev"), Ok(Command::ScriptRemove { name: "my dev".into() }));
+        assert!(script("").unwrap_err().starts_with("usage"));
+    }
+
+    #[test]
     fn parses_the_window_commands() {
         assert_eq!(parse("--theme", &[]), Ok(Command::Theme { name: None }));
-        assert_eq!(parse("--theme", &args("Codex Dark")), Ok(Command::Theme { name: Some("Codex Dark".into()) }));
+        assert_eq!(parse("--theme", &args("Dark")), Ok(Command::Theme { name: Some("Dark".into()) }));
         assert_eq!(parse("--shot", &[]), Ok(Command::Shot));
         assert_eq!(parse("--skill", &[]), Ok(Command::Guide));
         assert_eq!(parse("--agents", &[]), Ok(Command::Agents));
@@ -1441,6 +1640,9 @@ mod tests {
         assert!(wt("create a b").unwrap_err().starts_with("usage"));
         assert_eq!(wt("ls"), Ok(Command::WorktreeList));
         assert_eq!(wt("prune"), Ok(Command::WorktreePrune));
+        assert_eq!(wt("use"), Ok(Command::WorktreeUse { name: None }));
+        assert_eq!(wt("use t6"), Ok(Command::WorktreeUse { name: Some("t6".into()) }));
+        assert_eq!(wt("use -"), Ok(Command::WorktreeUse { name: Some("-".into()) }));
         assert_eq!(wt("rm login"), Ok(Command::WorktreeRemove { name: "login".into(), force: false }));
         assert_eq!(wt("rm --force login"), Ok(Command::WorktreeRemove { name: "login".into(), force: true }));
         assert_eq!(wt("rm login --force"), Ok(Command::WorktreeRemove { name: "login".into(), force: true }));
@@ -1474,6 +1676,8 @@ mod tests {
             "--worktree create",
             "--worktree add [NAME] REPO",
             "--worktree rm NAME",
+            "--script add NAME",
+            "--script rm NAME",
         ] {
             assert!(guide.contains(&format!("'/A pp/tern' {command}")), "{command}");
         }
@@ -1482,15 +1686,15 @@ mod tests {
     #[test]
     fn describes_the_window_status() {
         let a = json!({
-            "theme": "Codex Dark",
-            "themes": [{ "name": "Codex Dark", "dark": true }, { "name": "Codex Light", "dark": false }],
+            "theme": "Dark",
+            "themes": [{ "name": "Dark", "dark": true }, { "name": "Light", "dark": false }],
             "problems": null,
             "settings": "/c/settings.json",
             "themes_dir": "/c/themes",
         });
         assert_eq!(
             describe_status(&a),
-            "Theme: Codex Dark\nThemes: Codex Dark (dark), Codex Light (light)\nNo problems.\nSettings: /c/settings.json\nThemes folder: /c/themes"
+            "Theme: Dark\nThemes: Dark (dark), Light (light)\nNo problems.\nSettings: /c/settings.json\nThemes folder: /c/themes"
         );
         let a = json!({ "theme": "Mine", "themes": [], "problems": "themes/mine.json: expected `,`" });
         assert!(describe_status(&a).contains("Problems (the rest applies): themes/mine.json: expected `,`"));

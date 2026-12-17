@@ -26,7 +26,7 @@ fn tail(path: &Path) -> io::Result<String> {
 fn entry(line: &str) -> Option<Entry> {
     let v: Value = serde_json::from_str(line).ok()?;
     if let Some(text) = v.get("text").and_then(Value::as_str) {
-        return Some(Entry::Text { text: text.to_owned(), streaming: false });
+        return Some(Entry::Text { text: text.to_owned(), streaming: false, at: None });
     }
     let name = v.get("tool")?.as_str()?.to_owned();
     Some(Entry::Tool(Tool::new(name, v.get("input").cloned().unwrap_or(Value::Null))))

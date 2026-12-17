@@ -132,6 +132,12 @@ pub fn pid_path(dir: &Path) -> PathBuf {
     dir.join(format!("server-{MAJOR}.pid"))
 }
 
+/// The programs this major's daemon runs, as `pid start-token` lines, for
+/// the next daemon to end if this one dies without ending them.
+pub fn programs_path(dir: &Path) -> PathBuf {
+    dir.join(format!("server-{MAJOR}.programs"))
+}
+
 /// The protocol majors other than ours that have a socket in `dir` (each
 /// may still have a daemon, an older Tern's).
 pub fn other_majors(dir: &Path) -> Vec<u32> {
@@ -164,11 +170,12 @@ pub fn make_private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Create `dir`: under `%APPDATA%` or `%LOCALAPPDATA%`, only the user (and
-/// administrators) can open it.
+/// Create `dir`, then let only this account (and SYSTEM) into it, as 0700
+/// does on Unix.
 #[cfg(windows)]
 pub fn make_private_dir(dir: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(dir)
+    std::fs::create_dir_all(dir)?;
+    crate::winsec::make_private(dir)
 }
 
 /// Create `dir` (0700), or check that it is a directory only we can use.
@@ -184,11 +191,14 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Create `dir`. It is under `%LOCALAPPDATA%`, which only the user (and
-/// administrators) can open, and its socket inherits that.
+/// Create `dir` and let only this account (and SYSTEM) into it; its socket
+/// inherits that.
 #[cfg(windows)]
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(dir)
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| !m.is_dir() || m.file_type().is_symlink()) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} is not a private directory", dir.display())));
+    }
+    make_private_dir(dir)
 }
 
 /// Whether the process at the other end of `s` runs as us.
@@ -262,11 +272,11 @@ pub fn peer_pid(s: &UnixStream) -> Option<u32> {
     (r == 0 && pid > 0).then_some(pid)
 }
 
-/// Whether the process at the other end of `s` runs as us. Windows' AF_UNIX
-/// has no peer credentials; the socket's folder keeps other users out.
+/// Whether the process at the other end of `s` runs as us, at our
+/// integrity level or above (see [`crate::winsec::peer_allowed`]).
 #[cfg(windows)]
-pub fn peer_uid_ok(_: &UnixStream) -> bool {
-    true
+pub fn peer_uid_ok(s: &UnixStream) -> bool {
+    peer_pid(s).is_some_and(crate::winsec::peer_allowed)
 }
 
 #[cfg(test)]

@@ -90,9 +90,10 @@ impl Limit {
         Some(Pace { expected, runs_out })
     }
 
-    /// Time until it resets, as `4d 6h`.
+    /// Time until it resets, as `4d 6h`; none once it has (the numbers are
+    /// then from before).
     pub fn resets_in(&self, now: SystemTime) -> Option<String> {
-        Some(countdown(self.resets_at?.duration_since(now).unwrap_or_default()))
+        self.resets_at?.duration_since(now).ok().filter(|left| !left.is_zero()).map(countdown)
     }
 }
 

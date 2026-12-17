@@ -26,6 +26,33 @@ pub struct ChatCaps {
     pub images: bool,
     /// A running turn can be stopped.
     pub interrupt: bool,
+    /// A message sent while a turn runs goes into it; else it must wait.
+    pub steer: bool,
+    /// The conversation can go back to before one of the user's messages.
+    pub rewind: bool,
+}
+
+/// How a chat's agent starts.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Start<'a> {
+    /// The conversation: resumed with `resume`, else started under this id.
+    pub session: &'a str,
+    pub resume: bool,
+    pub model: Option<&'a str>,
+    pub mode: Option<PermissionMode>,
+    /// It starts as a copy of another conversation (a rewind).
+    pub fork: Option<&'a Fork>,
+}
+
+/// A conversation that starts as a copy of another one, up to an entry of it:
+/// what a rewind leaves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fork {
+    /// The conversation copied.
+    pub from: String,
+    /// The last entry kept (the id the agent saved it under); none: nothing
+    /// is kept, the conversation starts anew.
+    pub through: Option<String>,
 }
 
 /// One agent's chat protocol.
@@ -36,17 +63,9 @@ pub trait ChatDriver: Send {
     fn caps(&self) -> ChatCaps;
 
     /// The shell line the daemon runs: `user_args` as the user typed them,
-    /// conversation `session` (resumed or started), each argument quoted
-    /// with `quote` for the shell that runs it.
-    fn command(
-        &self,
-        user_args: &str,
-        session: &str,
-        resume: bool,
-        model: Option<&str>,
-        mode: Option<PermissionMode>,
-        quote: fn(&str) -> String,
-    ) -> String;
+    /// then how `start` says it starts, each argument quoted with `quote`
+    /// for the shell that runs it.
+    fn command(&self, user_args: &str, start: &Start, quote: fn(&str) -> String) -> String;
 
     /// The lines written before anything the user sends, in conversation
     /// `session`: resumed with `resume`, else it may get another id. It runs
@@ -72,6 +91,26 @@ pub trait ChatDriver: Send {
         false
     }
 
+    /// Where a rewind to before user message `prompt` (its id) of the
+    /// conversation saved at `saved` cuts: the last entry kept, `Some(None)`
+    /// when nothing is; `None` when it can't be found.
+    fn rewind_point(&self, _saved: &Path, _prompt: &str) -> Option<Option<String>> {
+        None
+    }
+
+    /// The line that asks the running agent `control` (its answer comes to
+    /// [`crate::Transcript::replies`]); `None` when it can't be asked.
+    fn control_line(&mut self, _control: &crate::Control) -> Option<String> {
+        None
+    }
+
+    /// Where a fork of the conversation saved at `saved` from its latest
+    /// response cuts (see [`Fork::through`]), and when that entry was saved
+    /// (ms since the Unix epoch); `None` when it can't fork yet.
+    fn fork_point(&self, _saved: &Path) -> Option<(String, Option<u64>)> {
+        None
+    }
+
     fn answer_line(&self, ask: &Ask, answer: &Answer) -> Option<String>;
 
     fn elicit_line(&self, e: &Elicit, answer: &ElicitAnswer) -> Option<String>;
@@ -81,6 +120,32 @@ pub trait ChatDriver: Send {
     fn mode_line(&self, mode: PermissionMode) -> Option<String>;
 
     fn model_line(&self, model: &str) -> Option<String>;
+
+    /// Run at effort level `effort` (a model's [`crate::Model::efforts`]) from now on.
+    fn effort_line(&self, _effort: &str) -> Option<String> {
+        None
+    }
+
+    /// Run in the fast mode, or not, from now on (a model's [`crate::Model::fast`]).
+    fn fast_line(&self, _on: bool) -> Option<String> {
+        None
+    }
+
+    /// Turn Ultracode on or off from now on (see [`crate::Settings::ultracode`]).
+    fn ultracode_line(&self, _on: bool) -> Option<String> {
+        None
+    }
+
+    /// The model and effort the user picked: for an agent told them with
+    /// each message, rather than by [`Self::model_line`].
+    fn choose(&mut self, _model: Option<&str>, _effort: Option<&str>) {}
+
+    /// The shell line that runs the agent only to ask what it offers, and
+    /// the lines to write to it: folding its answers fills
+    /// [`Transcript::models`]. `None` when it doesn't say.
+    fn probe(&mut self, _quote: fn(&str) -> String) -> Option<(String, Vec<String>)> {
+        None
+    }
 
     /// Forget what was folded so far: the transcript it folded into starts over.
     fn reset(&mut self);
@@ -99,6 +164,8 @@ pub trait ChatDriver: Send {
 pub enum Said {
     TurnStarted,
     TurnEnded,
+    /// The turn that ended did so by itself: neither stopped nor failed.
+    Done,
     /// The conversation is now this one.
     Session(String),
     /// A request waits for the user, by id.
@@ -251,7 +318,18 @@ mod tests {
     fn codex_has_a_chat_driver() {
         let d = chat_driver("codex").unwrap();
         assert_eq!(d.agent(), "codex");
-        assert_eq!(d.caps(), ChatCaps { permission_modes: false, models: false, elicitation: true, images: false, interrupt: true });
+        assert_eq!(
+            d.caps(),
+            ChatCaps {
+                permission_modes: false,
+                models: true,
+                elicitation: true,
+                images: false,
+                interrupt: true,
+                steer: true,
+                rewind: false
+            }
+        );
     }
 
     #[test]
@@ -264,7 +342,10 @@ mod tests {
     fn claude_driver_caps_are_all_on() {
         let d = chat_driver("claude").unwrap();
         assert_eq!(d.agent(), "claude");
-        assert_eq!(d.caps(), ChatCaps { permission_modes: true, models: true, elicitation: true, images: true, interrupt: true });
+        assert_eq!(
+            d.caps(),
+            ChatCaps { permission_modes: true, models: true, elicitation: true, images: true, interrupt: true, steer: true, rewind: true }
+        );
     }
 
     #[test]
@@ -272,7 +353,7 @@ mod tests {
         let mut d = chat_driver("claude").unwrap();
         let mut t = Transcript::default();
         let (uuid, _) = d.user_line("s", "hi", &[]);
-        t.push_user("hi", Vec::new());
+        t.push_user("hi", Vec::new(), None);
         let replay = serde_json::json!({"type":"user","uuid":uuid,"message":{"role":"user","content":[{"type":"text","text":"hi"}]}});
         d.fold_line(&mut t, &replay.to_string());
         assert_eq!(t.entries.len(), 1, "{:?}", t.entries);

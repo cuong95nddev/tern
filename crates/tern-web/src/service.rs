@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 const LOCK: &str = "web.lock";
-const STATUS: &str = "web.json";
+pub(crate) const STATUS: &str = "web.json";
 /// The app's own choice, kept to start the server again at its next launch:
 /// there (any content) or missing (off). A server started by hand leaves it
 /// be.

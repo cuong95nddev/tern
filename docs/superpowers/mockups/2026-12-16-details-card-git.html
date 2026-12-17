@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Details card: git rows</title>
+<!-- Follows 2026-12-16-details-card.html. Names have a line of their own; the numbers go under them, so they
+     never take a name's room. -->
+<style>
+  :root { --bg:#212121; --fg:#ececec; --fg80:#ecececcc; --dim:#8f8f8f; --border:#3a3a3a; --line:#ffffff12; --hover:#ffffff14; --pop:#2a2a2a; --green:#40c977; --red:#ff6b6b; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 28px; background: #161616; color: var(--fg); font: 14px -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, sans-serif; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 24px 20px; max-width: 1280px; margin: 0 auto; }
+  h2 { margin: 0 0 10px; font-size: 13px; font-weight: 600; }
+  .win { background: var(--bg); border: 1px solid #303030; border-radius: 14px; padding: 20px; display: flex; justify-content: center; align-items: flex-start; min-height: 250px; }
+  .card { --u: 1px; width: calc(220 * var(--u)); background: var(--pop); border: 1px solid var(--border); border-radius: calc(13 * var(--u)); box-shadow: 0 10px 30px #0005; font-size: calc(13 * var(--u)); font-weight: 500; color: var(--fg80); }
+  .card.big { --u: 1.3px; }
+  svg { width: calc(15 * var(--u)); height: calc(15 * var(--u)); stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex: none; color: var(--dim); }
+  .sec { padding: calc(5 * var(--u)); } .sec + .sec { border-top: 1px solid var(--line); }
+  .row { display: flex; border-radius: calc(8 * var(--u)); } .row.go:hover { background: var(--hover); cursor: pointer; }
+  .main { flex: 1; min-width: 0; display: flex; gap: calc(8 * var(--u)); padding: calc(5 * var(--u)) calc(6 * var(--u)); }
+  .main > svg { margin-top: calc(1.5 * var(--u)); }
+  .text { flex: 1; min-width: 0; line-height: calc(18 * var(--u)); }
+  /* A name has one line, then it is cut */
+  .name, .sub { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .sub { font-weight: 400; font-size: calc(12 * var(--u)); line-height: calc(17 * var(--u)); color: var(--dim); }
+  .nums { display: flex; flex-wrap: wrap; gap: 0 calc(8 * var(--u)); font-size: calc(12 * var(--u)); line-height: calc(17 * var(--u)); font-variant-numeric: tabular-nums; color: var(--dim); }
+  .a { color: var(--green); } .d { color: var(--red); }
+  .end { width: calc(24 * var(--u)); height: calc(28 * var(--u)); display: grid; place-items: center; flex: none; border-radius: calc(8 * var(--u)); } .end:hover { background: var(--hover); cursor: pointer; }
+  .end svg { width: calc(14 * var(--u)); height: calc(14 * var(--u)); }
+  .quiet { color: var(--dim); }
+  /* As it is now */
+  .old .text { display: flex; gap: calc(8 * var(--u)); white-space: nowrap; } .old .name { display: block; flex: 1; min-width: 0; text-overflow: ellipsis; } .old .nums { flex-wrap: nowrap; flex: none; line-height: calc(18 * var(--u)); }
+</style>
+</head>
+<body>
+<div class="grid" id="g"></div>
+<script>
+const P = {
+  folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+  tree: '<path d="M9 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v3"/><circle cx="13" cy="12" r="2"/><circle cx="20" cy="19" r="2"/><path d="M13 14v2a3 3 0 0 0 3 3h2"/>',
+  out: '<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+  branch: '<path d="M6 3v12"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
+  commit: '<circle cx="12" cy="12" r="3"/><path d="M3 12h6M15 12h6"/>', up: '<path d="m5 12 7-7 7 7M12 19V5"/>',
+  check: '<path d="M20 6 9 17l-5-5"/>', down: '<path d="m6 9 6 6 6-6"/>', plus: '<path d="M5 12h14M12 5v14"/>',
+}
+const i = n => `<svg viewBox="0 0 24 24">${P[n]}</svg>`
+const nums = ([up, a, d] = []) => up || a || d ? `<div class="nums">${up ? `<span>↑${up}</span>` : ''}${a ? `<span class="a">+${a}</span>` : ''}${d ? `<span class="d">-${d}</span>` : ''}</div>` : ''
+const row = (icon, name, { sub, n, end = 'down', quiet } = {}) => `<div class="row ${end === 'out' ? '' : 'go'}" title="${name}${sub ? ' · ' + sub : ''}"><div class="main">${i(icon)}<div class="text ${quiet ? 'quiet' : ''}"><div class="name">${name}</div>${sub ? `<div class="sub">${sub}</div>` : ''}${nums(n)}</div></div>${end ? `<div class="end">${i(end)}</div>` : ''}</div>`
+const card = (rows, cls = '') => `<div class="card ${cls}"><div class="sec">${rows.join('')}</div><div class="sec">${row('plus', 'Add script', { end: '', quiet: 1 })}</div></div>`
+const place = (name, sub, icon = 'tree') => row(icon, name, { sub, end: 'out' })
+const commit = row('commit', 'Commit…')
+const long = 'feat/TERN-1482-offline-sync-conflict-resolution'
+const huge = 'feat/TERN-1482-offline-sync-conflict-resolution-for-shared-workspaces-with-retry'
+const cases = [
+  ['Now', card([place('tern'), row('branch', 'main', { n: [20, 20899, 4633] }), commit], 'old')],
+  ['New', card([place('tern'), row('branch', 'main', { n: [20, 20899, 4633] }), commit])],
+  ['Nothing changed', card([place('tern'), row('branch', 'main'), row('check', 'Up to date', { quiet: 1 })])],
+  ['Worktree, long branch', card([place('tern', 'worktree offline-sync'), row('branch', long, { n: [3, 71, 2] }), commit])],
+  ['Very long names', card([place('clinical-trial-data-platform-monorepo', 'worktree offline-sync-conflict-resolution'), row('branch', huge, { n: [128, 120899, 94633] }), row('commit', 'Commit…')])],
+  ['Several repositories, one branch', card([place('tern-ws', 'feat/offline-sync'), row('branch', 'backend', { n: [2, 20899, 4633] }), row('branch', 'frontend', { n: [0, 18, 5] }), row('branch', 'shared', { n: [2] })])],
+  ['Several repositories, other branches', card([place('tern-ws', 'feat/offline-sync'), row('branch', 'backend', { n: [0, 71, 2] }), row('branch', 'frontend', { sub: long, n: [1, 18, 5] }), row('branch', 'docs', { sub: 'detached', n: [0, 4, 0] })])],
+  ['Pushing', card([place('tern'), row('branch', 'main', { n: [20] }), row('up', 'Pushing main…', { quiet: 1 })])],
+  ['No repository', card([place('Downloads', '', 'folder')])],
+  ['Interface font at 17', card([place('tern'), row('branch', 'main', { n: [20, 20899, 4633] }), commit], 'big')],
+]
+g.innerHTML = cases.map(([t, h]) => `<div><h2>${t}</h2><div class="win">${h}</div></div>`).join('')
+</script>
+</body>
+</html>

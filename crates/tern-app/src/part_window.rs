@@ -137,7 +137,7 @@ impl Render for PartWindow {
             self.title = title;
         }
         crate::style::sync_backdrop(&mut self.backdrop, window, cx);
-        let part = template::render_part(&self.part, ws.read(cx).arranged_scope(self.ws.clone()), cx);
+        let part = template::render_part(&self.part, ws.read(cx).arranged_scope(self.ws.clone(), cx), cx);
         let body = template::render(
             "part_window",
             template::Scope::new("part_window").slot("part", part),
@@ -161,6 +161,16 @@ impl Render for PartWindow {
             .on_action(dock)
             // Already in a window of its own.
             .on_action(|_: &PopOutPart, _, _| {})
+            // A link clicked here opens in its workspace, in its window.
+            .on_action({
+                let ws = self.ws.clone();
+                move |a: &crate::browser::OpenBrowser, _: &mut Window, cx: &mut App| {
+                    let id = ws.upgrade().map(|w| w.entity_id());
+                    if !crate::main_window::open_browser(&a.0, id, cx) {
+                        cx.open_url(&a.0);
+                    }
+                }
+            })
             .child(body)
             .into_any_element()
     }

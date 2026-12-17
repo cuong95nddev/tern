@@ -65,7 +65,7 @@ pub enum Handoff {
 /// How a Claude tab keeps its conversation's context window in bounds (see
 /// `tern_bridge::context`): when `on`, past `limit` percent Claude is asked
 /// for a handoff, and with `auto_switch` the tab then goes on in a fresh
-/// conversation. Set from the usage bar's context ring.
+/// conversation. Set from its context ring.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ContextGuard {
     pub on: bool,
@@ -347,6 +347,14 @@ pub fn working_label(d: std::time::Duration) -> String {
     }
 }
 
+/// The instant of `ms` milliseconds since the Unix epoch (None when it is
+/// in the future or too far back for this clock).
+pub fn instant_of_epoch_ms(ms: u64) -> Option<std::time::Instant> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+    let ago = now.checked_sub(std::time::Duration::from_millis(ms))?;
+    std::time::Instant::now().checked_sub(ago)
+}
+
 /// How long ago something happened, compact: `now`, `5m`, `3h`, `2d`.
 pub fn ago_label(d: std::time::Duration) -> String {
     let m = d.as_secs() / 60;
@@ -454,6 +462,23 @@ pub fn start_line(d: &tern_agent::Descriptor, user: &str) -> String {
     line
 }
 
+/// The arguments that start `agent` with its model `model` at effort
+/// `effort`, in shell syntax; empty for an agent Tern can't tell.
+pub fn model_args(agent: &AgentId, model: Option<&str>, effort: Option<&str>) -> String {
+    let args: Vec<String> = match agent.as_str() {
+        tern_agent::CLAUDE => {
+            let model = model.into_iter().flat_map(|m| ["--model".to_owned(), m.to_owned()]);
+            model.chain(effort.into_iter().flat_map(|e| ["--effort".to_owned(), e.to_owned()])).collect()
+        },
+        tern_agent::CODEX => {
+            let model = model.into_iter().flat_map(|m| ["-m".to_owned(), m.to_owned()]);
+            model.chain(effort.into_iter().flat_map(|e| ["-c".to_owned(), format!("model_reasoning_effort={e}")])).collect()
+        },
+        _ => vec![],
+    };
+    args.iter().map(|a| shell_word(a)).collect::<Vec<_>>().join(" ")
+}
+
 /// The shell line for agent `d` where Tern has no integration for it: its
 /// command, then the user's own arguments `user` as typed.
 pub fn plain_line(d: &tern_agent::Descriptor, user: &str) -> String {
@@ -511,16 +536,25 @@ pub fn read_screen(id: &AgentId, title: &str, bottom: &str) -> Option<ActivitySt
     })
 }
 
+/// Where agent `id`'s logo is among the assets, in the colors for `theme`.
+pub fn logo_path(id: &AgentId, theme: &Theme) -> Option<String> {
+    let registry = tern_agent::registry();
+    let logo = registry.get(id.as_str()).and_then(|d| d.logo.as_ref()).map(|l| if theme.is_dark() { &l.dark } else { &l.light });
+    logo.map(|stem| format!("agents/{stem}.svg")).filter(|p| asset(p).is_some())
+}
+
 /// Agent `id`'s logo in full color, icon-sized (an image rather than an
 /// `Icon`, which tints every path one color); a terminal icon for an
 /// agent with no logo Tern has.
 pub fn agent_icon(id: &AgentId, theme: &Theme) -> AnyElement {
-    let registry = tern_agent::registry();
-    let logo = registry.get(id.as_str()).and_then(|d| d.logo.as_ref()).map(|l| if theme.is_dark() { &l.dark } else { &l.light });
-    let path = logo.map(|stem| format!("agents/{stem}.svg")).filter(|p| asset(p).is_some());
-    match path {
-        Some(path) => img(path).size_3p5().flex_shrink_0().into_any_element(),
-        None => Icon::new(IconName::SquareTerminal).size_3p5().text_color(theme.muted_foreground).into_any_element(),
+    agent_icon_sized(id, 14., theme)
+}
+
+/// [`agent_icon`], `size` pixels wide.
+pub fn agent_icon_sized(id: &AgentId, size: f32, theme: &Theme) -> AnyElement {
+    match logo_path(id, theme) {
+        Some(path) => img(path).size(px(size)).flex_shrink_0().into_any_element(),
+        None => Icon::new(IconName::SquareTerminal).size(px(size)).text_color(theme.muted_foreground).into_any_element(),
     }
 }
 
@@ -544,6 +578,10 @@ mod tests {
         assert_eq!(super::plain_line(&d, "--model 'x y'"), "gemini --a --model 'x y'");
         let codex = tern_agent::Registry::builtin().get("codex").unwrap().clone();
         assert_eq!(super::start_line(&codex, "--search"), "codex --search {tern-settings}");
+        let args = |a: &str, m, e| super::model_args(&tern_agent::AgentId::new(a), m, e);
+        assert_eq!(args("claude", Some("opus"), Some("high")), "--model opus --effort high");
+        assert_eq!(args("codex", None, Some("low")), "-c model_reasoning_effort=low");
+        assert_eq!(args("gemini", Some("x"), None), "");
     }
 
     #[cfg(unix)]

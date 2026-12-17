@@ -3,18 +3,20 @@
 //! `themes` folder. Saving either applies it at once; a file that can't be
 //! read keeps what was applied and puts the reason in the status bar.
 //!
-//! Tern writes `settings.schema.json` (every key, with its meaning) and
-//! `README.md` there on each start, and the built-in themes under
-//! `reference/` as templates to copy into `themes/`.
+//! Tern writes `settings.schema.json` (every key, with its meaning),
+//! `theme.schema.json` and `README.md` there on each start, and the built-in
+//! themes under `reference/`. The built-in themes ship with Tern and can't be
+//! changed: the look is a theme's, and a theme of the user's starts from one
+//! with `"base"`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::highlighter::HighlightTheme;
-use gpui_kit::component::{ActiveTheme, Theme, ThemeColor, ThemeConfig, ThemeConfigColors, try_parse_color};
+use gpui_kit::component::{ActiveTheme, Theme, ThemeColor, ThemeConfig, try_parse_color};
 use gpui_kit::*;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -27,12 +29,14 @@ use crate::terminal_view::TerminalLook;
 
 const SETTINGS: &str = "settings.json";
 const SCHEMA: &str = "settings.schema.json";
+/// The schema of a theme file in `themes/`.
+const THEME_SCHEMA: &str = "theme.schema.json";
 const README: &str = "README.md";
 const THEMES: &str = "themes";
 const REFERENCE: &str = "reference";
 const ELEMENTS_DOC: &str = "elements.md";
-pub const DEFAULT_THEME: &str = "Codex Dark";
-const LIGHT_THEME: &str = "Codex Light";
+pub const DEFAULT_THEME: &str = "Dark";
+const LIGHT_THEME: &str = "Light";
 
 /// `settings.json`. Every key is optional; a missing one keeps Tern's default.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -41,10 +45,10 @@ pub struct SettingsFile {
     /// The schema this file follows (`./settings.schema.json`).
     #[serde(rename = "$schema")]
     pub schema: Option<String>,
-    /// The theme: "Codex Dark", "Codex Light", or the `name` of a theme in a
+    /// The theme: "Dark", "Light", or the `name` of a theme in a
     /// `themes/*.json` file; or `{"light": …, "dark": …}`, one for each of
     /// the system's light and dark appearance, following it as it changes
-    /// (the default: Codex Light and Codex Dark).
+    /// (the default: Light and Dark).
     pub theme: Option<ThemeSetting>,
     /// The window's own text: panels, tabs, menus, dialogs.
     pub ui: UiSettings,
@@ -54,69 +58,48 @@ pub struct SettingsFile {
     pub terminal: TerminalSettings,
     /// Where the side panels sit.
     pub layout: LayoutSettings,
-    /// Shared values that elements point at with `"$name"`: the built-in
-    /// ones (`row_height`, `bar_background`, …; see `reference/elements.md`)
-    /// or new ones of your own. A value is a number (pixels), `"0.875rem"`, a
-    /// color, text, or `"$name"` of another token, an element property
-    /// (`"$explorer.row.height"`) or a theme color (`"$muted.foreground"`);
-    /// a color `"$name/NN"` is that color at NN% of its opacity.
-    #[schemars(with = "BTreeMap<String, serde_json::Value>")]
-    pub tokens: BTreeMap<String, serde_json::Value>,
-    /// Each element's own properties over its defaults, by element:
-    /// `{"explorer.row": {"height": 26, "text": "#e0e0e0"}}`. Values are
-    /// as in `tokens`.
-    #[schemars(with = "BTreeMap<String, BTreeMap<String, serde_json::Value>>")]
-    pub elements: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
-    /// The window's parts as trees of boxes, by name, over the built-in ones
-    /// (see `reference/templates.md` and `reference/templates.json`).
-    pub templates: BTreeMap<String, crate::template::Spec>,
-    /// Keyframe sets a box runs with `animation` (or `on`), by name:
-    /// `{"pulse": {"0%": {"opacity": 1}, "50%": {"opacity": 0.6}, "100%": {"opacity": 1}}}`.
-    /// A stop's properties are any box property (colors, lengths, `opacity`)
-    /// and `translate_x`, `translate_y` (pixels), `scale`, `rotate` (degrees).
-    #[schemars(with = "BTreeMap<String, BTreeMap<String, BTreeMap<String, serde_json::Value>>>")]
-    pub animations: crate::template::RawAnimations,
-    /// Small figures that move over a template's `actor` stage, by name.
-    pub actors: BTreeMap<String, crate::template::ActorSpec>,
-    /// HTML files of templates (`["ui/agents.html"]`, relative to this
-    /// folder): each `<template name="…">` is a template over the built-in
-    /// ones, the stylesheets in `css` style them. See `README.md`.
-    pub html: Vec<String>,
-    /// CSS files for the templates in `html`, and the `--name` tokens and
-    /// `@keyframes` they define.
-    pub css: Vec<String>,
-    /// Icons to replace everywhere, by name (`folder`, `agents/claude.svg`):
-    /// with another bundled icon's name, or a `.svg` file (absolute, `~/…`,
-    /// or relative to this folder). An icon already drawn changes at the
-    /// moment it is saved.
-    pub icons: BTreeMap<String, String>,
-    /// Icons and colors of files: by file name (`cargo.toml`), `.ext`, a
-    /// folder's `name/`, or `/` for every folder. Each key takes `icon` (as in
-    /// `icons`) and `color`.
-    pub file_icons: BTreeMap<String, crate::file_icons::FileLook>,
-    /// What to write in place of a text Tern shows, by the whole text
-    /// (`"Explorer"`, `"No agents running"`): titles, labels, tooltips, menus.
-    pub texts: BTreeMap<String, String>,
-    /// UI colors over the theme's, by theme key (`background`, `border`,
-    /// `tab_bar.background`, `list.active.background`, …). A value is
-    /// `#rrggbb`, `#rrggbbaa`, or a Tailwind name like `neutral-800` or
-    /// `blue-500/50`.
-    #[schemars(with = "ThemeConfigColors")]
-    pub colors: BTreeMap<String, String>,
+    /// The look of a theme, which this file once took too: read only to
+    /// say they are no longer applied here (see `moved_look`). They go in a
+    /// theme of your own in `themes/` now.
+    #[schemars(skip)]
+    pub tokens: serde_json::Value,
+    #[schemars(skip)]
+    pub elements: serde_json::Value,
+    #[schemars(skip)]
+    pub templates: serde_json::Value,
+    #[schemars(skip)]
+    pub animations: serde_json::Value,
+    #[schemars(skip)]
+    pub actors: serde_json::Value,
+    #[schemars(skip)]
+    pub html: serde_json::Value,
+    #[schemars(skip)]
+    pub css: serde_json::Value,
+    #[schemars(skip)]
+    pub icons: serde_json::Value,
+    #[schemars(skip)]
+    pub file_icons: serde_json::Value,
+    #[schemars(skip)]
+    pub texts: serde_json::Value,
+    #[schemars(skip)]
+    pub colors: serde_json::Value,
     /// Language servers for file tabs (go to definition, implementations,
     /// super method, gutter icons).
     pub lsp: LspSettings,
     /// The agents panel.
     pub agents: AgentsSettings,
-    /// The floating workspace (⌘⌥A), a workspace of its own over the window's.
+    /// The floating workspace: tabs at no folder, first in the agents panel.
     pub floating: FloatingSettings,
+    /// Browser tabs: where web links open.
+    pub browser: crate::browser::BrowserConfig,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct FloatingSettings {
     /// The folder the floating workspace's new terminals start in (default:
-    /// your home folder; `~/…` works).
+    /// `~/Tern`, made with a starter CLAUDE.md the first time; `~` is your
+    /// home folder, `~/…` works).
     pub cwd: Option<String>,
 }
 
@@ -128,16 +111,48 @@ pub struct FloatingConfig {
 
 impl Global for FloatingConfig {}
 
-/// The folder `floating.cwd` names: `home` when it is empty or isn't a
-/// folder; a leading `~` stands for `home`, and a relative path is in it.
+/// The floating workspace's folder when `floating.cwd` is unset, in home.
+const FLOATING_DIR: &str = "Tern";
+
+/// What the default folder starts with: the context its agents read.
+const FLOATING_CLAUDE_MD: &str = "# Tern home
+
+This folder is where Tern's sessions not tied to a project run (the + at the
+top of the agents panel). Agents started here read this file: keep here what
+any of them should know about your machine and your work.
+
+## Projects
+
+<!-- Your repositories and what each is, e.g.:
+- ~/ws/app: the web app (Next.js)
+-->
+
+## Notes
+
+<!-- Conventions, accounts, hosts, anything an agent here should know. -->
+";
+
+/// The folder `floating.cwd` names: `~/Tern` when it is unset or empty,
+/// `home` when it names no folder; a leading `~` stands for `home`, and a
+/// relative path is in it.
 pub fn floating_root(setting: Option<&str>, home: &Path) -> PathBuf {
-    let Some(s) = setting.map(str::trim).filter(|s| !s.is_empty()) else { return home.to_owned() };
+    let Some(s) = setting.map(str::trim).filter(|s| !s.is_empty()) else { return home.join(FLOATING_DIR) };
     let path = match s.strip_prefix('~') {
         Some("") => home.to_owned(),
         Some(rest) if rest.starts_with('/') || rest.starts_with('\\') => home.join(&rest[1..]),
         _ => home.join(s),
     };
     if path.is_dir() { path } else { home.to_owned() }
+}
+
+/// Make the default floating folder, with its starter CLAUDE.md.
+fn make_floating_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let md = dir.join("CLAUDE.md");
+    if !md.exists() {
+        std::fs::write(md, FLOATING_CLAUDE_MD)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -158,11 +173,72 @@ pub struct AgentsSettings {
     pub args: Option<std::collections::BTreeMap<String, String>>,
     /// The context limit every agent tab starts with, in percent of its
     /// context window (5 to 100; none or 0: off). A tab can still set its
-    /// own from the ring beside its usage bar.
+    /// own from its context ring.
     pub context_limit: Option<u8>,
     /// Over that limit, the agent writes a handoff and goes on in a fresh
     /// conversation by itself (default true); else it only stops.
     pub context_auto_switch: Option<bool>,
+    /// A new agent tab opens as Tern's own chat instead of the agent in a
+    /// terminal, for agents that have one (default false).
+    pub open_as_chat: Option<bool>,
+    /// Settle a thread by itself once idle this many days (default 7; 0:
+    /// never). Pinned ones stay.
+    pub auto_settle_days: Option<u32>,
+    /// How wide a chat's column is: "comfortable" (the default, the
+    /// `chat.lane` element's `max_width`), "wide", or "full" (the whole tab).
+    pub chat_width: Option<ChatWidth>,
+    /// The size of a chat's text in pixels, 12 to 28 (default: the theme's,
+    /// the `chat.reply` element's `font_size`). Its buttons and labels follow,
+    /// up to 20.
+    pub chat_font_size: Option<f32>,
+}
+
+/// How wide a chat's column is (`agents.chat_width`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, serde::Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatWidth {
+    #[default]
+    Comfortable,
+    Wide,
+    Full,
+}
+
+impl ChatWidth {
+    pub const ALL: [ChatWidth; 3] = [ChatWidth::Comfortable, ChatWidth::Wide, ChatWidth::Full];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ChatWidth::Comfortable => "Comfortable",
+            ChatWidth::Wide => "Wide",
+            ChatWidth::Full => "Full",
+        }
+    }
+
+    /// Its name in `settings.json`.
+    pub fn key(self) -> &'static str {
+        match self {
+            ChatWidth::Comfortable => "comfortable",
+            ChatWidth::Wide => "wide",
+            ChatWidth::Full => "full",
+        }
+    }
+
+    /// The `chat.lane` `max_width` it sets over the theme's; Comfortable
+    /// keeps the theme's own.
+    fn lane_max_width(self) -> Option<&'static str> {
+        match self {
+            ChatWidth::Comfortable => None,
+            ChatWidth::Wide => Some("1152"),
+            // No window is this wide: the column fills the tab.
+            ChatWidth::Full => Some("100000"),
+        }
+    }
+
+    /// Saves it in `settings.json` (the default leaves the key out).
+    pub fn save(self, cx: &mut App) {
+        let value = (self != ChatWidth::default()).then(|| self.key().into());
+        set_value(&["agents", "chat_width"], value, cx);
+    }
 }
 
 /// What the agents panel shows under each agent, as the settings make it.
@@ -176,6 +252,14 @@ pub struct AgentsConfig {
     pub args: std::collections::BTreeMap<String, String>,
     /// The context guard a new agent tab starts with.
     pub guard: crate::agents::ContextGuard,
+    /// `agents.open_as_chat`: a new agent tab opens as a chat.
+    pub open_as_chat: bool,
+    /// `agents.auto_settle_days`: 0 never settles a thread by itself.
+    pub auto_settle_days: u32,
+    /// `agents.chat_width`.
+    pub chat_width: ChatWidth,
+    /// `agents.chat_font_size`, when one is picked.
+    pub chat_font_size: Option<f32>,
 }
 
 impl Global for AgentsConfig {}
@@ -196,6 +280,10 @@ pub fn agents_config(s: &AgentsSettings) -> AgentsConfig {
         default: s.default.clone(),
         args: s.args.clone().unwrap_or_default(),
         guard: crate::agents::ContextGuard::from_setting(s.context_limit, s.context_auto_switch),
+        open_as_chat: s.open_as_chat.unwrap_or(false),
+        auto_settle_days: s.auto_settle_days.unwrap_or(7),
+        chat_width: s.chat_width.unwrap_or_default(),
+        chat_font_size: s.chat_font_size.map(|n| n.clamp(crate::chat_settings::TEXT_SIZES.0, crate::chat_settings::TEXT_SIZES.1)),
     }
 }
 
@@ -249,6 +337,12 @@ pub struct UiSettings {
     /// Jump animations to their end and stop the endless ones (default: the
     /// system's Reduce Motion setting on macOS, else false).
     pub reduce_motion: Option<bool>,
+    /// Below 1, the desktop shows through the window (default: the theme's
+    /// `window.background_opacity`, else 1).
+    pub window_opacity: Option<f32>,
+    /// How much the desktop behind a see-through window is blurred, in
+    /// points (default: the theme's `window.background_blur`, else 20).
+    pub window_blur: Option<f32>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -279,8 +373,10 @@ pub struct TerminalSettings {
     /// Programs may read the clipboard through OSC 52 (default false);
     /// copying to it is always allowed.
     pub clipboard_read: bool,
-    /// Terminal colors over the theme's.
-    pub colors: TerminalColors,
+    /// A theme's terminal colors, which this file once took too (see
+    /// `SettingsFile::tokens`).
+    #[schemars(skip)]
+    pub colors: serde_json::Value,
 }
 
 /// A terminal palette: each color `#rrggbb`, a missing one keeps the theme's.
@@ -560,6 +656,63 @@ fn with_value(text: Option<&str>, path: &[&str], value: Option<serde_json::Value
 ")
 }
 
+/// `settings.json`'s `text` with what the Settings window once wrote in a
+/// theme's place (the window's opacity and blur, in `elements.window`) moved
+/// to its own keys (`ui.window_opacity`, `ui.window_blur`), saved so.
+fn migrate(dir: &Path, text: String) -> String {
+    let Some(moved) = migrated(&text) else { return text };
+    if let Err(e) = std::fs::write(dir.join(SETTINGS), &moved) {
+        log::warn!("settings: can't save {SETTINGS} with its window opacity moved: {e}");
+    }
+    moved
+}
+
+/// `text` with `elements.window`'s opacity and blur moved to `ui` (a key
+/// already set there stays), or `None` when there are none.
+fn migrated(text: &str) -> Option<String> {
+    let root: serde_json::Value = serde_json::from_str(text).ok()?;
+    let window = root.get("elements")?.get("window")?.as_object()?;
+    let mut out = None::<String>;
+    for (old, new) in [("background_opacity", "window_opacity"), ("background_blur", "window_blur")] {
+        let Some(v) = window.get(old).filter(|v| v.is_number()) else { continue };
+        let mut t = out.take().unwrap_or_else(|| text.to_owned());
+        if root.get("ui").and_then(|u| u.get(new)).is_none() {
+            t = with_value(Some(&t), &["ui", new], Some(v.clone())).ok()?;
+        }
+        out = Some(with_value(Some(&t), &["elements", "window", old], None).ok()?);
+    }
+    out
+}
+
+/// The keys of a theme's look `settings.json` still has, which it no longer
+/// applies.
+fn moved_look(s: &SettingsFile) -> Vec<&'static str> {
+    let set = |v: &serde_json::Value| match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::Object(m) => !m.is_empty(),
+        serde_json::Value::Array(a) => !a.is_empty(),
+        _ => true,
+    };
+    [
+        ("tokens", &s.tokens),
+        ("elements", &s.elements),
+        ("templates", &s.templates),
+        ("animations", &s.animations),
+        ("actors", &s.actors),
+        ("html", &s.html),
+        ("css", &s.css),
+        ("icons", &s.icons),
+        ("file_icons", &s.file_icons),
+        ("texts", &s.texts),
+        ("colors", &s.colors),
+        ("terminal.colors", &s.terminal.colors),
+    ]
+    .into_iter()
+    .filter(|(_, v)| set(v))
+    .map(|(k, _)| k)
+    .collect()
+}
+
 /// Removes the key at `path`, and the objects on the way that it leaves empty.
 fn remove_at(obj: &mut serde_json::Map<String, serde_json::Value>, path: &[&str]) {
     match path {
@@ -586,7 +739,7 @@ fn load(cx: &mut App) {
     let (dir, mono_font) = (dir.as_path(), &mono_font);
     let mut problems = vec![];
     let settings = match std::fs::read_to_string(dir.join(SETTINGS)) {
-        Ok(text) => match serde_json::from_str::<SettingsFile>(&text) {
+        Ok(text) => match serde_json::from_str::<SettingsFile>(&migrate(dir, text)) {
             Ok(s) => s,
             Err(e) => {
                 set_error(Some(format!("{SETTINGS}: {e}")), cx);
@@ -600,11 +753,15 @@ fn load(cx: &mut App) {
         },
     };
 
-    let mut themes = builtin_themes();
-    for (name, theme) in user_themes(&dir.join(THEMES), &mut problems) {
-        themes.retain(|(n, _)| *n != name);
-        themes.push((name, theme));
+    let moved = moved_look(&settings);
+    if !moved.is_empty() {
+        problems.push(format!(
+            "{SETTINGS}: {} no longer apply here, they are a theme's look: put them in a theme of yours in {THEMES}/ \
+             (\"base\": \"{DEFAULT_THEME}\" starts it from {DEFAULT_THEME}; {DEFAULT_THEME} and {LIGHT_THEME} change only with Tern)",
+            moved.join(", ")
+        ));
     }
+    let themes = all_themes(&dir.join(THEMES), &mut problems);
     let follow = |light: &str, dark: &str, cx: &mut App| -> (SharedString, Option<bool>) {
         // The system's appearance, not the one last forced on the app.
         cx.set_window_appearance(None);
@@ -632,16 +789,20 @@ fn load(cx: &mut App) {
 
     cx.global_mut::<Loader>().theme_elements = theme.elements.clone();
     let reduce_motion = settings.ui.reduce_motion.unwrap_or_else(system_reduces_motion);
-    let markup = load_markup(dir, &theme, &settings, reduce_motion, &mut problems);
-    let over = overrides(&theme, &settings, &markup.tokens, &mut problems);
-    let ui = match ui_config(&theme.ui, &settings, &over, &mut problems) {
-        Ok(ui) => ui,
-        Err(e) => {
-            set_error(Some(e), cx);
-            return;
-        },
-    };
-    let palette = terminal_palette(&theme, &settings.terminal.colors, &mut problems);
+    let markup = load_markup(dir, &theme, reduce_motion, &mut problems);
+    let mut over = overrides(&theme, &markup.tokens, &mut problems);
+    // The chat width chosen goes over the theme's column.
+    if let Some(w) = settings.agents.chat_width.and_then(ChatWidth::lane_max_width) {
+        over.elements.insert(("chat.lane", "max_width"), w.to_owned());
+    }
+    if let Some(v) = settings.ui.window_opacity {
+        over.elements.insert(("window", "background_opacity"), v.clamp(0., 1.).to_string());
+    }
+    if let Some(v) = settings.ui.window_blur {
+        over.elements.insert(("window", "background_blur"), v.max(0.).to_string());
+    }
+    let ui = ui_config(&theme.ui, &settings, &over);
+    let palette = terminal_palette(&theme, &mut problems);
     // The daemon's directory, made as the daemon wants it: one this made
     // with the default mode would keep it from starting.
     let written = tern_mux::paths::ensure_private_dir(&tern_mux::paths::mux_dir())
@@ -683,18 +844,16 @@ fn load(cx: &mut App) {
         // A see-through window: the theme's surfaces let the desktop show,
         // and so does every element drawn with them.
         Theme::update(cx, |t| see_through(&mut t.colors, opacity));
-        looks = style::resolve(&over, &cx.theme().colors, rem, dir, &mut vec![]);
+        let clear = style::resolve(&over, &cx.theme().colors, rem, dir, &mut vec![]);
+        looks = style::see_through_surfaces(&looks, &clear, &colors, &cx.theme().colors);
     }
     cx.set_global(looks);
     let mut specs = crate::template::builtin();
     specs.extend(theme.templates.clone());
     specs.extend(markup.templates.clone());
-    specs.extend(settings.templates.clone());
     let mut animations = theme.animations.clone();
     animations.extend(markup.animations.clone());
-    animations.extend(settings.animations.clone());
-    let mut actors = theme.actors.clone();
-    actors.extend(settings.actors.clone());
+    let actors = theme.actors.clone();
     let defs = crate::template::Defs { animations: Some(&animations), actors: Some(&actors) };
     let template_problems = problems.len();
     let templates = crate::template::compile_with(&specs, &defs, &style::Props::new(&over, &colors, dir), &mut problems);
@@ -705,11 +864,7 @@ fn load(cx: &mut App) {
         *p = markup.locate(p);
     }
     cx.set_global(templates);
-    let mut icons = theme.icons.clone();
-    icons.extend(settings.icons.clone());
-    let mut file_icons = theme.file_icons.clone();
-    file_icons.extend(settings.file_icons.clone());
-    let changed = crate::file_icons::set_overrides(&icons, &file_icons, dir, &mut problems);
+    let changed = crate::file_icons::set_overrides(&theme.icons, &theme.file_icons, dir, &mut problems);
     if !changed.is_empty() {
         bump_svg_generation();
         // The agents' logos are images, kept by the asset system.
@@ -717,18 +872,27 @@ fn load(cx: &mut App) {
             ImageSource::Resource(Resource::Embedded(path.into())).remove_asset(cx);
         }
     }
-    let mut texts = theme.texts.clone();
-    texts.extend(settings.texts.clone());
-    crate::template::set_texts(texts, cx);
+    crate::template::set_texts(theme.texts.clone(), cx);
     cx.set_global(crate::dock::LayoutLock(settings.layout.locked));
     cx.set_global(crate::diff_pane::DiffSplit(settings.editor.diff_split));
     let lsp = lsp_config(&settings.lsp);
     if cx.try_global::<LspConfig>() != Some(&lsp) {
         cx.set_global(lsp);
     }
-    cx.set_global(agents_config(&settings.agents));
+    let agents = agents_config(&settings.agents);
+    let width_changed = cx.try_global::<AgentsConfig>().is_some_and(|a| a.chat_width != agents.chat_width);
+    cx.set_global(agents);
+    // View ▸ Chat Width checks the one in effect.
+    if width_changed {
+        crate::menus::install(cx);
+    }
+    cx.set_global(settings.browser);
     let home = crate::dirs::home().unwrap_or_default();
-    let floating = FloatingConfig { cwd: floating_root(settings.floating.cwd.as_deref(), &home) };
+    let mut cwd = floating_root(settings.floating.cwd.as_deref(), &home);
+    if !cwd.is_dir() && make_floating_dir(&cwd).is_err() {
+        cwd = home.clone();
+    }
+    let floating = FloatingConfig { cwd };
     if cx.try_global::<FloatingConfig>() != Some(&floating) {
         cx.set_global(floating);
     }
@@ -798,12 +962,16 @@ fn set_error(error: Option<String>, cx: &mut App) {
 }
 
 /// Built-in theme sets kept as files, in the `themes/*.json` format:
-/// "Codex Dark" and "Codex Light", after the Codex app.
-const BUILTIN_SETS: [&str; 1] = [include_str!("themes/codex.json")];
+/// "Dark" and "Light", Tern's own (in the Codex app's colors).
+const BUILTIN_SETS: [&str; 1] = [include_str!("themes/default.json")];
 
 /// The themes Tern comes with: those in `BUILTIN_SETS`.
 fn builtin_themes() -> Vec<(SharedString, TernTheme)> {
-    BUILTIN_SETS.into_iter().flat_map(|set| parse_theme_set(set).expect("built-in theme set")).collect()
+    BUILTIN_SETS
+        .into_iter()
+        .flat_map(|set| raw_theme_set(set).expect("built-in theme set"))
+        .map(|t| parse_theme(t).expect("built-in theme"))
+        .collect()
 }
 
 /// A light palette (One Light's ANSI colors) on the light theme's white.
@@ -878,14 +1046,12 @@ impl TerminalColors {
 /// The theme's terminal palette with the settings' colors over it. A theme
 /// without one gets the dark or light palette on its own background and
 /// text colors.
-fn terminal_palette(theme: &TernTheme, over: &TerminalColors, problems: &mut Vec<String>) -> Palette {
+fn terminal_palette(theme: &TernTheme, problems: &mut Vec<String>) -> Palette {
     let base = if theme.ui.mode.is_dark() { colors_of(&Palette::default()) } else { light_terminal() };
     let derived = derive_from_ui(&theme.ui);
     let mut out: [Rgb; 21] = [Rgb { r: 0, g: 0, b: 0 }; 21];
-    for (i, (((name, b), (_, d)), ((_, t), (_, o)))) in
-        base.slots().iter().zip(derived.slots()).zip(theme.terminal.slots().iter().zip(over.slots())).enumerate()
-    {
-        let pick = [o, t, d, b].into_iter().flatten().find_map(|v| match parse_hex(v) {
+    for (i, ((name, b), ((_, d), (_, t)))) in base.slots().iter().zip(derived.slots().iter().zip(theme.terminal.slots())).enumerate() {
+        let pick = [t, d, b].into_iter().flatten().find_map(|v| match parse_hex(v) {
             Some(c) => Some(c),
             None => {
                 problems.push(format!("terminal color {name}: \"{v}\" is not #rrggbb"));
@@ -999,16 +1165,11 @@ fn ui_from_terminal(t: &TerminalColors) -> Option<(serde_json::Map<String, serde
 
 /// `tokens` and `elements` as the style resolver takes them. A value that is
 /// neither a number nor a string is reported and left out.
-fn overrides<'a>(
-    theme: &'a TernTheme,
-    s: &'a SettingsFile,
-    css_tokens: &'a BTreeMap<String, serde_json::Value>,
-    problems: &mut Vec<String>,
-) -> Overrides<'a> {
+fn overrides<'a>(theme: &'a TernTheme, css_tokens: &'a BTreeMap<String, serde_json::Value>, problems: &mut Vec<String>) -> Overrides<'a> {
     let mut over = Overrides::default();
-    // The theme's first, so the settings' go over them.
+    // The theme's first, so its stylesheets' tokens go over them.
     static NONE: BTreeMap<String, BTreeMap<String, serde_json::Value>> = BTreeMap::new();
-    for (tokens, elements) in [(&theme.tokens, &theme.elements), (css_tokens, &NONE), (&s.tokens, &s.elements)] {
+    for (tokens, elements) in [(&theme.tokens, &theme.elements), (css_tokens, &NONE)] {
         for (name, v) in tokens {
             match style::raw(v) {
                 Some(raw) => _ = over.tokens.insert(name.as_str(), raw),
@@ -1027,15 +1188,9 @@ fn overrides<'a>(
     over
 }
 
-/// Reads the HTML and CSS files the theme and the settings name (the theme's
-/// first) into templates, tokens and keyframes.
-fn load_markup(
-    dir: &Path,
-    theme: &TernTheme,
-    s: &SettingsFile,
-    reduce_motion: bool,
-    problems: &mut Vec<String>,
-) -> crate::template::Markup {
+/// Reads the HTML and CSS files the theme names into templates, tokens and
+/// keyframes.
+fn load_markup(dir: &Path, theme: &TernTheme, reduce_motion: bool, problems: &mut Vec<String>) -> crate::template::Markup {
     let mut read = |names: Vec<&String>| -> Vec<crate::template::MarkupSource> {
         let mut out = vec![];
         for name in names {
@@ -1046,8 +1201,8 @@ fn load_markup(
         }
         out
     };
-    let html = read(theme.html.iter().chain(&s.html).collect());
-    let css = read(theme.css.iter().chain(&s.css).collect());
+    let html = read(theme.html.iter().collect());
+    let css = read(theme.css.iter().collect());
     if html.is_empty() && css.is_empty() {
         return crate::template::Markup::default();
     }
@@ -1067,25 +1222,10 @@ fn terminal_font(theme: &ThemeConfig, t: &TerminalSettings, mono_font: &str) -> 
     (family, px(size))
 }
 
-/// The theme's UI config with the settings applied over it: colors, fonts,
-/// corner radii. An unknown color key or an unreadable color is an error.
-fn ui_config(theme: &ThemeConfig, s: &SettingsFile, over: &Overrides, problems: &mut Vec<String>) -> Result<ThemeConfig, String> {
-    let mut value = serde_json::to_value(theme).map_err(|e| e.to_string())?;
-    let known: HashSet<String> = match serde_json::to_value(ThemeConfigColors::default()) {
-        Ok(serde_json::Value::Object(m)) => m.into_iter().map(|(k, _)| k).collect(),
-        _ => HashSet::new(),
-    };
-    let colors = value.get_mut("colors").and_then(|c| c.as_object_mut()).ok_or("theme has no colors")?;
-    for (key, color) in &s.colors {
-        if !known.contains(key) {
-            problems.push(format!("colors: no key \"{key}\""));
-        } else if try_parse_color(color).is_err() {
-            problems.push(format!("colors.{key}: can't read \"{color}\""));
-        } else {
-            colors.insert(key.clone(), color.clone().into());
-        }
-    }
-    let mut config: ThemeConfig = serde_json::from_value(value).map_err(|e| e.to_string())?;
+/// The theme's UI config with the settings' fonts over it, and its corner
+/// radii from the tokens.
+fn ui_config(theme: &ThemeConfig, s: &SettingsFile, over: &Overrides) -> ThemeConfig {
+    let mut config = theme.clone();
     if let Some(f) = &s.ui.font_family {
         config.font_family = Some(f.clone().into());
     }
@@ -1114,94 +1254,215 @@ fn ui_config(theme: &ThemeConfig, s: &SettingsFile, over: &Overrides, problems: 
     if let Some(r) = style::token_px(over, "radius_lg", rem).filter(|v| *v >= px(0.)) {
         config.radius_lg = Some(f32::from(r).round() as usize);
     }
-    Ok(config)
+    config
 }
 
-/// The themes in `dir/*.json`, each file a theme set:
-/// `{"name": …, "themes": [{"name": …, "mode": "dark", "colors": {…}, "terminal": {…}}]}`.
-fn user_themes(dir: &Path, problems: &mut Vec<String>) -> Vec<(SharedString, TernTheme)> {
+/// The themes Tern comes with and those in `dir/*.json` (each file a theme
+/// set: `{"name": …, "themes": [{"name": …, "mode": "dark", "colors": {…},
+/// "terminal": {…}}]}`), with what is wrong in them. Tern's own themes ship
+/// with it and stay as they are: a theme of the user's of one of their
+/// names is left out. A theme with `"base"` is laid over that theme
+/// (Tern's or one of the user's), so it starts from it.
+fn all_themes(dir: &Path, problems: &mut Vec<String>) -> Vec<(SharedString, TernTheme)> {
+    let builtin_raw: Vec<serde_json::Value> =
+        BUILTIN_SETS.into_iter().flat_map(|set| raw_theme_set(set).expect("built-in theme set")).collect();
+    let mut themes = builtin_themes();
+    let builtin_names: Vec<SharedString> = themes.iter().map(|(n, _)| n.clone()).collect();
+
+    // The user's, by name (a later file's over an earlier one's), in order.
+    let mut user: Vec<(String, String, serde_json::Value)> = vec![];
+    for (file, raw) in user_raw_themes(dir, problems) {
+        let Some(name) = raw.get("name").and_then(|n| n.as_str()).map(str::to_owned) else {
+            problems.push(format!("{THEMES}/{file}: a theme has no \"name\""));
+            continue;
+        };
+        if let Some(own) = builtin_names.iter().find(|n| n.eq_ignore_ascii_case(&name)) {
+            problems.push(format!(
+                "{THEMES}/{file}: \"{name}\" is a theme Tern comes with, which changes only with Tern; \
+                 give yours another name (with \"base\": \"{own}\" to start from it)"
+            ));
+            continue;
+        }
+        user.retain(|(n, _, _)| *n != name);
+        user.push((name, file, raw));
+    }
+
+    for (name, file, _) in &user {
+        let mut chain = vec![];
+        match resolve_theme(name, &user, &builtin_raw, &mut chain).and_then(parse_theme) {
+            Ok((name, theme)) => themes.push((name, theme)),
+            Err(e) => problems.push(format!("{THEMES}/{file}: {name}: {e}")),
+        }
+    }
+    themes
+}
+
+/// Theme `name` of the user's with its `base` laid under it, all the way
+/// down. `chain` holds the themes on the way, to catch one based on itself.
+fn resolve_theme(
+    name: &str,
+    user: &[(String, String, serde_json::Value)],
+    builtin: &[serde_json::Value],
+    chain: &mut Vec<String>,
+) -> Result<serde_json::Value, String> {
+    if chain.iter().any(|n| n == name) {
+        chain.push(name.to_owned());
+        return Err(format!("its \"base\" comes back to it ({})", chain.join(" → ")));
+    }
+    chain.push(name.to_owned());
+    let named = |v: &serde_json::Value| v.get("name").and_then(|n| n.as_str()) == Some(name);
+    let mut theme = match user.iter().find(|(n, _, _)| n == name) {
+        Some((_, _, v)) => v.clone(),
+        None => match builtin.iter().find(|v| named(v)) {
+            Some(v) => return Ok(v.clone()),
+            None => {
+                let mut names: Vec<&str> = builtin.iter().filter_map(|v| v.get("name")?.as_str()).collect();
+                names.extend(user.iter().map(|(n, _, _)| n.as_str()));
+                return Err(format!("no theme \"{name}\" to start from (there are: {})", names.join(", ")));
+            },
+        },
+    };
+    let Some(base) = theme.as_object_mut().and_then(|t| t.shift_remove("base")) else { return Ok(theme) };
+    let base = base.as_str().ok_or("\"base\" is a theme's name")?.to_owned();
+    let under = resolve_theme(&base, user, builtin, chain)?;
+    Ok(merge_theme(under, theme))
+}
+
+/// `over` laid over its base theme `under`: objects merge key by key all
+/// the way down, but a template, keyframe set or actor is replaced whole,
+/// and `html` and `css` add to the base's files.
+fn merge_theme(under: serde_json::Value, over: serde_json::Value) -> serde_json::Value {
+    use serde_json::Value;
+    fn deep(under: Value, over: Value) -> Value {
+        match (under, over) {
+            (Value::Object(mut u), Value::Object(o)) => {
+                for (k, v) in o {
+                    let merged = match u.shift_remove(&k) {
+                        Some(old) => deep(old, v),
+                        None => v,
+                    };
+                    u.insert(k, merged);
+                }
+                Value::Object(u)
+            },
+            (_, over) => over,
+        }
+    }
+    let (mut u, o) = match (under, over) {
+        (Value::Object(u), Value::Object(o)) => (u, o),
+        (_, over) => return over,
+    };
+    for (k, v) in o {
+        let merged = match (k.as_str(), u.shift_remove(&k)) {
+            (_, None) => v,
+            ("templates" | "animations" | "actors", Some(Value::Object(mut old))) => match v {
+                Value::Object(new) => {
+                    old.extend(new);
+                    Value::Object(old)
+                },
+                v => v,
+            },
+            ("html" | "css", Some(Value::Array(mut old))) => match v {
+                Value::Array(new) => {
+                    old.extend(new);
+                    Value::Array(old)
+                },
+                v => v,
+            },
+            (_, Some(old)) => deep(old, v),
+        };
+        u.insert(k, merged);
+    }
+    Value::Object(u)
+}
+
+/// The themes in `dir/*.json` as written, each with its file's name.
+fn user_raw_themes(dir: &Path, problems: &mut Vec<String>) -> Vec<(String, serde_json::Value)> {
     let Ok(entries) = std::fs::read_dir(dir) else { return vec![] };
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
     files.sort();
     let mut out = vec![];
     for path in files {
         let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        match read_theme_set(&path) {
-            Ok(themes) => out.extend(themes),
+        match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|text| raw_theme_set(&text)) {
+            Ok(themes) => out.extend(themes.into_iter().map(|t| (file.clone(), t))),
             Err(e) => problems.push(format!("{THEMES}/{file}: {e}")),
         }
     }
     out
 }
 
-fn read_theme_set(path: &Path) -> Result<Vec<(SharedString, TernTheme)>, String> {
-    parse_theme_set(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)
+/// The themes of a theme set as written.
+fn raw_theme_set(text: &str) -> Result<Vec<serde_json::Value>, String> {
+    let mut set: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    match set.get_mut("themes").map(serde_json::Value::take) {
+        Some(serde_json::Value::Array(themes)) => Ok(themes),
+        _ => Err("no \"themes\" list".into()),
+    }
 }
 
+#[cfg(test)]
 fn parse_theme_set(text: &str) -> Result<Vec<(SharedString, TernTheme)>, String> {
-    let mut set: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    let themes = set.get_mut("themes").and_then(|t| t.as_array_mut()).ok_or("no \"themes\" list")?;
-    let mut out = vec![];
-    for theme in themes.iter_mut() {
-        let terminal = match theme.as_object_mut().and_then(|t| t.remove("terminal")) {
-            Some(t) => serde_json::from_value::<TerminalColors>(t).map_err(|e| format!("terminal: {e}"))?,
-            None => TerminalColors::default(),
-        };
-        let mut take = |key: &str| theme.as_object_mut().and_then(|t| t.remove(key));
-        let tokens = match take("tokens") {
-            Some(t) => serde_json::from_value(t).map_err(|e| format!("tokens: {e}"))?,
-            None => BTreeMap::new(),
-        };
-        let elements = match take("elements") {
-            Some(e) => serde_json::from_value(e).map_err(|e| format!("elements: {e}"))?,
-            None => BTreeMap::new(),
-        };
-        let templates = match take("templates") {
-            Some(t) => serde_json::from_value(t).map_err(|e| format!("templates: {e}"))?,
-            None => BTreeMap::new(),
-        };
-        let animations = match take("animations") {
-            Some(t) => serde_json::from_value(t).map_err(|e| format!("animations: {e}"))?,
-            None => BTreeMap::new(),
-        };
-        let actors = match take("actors") {
-            Some(t) => serde_json::from_value(t).map_err(|e| format!("actors: {e}"))?,
-            None => BTreeMap::new(),
-        };
-        let html = match take("html") {
-            Some(t) => serde_json::from_value(t).map_err(|e| format!("html: {e}"))?,
-            None => vec![],
-        };
-        let css = match take("css") {
-            Some(t) => serde_json::from_value(t).map_err(|e| format!("css: {e}"))?,
-            None => vec![],
-        };
-        let icons = match take("icons") {
-            Some(i) => serde_json::from_value(i).map_err(|e| format!("icons: {e}"))?,
-            None => BTreeMap::new(),
-        };
-        let file_icons = match take("file_icons") {
-            Some(i) => serde_json::from_value(i).map_err(|e| format!("file_icons: {e}"))?,
-            None => BTreeMap::new(),
-        };
-        let texts = match take("texts") {
-            Some(t) => serde_json::from_value(t).map_err(|e| format!("texts: {e}"))?,
-            None => BTreeMap::new(),
-        };
-        if let Some(t) = theme.as_object_mut()
-            && !t.contains_key("colors")
-            && let Some((colors, dark)) = ui_from_terminal(&terminal)
-        {
-            t.insert("colors".into(), colors.into());
-            t.entry("mode").or_insert_with(|| if dark { "dark" } else { "light" }.into());
-        }
-        let ui: ThemeConfig = serde_json::from_value(theme.take()).map_err(|e| e.to_string())?;
-        out.push((
-            ui.name.clone(),
-            TernTheme { ui, terminal, tokens, elements, templates, animations, actors, html, css, icons, file_icons, texts },
-        ));
+    raw_theme_set(text)?.into_iter().map(parse_theme).collect()
+}
+
+/// A theme as written (with its base laid under it) as Tern applies it.
+fn parse_theme(mut theme: serde_json::Value) -> Result<(SharedString, TernTheme), String> {
+    let theme = &mut theme;
+    let terminal = match theme.as_object_mut().and_then(|t| t.remove("terminal")) {
+        Some(t) => serde_json::from_value::<TerminalColors>(t).map_err(|e| format!("terminal: {e}"))?,
+        None => TerminalColors::default(),
+    };
+    let mut take = |key: &str| theme.as_object_mut().and_then(|t| t.remove(key));
+    let tokens = match take("tokens") {
+        Some(t) => serde_json::from_value(t).map_err(|e| format!("tokens: {e}"))?,
+        None => BTreeMap::new(),
+    };
+    let elements = match take("elements") {
+        Some(e) => serde_json::from_value(e).map_err(|e| format!("elements: {e}"))?,
+        None => BTreeMap::new(),
+    };
+    let templates = match take("templates") {
+        Some(t) => serde_json::from_value(t).map_err(|e| format!("templates: {e}"))?,
+        None => BTreeMap::new(),
+    };
+    let animations = match take("animations") {
+        Some(t) => serde_json::from_value(t).map_err(|e| format!("animations: {e}"))?,
+        None => BTreeMap::new(),
+    };
+    let actors = match take("actors") {
+        Some(t) => serde_json::from_value(t).map_err(|e| format!("actors: {e}"))?,
+        None => BTreeMap::new(),
+    };
+    let html = match take("html") {
+        Some(t) => serde_json::from_value(t).map_err(|e| format!("html: {e}"))?,
+        None => vec![],
+    };
+    let css = match take("css") {
+        Some(t) => serde_json::from_value(t).map_err(|e| format!("css: {e}"))?,
+        None => vec![],
+    };
+    let icons = match take("icons") {
+        Some(i) => serde_json::from_value(i).map_err(|e| format!("icons: {e}"))?,
+        None => BTreeMap::new(),
+    };
+    let file_icons = match take("file_icons") {
+        Some(i) => serde_json::from_value(i).map_err(|e| format!("file_icons: {e}"))?,
+        None => BTreeMap::new(),
+    };
+    let texts = match take("texts") {
+        Some(t) => serde_json::from_value(t).map_err(|e| format!("texts: {e}"))?,
+        None => BTreeMap::new(),
+    };
+    if let Some(t) = theme.as_object_mut()
+        && !t.contains_key("colors")
+        && let Some((colors, dark)) = ui_from_terminal(&terminal)
+    {
+        t.insert("colors".into(), colors.into());
+        t.entry("mode").or_insert_with(|| if dark { "dark" } else { "light" }.into());
     }
-    Ok(out)
+    let ui: ThemeConfig = serde_json::from_value(theme.take()).map_err(|e| e.to_string())?;
+    Ok((ui.name.clone(), TernTheme { ui, terminal, tokens, elements, templates, animations, actors, html, css, icons, file_icons, texts }))
 }
 
 /// The schema, the README, a `settings.json` to start from when there is
@@ -1209,13 +1470,9 @@ fn parse_theme_set(text: &str) -> Result<Vec<(SharedString, TernTheme)>, String>
 fn write_reference_files(dir: &Path, cx: &App) -> std::io::Result<()> {
     std::fs::create_dir_all(dir.join(THEMES))?;
     std::fs::create_dir_all(dir.join(REFERENCE))?;
-    let mut schema = serde_json::to_value(schemars::schema_for!(SettingsFile)).unwrap_or_default();
-    if let Some(props) = schema.get_mut("properties").and_then(|p| p.as_object_mut()) {
-        let (tokens, elements) = style_schema();
-        props.insert("tokens".into(), tokens);
-        props.insert("elements".into(), elements);
-    }
+    let schema = serde_json::to_value(schemars::schema_for!(SettingsFile)).unwrap_or_default();
     write_if_changed(&dir.join(SCHEMA), &serde_json::to_string_pretty(&schema).unwrap_or_default())?;
+    write_if_changed(&dir.join(THEME_SCHEMA), &serde_json::to_string_pretty(&theme_schema()).unwrap_or_default())?;
     write_if_changed(&dir.join(REFERENCE).join(ELEMENTS_DOC), &elements_doc())?;
     write_if_changed(&dir.join(REFERENCE).join("templates.json"), crate::template::builtin_text())?;
     let (html, css) = crate::template::builtin_markup();
@@ -1253,6 +1510,36 @@ fn actions_doc(cx: &App) -> String {
         out.push_str(&format!("- `{n}`\n"));
     }
     out
+}
+
+/// `theme.schema.json`: a theme set, its themes' `base`, `name`, `mode`,
+/// `tokens` and `elements` checked, the rest as the README tells.
+fn theme_schema() -> serde_json::Value {
+    let (tokens, elements) = style_schema();
+    serde_json::json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "title": "Tern theme set",
+        "type": "object",
+        "required": ["themes"],
+        "properties": {
+            "$schema": { "type": "string" },
+            "name": { "description": "The set's name.", "type": "string" },
+            "themes": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["name"],
+                    "properties": {
+                        "name": { "description": "The theme's name, as `theme` in settings.json names it. Not one of Tern's own (Dark, Light).", "type": "string" },
+                        "base": { "description": "A theme to start from (Dark, Light, or one of yours): what this one leaves out is that one's.", "type": "string" },
+                        "mode": { "enum": ["dark", "light"] },
+                        "tokens": tokens,
+                        "elements": elements,
+                    },
+                },
+            },
+        },
+    })
 }
 
 /// The schema of `tokens` and `elements`: every built-in token, element
@@ -1351,8 +1638,14 @@ fn readme(dir: &Path) -> String {
 
 This folder ({dir}) configures Tern. Saving a file here applies it at once;
 if it can't be read, Tern keeps what it applied last and shows why in the
-status bar. Tern rewrites `README.md`, `{SCHEMA}` and `reference/` on every
-start: edit `{SETTINGS}` and `themes/` only.
+status bar. Tern rewrites `README.md`, `{SCHEMA}`, `{THEME_SCHEMA}` and `reference/`
+on every start: edit `{SETTINGS}` and `themes/` only.
+
+`{SETTINGS}` holds your preferences (theme, fonts, sizes, agents); how the
+window looks (colors, sizes, templates, icons, texts, motion) is a theme's, in
+`themes/` (see \"Themes\"). \"{DEFAULT_THEME}\" and \"{LIGHT_THEME}\" come with Tern
+and change only with it: to change how Tern looks, make a theme of your own
+that starts from one of them with `\"base\"`.
 
 ## {SETTINGS}
 
@@ -1367,15 +1660,8 @@ Every key is optional. `{SCHEMA}` lists them all with their meaning.
   \"terminal\": {{
     \"font_family\": \"JetBrains Mono\",
     \"font_size\": 13,
-    \"line_height\": 1.3,
-    \"colors\": {{ \"background\": \"#101010\", \"red\": \"#ff6b6b\" }}
-  }},
-  \"tokens\": {{ \"row_height\": 24, \"radius\": 4 }},
-  \"elements\": {{
-    \"explorer.row\": {{ \"height\": 26, \"text\": \"#e0e0e0\" }},
-    \"explorer\": {{ \"background_image\": \"images/sky.jpg\", \"background_image_opacity\": 0.2 }}
-  }},
-  \"colors\": {{ \"background\": \"#0d0d0d\", \"border\": \"#262626\" }}
+    \"line_height\": 1.3
+  }}
 }}
 ```
 
@@ -1383,8 +1669,19 @@ Every key is optional. `{SCHEMA}` lists them all with their meaning.
   (left out: \"{LIGHT_THEME}\" or \"{DEFAULT_THEME}\" as the system's appearance is).
   Tern's theme picker (Cmd-K Cmd-T, Ctrl-Shift-K Ctrl-Shift-T on Windows and
   Linux) writes this key and leaves the rest of the file as it is.
-- `colors`: UI colors over the theme's, by theme key. The keys are the
-  properties of `colors` in `{SCHEMA}`; the common ones: `background` (panels,
+- `ui.window_opacity`, `ui.window_blur`: a see-through window (see
+  \"See-through window\"), over the theme's.
+
+## A theme's look
+
+A theme in `themes/` (see \"Themes\") takes these keys besides its name:
+
+- `base`: the theme it starts from (\"{DEFAULT_THEME}\", \"{LIGHT_THEME}\" or one of
+  yours): what it leaves out is that one's, and changes when that one does
+  (with a new Tern, for Tern's own).
+- `mode`: `dark` or `light`.
+- `colors`: UI colors, by theme key. The keys are the
+  properties of `colors` in the built-in themes in `reference/`; the common ones: `background` (panels,
   editor, terminal area), `foreground`, `muted.foreground` (secondary text),
   `border`, `title_bar.background` (window chrome, title bar, tool strips),
   `tab_bar.background`, `tab.active.background`, `sidebar.background`,
@@ -1392,9 +1689,13 @@ Every key is optional. `{SCHEMA}` lists them all with their meaning.
   `success.background` / `warning.background` / `danger.background` (git
   added / modified / deleted).
 - `tokens` and `elements`: see \"Elements\" below.
-- `terminal.colors`: `background`, `foreground`, `cursor`, `selection`,
+- `terminal`: the terminal's colors: `background`, `foreground`, `cursor`, `selection`,
   `dim_foreground` and the 16 ANSI colors (`black` … `white`,
   `bright_black` … `bright_white`), each `#rrggbb`.
+- `templates`, `html`, `css`, `animations`, `actors`, `icons`, `file_icons`,
+  `texts`: see below.
+
+Every example below is of keys in such a theme.
 
 ## Elements
 
@@ -1435,8 +1736,7 @@ A size can be `\"auto\"`: the content's, also where the element sets one.
 Panel headers have `title` to replace their text. `pane` has `focused_border`;
 `pane.title` (`visible: 1`) puts the tab's name on the pane's top edge.
 
-A theme in `themes/` may carry `tokens` and `elements` too, so a theme can
-change sizes and shapes, not only colors; `{SETTINGS}`'s go over the theme's.
+A theme's `tokens` and `elements` change sizes and shapes, not only colors.
 
 A value is a number (pixels), `\"Npx\"`, `\"Nrem\"` (scales with
 `ui.font_size`), a color (`#rrggbb`, `#rrggbbaa`, `blue-500/50`,
@@ -1452,7 +1752,7 @@ properties only a GUI can draw (`radius`, `shadow`, `opacity`, background
 images) are marked \"GUI only\" in `{SCHEMA}` and `reference/{ELEMENTS_DOC}`;
 other front ends ignore them.
 
-Where things go is in `templates` (in `{SETTINGS}` or a theme): the window's
+Where things go is in a theme's `templates`: the window's
 parts as trees of boxes. `reference/templates.json` holds the built-in ones;
 copy one into `templates` under its name and change it. A box takes an element's
 properties (`\"element\"`) and its own (`\"style\"`), lines up its `children`
@@ -1473,10 +1773,13 @@ the code gives is drawn with `\"each\"` and `\"item\"`; the `children` of an
 |---|---|---|
 | `window` | `workspace`, `title_bar_border` (a line runs under the title bar: its button shows while the layout is edited) | `welcome`, `workspace` |
 | `workspace` | `explorer`, `scratches`, `changes`, `shells`, `system`, `usage`, `path` | `left_strip`, `agents`, `explorer`, `scratches`, `center`, `changes`, `shells`, `system`, `usage` |
-| `title_bar` | `title`, `background`, `settings_error`, `settings_key`, `caffeine_icon`, `caffeine_tooltip`, `caffeine_on` (the keep-awake cup, lit unless Off; its menu is `menu.caffeine`), `update` (the offer's label, when a new version is offered), `installing`, `editing_layout` (the layout is edited: its Done button and the title bar line's button show), `title_bar_border` (a line runs under the title bar); list `parts` (`part`, `icon`, `on`, `tooltip`) | |
+| `title_bar` | `title`, `background`, `settings_error`, `settings_key`, `caffeine_icon`, `caffeine_tooltip`, `caffeine_on` (the keep-awake cup, lit unless Off; its menu is `menu.caffeine`), `update` (the offer's label, when a new version is offered), `installing`, `editing_layout` (the layout is edited: its Done button and the title bar line's button show), `title_bar_border` (a line runs under the title bar), `has_widgets` (its `widgets` button opens `widgets.popover`); list `parts` (`part`, `icon`, `on`, `tooltip`) | |
+| `workspace_status` | `has_repo`, `files`, `clean`, `added`, `removed`, `services`, `services_on`; list `ports` (`port`); frames `changes` (shows the Changes panel), `services` (the Services panel), `port` (opens it in the browser) | |
+| `widgets.list` | list `widgets` (`part`, `icon`, `label`, `on`; frame `widget`: a click shows the widget or puts it away, a drag drops it in the layout) | |
+| `widgets.popover` | | `widgets` (`widgets.list`) |
 | `pane` | `focused`, `focus_line`, `vertical`, `title`, `tabs`, `borders` (drawn with its borders: not in a panel group without them; its splits' lines follow it) | `tab_bar`, `vertical_tabs`, `content`, `drop_overlay` |
 | `pane.body` | as `pane` | as `pane` |
-| `panel_header` | `part`, `title`, `count` | `buttons` |
+| `panel_header` | `part`, `title`, `count`, `tabbed` (a tab already says its name) | `buttons`, `search` (the explorer's, when tabbed) |
 | `explorer.header`, `changes.header`, `scratches.header`, `shells.header` | as `panel_header` | as `panel_header` |
 | `explorer.header.buttons`, `changes.header.buttons`, `scratches.header.buttons` | `hide_key`; `refreshing` (changes) | |
 | `explorer.row` | `indent`, `folder`, `open`, `selected`, `cursor`, `cut`, `editing`, `name`, `name_color`, `agent_edited` (an agent changed it; `claude` is its old name), `git` | `icon`, `field` |
@@ -1491,7 +1794,8 @@ the code gives is drawn with `\"each\"` and `\"item\"`; the `children` of an
 | `diff_pane` | `message` | `diff` |
 | `diff_pane.mode` (after the file name in its header) | `split` | |
 | `scratch` | `message` | `editor` |
-| `explorer` | | `header`, `list` |
+| `explorer` | `tabbed`, `no_match` (its search finds nothing) | `header`, `list`, `search` (when not tabbed) |
+| `explorer.search` | frame `search_box` (a click goes in the field) | `field` |
 | `changes`, `changes.empty` | `empty`, `refreshing`; as `changes.commit` | `header`, `list`, `input` |
 | `changes.commit` | `amend_icon`, `count_text`, `can_commit`, `committing`, `commit_key`, `done`, `error` | `input` (the message) |
 | `git_log`, `git_log.toolbar` | `message`, `loading`, `repos`, `repo`, `branch`, `user`, `count_text`; as `git_log.details` | `input` (the search), `list`, `files` |
@@ -1500,7 +1804,8 @@ the code gives is drawn with `\"each\"` and `\"item\"`; the `children` of an
 | `git_log.file` | `selected`, `name`, `name_color`, `dir`, `status` | `icon` |
 | `scratches`, `scratches.empty` | `empty`, `new_key` | `header`, `list` |
 | `shells`, `shells.empty` | `empty` | `header`, `list` |
-| `panel_group` | `empty`, `edit` (the layout is edited) | `header`, `content` |
+| `panel_group` | `empty`, `edit` (the layout is edited; the header shows then, or while the group is empty so it can be closed) | `header`, `content` |
+| `widget.chrome` | `part`, `title`; frame `close` (puts the widget away), a `handle` box drags it | `content` |
 | `panel_group.header` | `part` (the group's name, `group-<n>`), `title` | `buttons` |
 | `panel_group.seam` | | |
 | `panel.edit` | `part`, `title` (the panel under it) | |
@@ -1510,18 +1815,18 @@ the code gives is drawn with `\"each\"` and `\"item\"`; the `children` of an
 | `usage`, `usage.item` | `name`, `note`, `open`; list `limits` (as `usage.item.limit`): the account the shown Claude tab runs as, else the first one turned on | `icon` |
 | `usage.item.limit`, `usage.card.limit`, `usage.bar` | `name`, `short`, `used` (0 to 100), `rest`, `used_text`, `left`, `resets`, `warning`, `critical`, `has_pace`, `pace`, `pace_rest`, `pace_text` | |
 | `usage.card` | `title`, `updated`, `plan`, `email`, `error`, `extra`, `reading`; list `limits` (as `usage.card.limit`); list `accounts` (as `usage.card.account`: `name`, `detail`, `shown`, `active`, `last`, `removable`, `switch_tip`) | `icon` |
-| `system`, `system.empty` | `ready`, `cpu_text`; the memory's `used` (0 to 100), `rest`, `text`, `warning`, `critical`, `mem_detail` (`12.3 GB of 32.0 GB`); list `cpu` (one per sample, oldest first: `used`, `rest`, `text`, `warning`, `critical`) | |
+| `system`, `system.empty`, `agents.system` (in the agents panel's foot) | `ready`, `cpu_text`, `cpu_critical`; the memory's `used` (0 to 100), `rest`, `text`, `warning`, `critical`, `mem_detail` (`12.3 GB of 32.0 GB`); list `cpu` (one per sample, oldest first: `used`, `rest`, `text`, `warning`, `critical`) | |
 | `tool_strip`, `tool_strip.left`, `tool_strip.right` | list `parts` (`part`, `icon`, `on`, `tooltip`) | |
-| `agent_monitor` | `summary`, `agents`; list `rows` | `fit` |
 | `drag_chip` | `label`, `icon` | |
 | `drag_group` | `text`, `group_color` | |
 | `pane_tab_bar` | `wrap`, `overflows`, `panes`, `zoomed`, `corner`, `borders` (as `pane`); list `items` | `scrollbar` |
-| `pane_tab_bar.tab`, `vertical_tabs.tab` | `label`, `active`, `preview`, `grouped`, `badge`, `group_color` | `icon` |
+| `pane_tab_bar.tab`, `vertical_tabs.tab` | `label`, `active`, `preview`, `grouped`, `badge`, `group_color`, `lone_draft` (the only tab, an empty new thread: closing it does nothing) | `icon` |
 | `vertical_tabs` | as `pane_tab_bar` | |
-| `agents` | list `items` | `header` |
-| `agents.header.buttons` | `open_key`, `monitor` | |
-| `agents.folder` (also in `agent_monitor`) | `folder`, `name`, `active`, `open`, `dot`, `dot_color`, `buttons`, `close_key` | |
-| `agents.tab` (also in `agent_monitor`) | `label`, `active`, `shown`, `working`, `status`, `status_icon`, `status_color`, `buttons`, `close_key`, `recent` (it has `say` or `doing`), `say` (the last paragraph of its latest reply), `say_lines` (how many lines of it to show, `agents.reply_lines`), `doing` (its tool call after it) | `icon` |
+| `agents` | list `items` | `header`, `footer` |
+| `agents.footer` | | `system` (`agents.system`) |
+| `agents.header.buttons` | `new_session_key`, `filtering`, `pick_count`, `pick_alert`, `home` (the floating workspace's folder) | |
+| `agents.folder` | `folder`, `name`, `active`, `open`, `dot`, `dot_color`, `buttons`, `close_key` | |
+| `agents.tab` | `label`, `active`, `shown`, `working`, `status`, `status_icon`, `status_color`, `buttons`, `close_key`, `recent` (it has `say` or `doing`), `say` (the last paragraph of its latest reply), `say_lines` (how many lines of it to show, `agents.reply_lines`), `doing` (its tool call after it) | `icon` |
 | `welcome` | `recents`, `open_key`, `new_window_key`, `close_key`, `switch_key`; list `recent` | |
 | `welcome.recent` | `name`, `path` | |
 | `settings` | `title`, `subtitle`; lists `sections`, `rows` | `extra` |
@@ -1534,8 +1839,8 @@ the code gives is drawn with `\"each\"` and `\"item\"`; the `children` of an
 | `dialog.delete_scratch` | `name` | |
 | `dialog.remove_account` | `name` | |
 | `dialog.diff_preview` | `height` | `diff` |
+| `dialog.chat_image` | `height`, `many`, `name`, `zoom` | `image` |
 | `dialog.image_preview` | `height` | `image` |
-| `dialog.changes_review` | `empty`, `selected`; as `changes.commit` | `list`, `input`, `diff` |
 | `dialog.name`, `dialog.claude_args` | | `field` |
 | `dialog.theme` | | `list` |
 | `dialog.pick_account` | `note`; list `accounts` (as `dialog.pick_account.item`: `key`, `name`, `detail`, `usage`) | |
@@ -1550,14 +1855,23 @@ the code gives is drawn with `\"each\"` and `\"item\"`; the `children` of an
 | `menu.workspace_tab` | `single`, `reveal`; list `windows` (`label`) | |
 | `menu.pane_layout` | `panes`; list `presets` (`label`, `on`) | |
 | `menu.tab_layout` | list `layouts` (`label`, `on`) | |
-| `menu.new_tab` | as `menu.pane_layout`, `menu.tab_layout`, `menu.new_scratch`; `scratch_count`; lists `flags` (`label`, `flag`, `on`), `scratch_files` (`name`) | |
+| `right_panel` | the dock that is a row of tabs (`tabbed`): `empty`; list `tabs` (as `right_panel.tab`); buttons `add` (opens `menu.right_panel`), `to_editor` (the shown panel becomes a tab of the editor); frame `end` (its empty space moves the window) | `content` |
+| `right_panel.tab` | `label`, `icon`, `part`, `active`; button `close` | |
+| `right_panel.empty` | list `parts` (`label`, `icon`, `on`, `key`: the letter that opens it; frame `open`) | |
+| `new_tab` | the menu of the tabs' +: `searching`, `gear_on`, `note`; lists `tools` (`icon`, `cursor`; frame `tool`), `agents` (`name`, `key`, `cursor`, slot `icon`; frame `agent`), `hits` (`label`, `detail`, `cursor`, slot `icon`; frame `hit`); frames `menu`, `main`, `gear` | `input`, `side` |
+| `new_tab.agent` | the menu beside an agent: list `ways` (`icon`, `label`, `cursor`, `line`; frame `way`) | |
+| `new_tab.tools` | the menu beside the gear: `none_hidden`; lists `shown` (frame `tool`), `hidden` (frame `hidden_tool`), as `new_tab.tools.row`; frame `hide` | |
+| `new_tab.tools.row` | `icon`, `label`, `key`, `on`, `locked`, `cursor` | |
+| `details` | the details card: `name`, `place_icon`, `place_detail`, `reveal`; lists `git`, `scripts` (as `details.row`), `services` (`name`, `port`); frames `card`, `place` | |
+| `details.row` | `icon`, `label`, `detail`, `note`, `ahead`, `files`, `added`, `removed`, `quiet`, `busy`, `can`, `more`, `open`; frames `split`, `go`, `more` (opens `details.menu`) | |
+| `details.menu` | `wide`, `searches`, `none`, `empty`; list `items` (`icon`, `label`, `note`, `line`, `off`, `cursor`, `script`; frame `item`) | `input` |
+| `menu.right_panel` | list `parts` (`label`, `icon`, `on`; button `open`) | |
 | `menu.tab` | `others`, `right`, `file_tabs`, `grouped`, `renamable`, `mutable`, `muted`, `to_chat`, `to_terminal`, `diff_file`, `has_path`, `reveal`; lists `groups` (`title`, `color`), `layouts` | |
 | `menu.tab_group` | `collapsed`, `all`; list `colors` (`label`, `color`, `on`) | |
-| `menu.tab_bar` | as `menu.pane_layout` and `menu.tab_layout` | |
+| `menu.tab_bar` | as `menu.pane_layout` and `menu.tab_layout`; `has_widgets`; lists `widgets` (`label`, `on`), `flags` (`label`, `flag`, `on`) | |
 | `menu.caffeine` | `status`; list `modes` (`label`, `detail`, `on`) | |
 | `menu.tabs` | list `tabs` (`label`, `on`) | |
 | `menu.git_log_filter` | list `options` (`label`, `on`) | |
-| `menu.chat_model` | `loaded`, `agent_short` (the chat's agent); list `models` (`label`, `detail`, `on`) | |
 | `menu.part` | `part`, `floating`, `popped`, `can_float`, `can_window` | |
 | `part_window` | | `part` |
 
@@ -1591,12 +1905,12 @@ A slot you leave out is not drawn. Mistakes show in the status bar.
 
 Some values and buttons belong to the app, so every template has them, in any
 bar or panel. The values: `caffeine_icon`, `caffeine_tooltip`, `caffeine_on`,
-`settings_key`, `open_key`, `monitor`, `update`, `installing`,
+`settings_key`, `open_key`, `update`, `installing`,
 `editing_layout`, `title_bar_border`, `window_title`, `window_maximized`,
 `background_status`, `settings_error`, and `explorer_on`, `changes_on`, `scratches_on`,
 `shells_on`, `services_on`, `system_on`, `usage_on`, `agents_on` (that panel shows).
 The buttons, by name: `caffeine` (opens `menu.caffeine`), `settings`,
-`agent_monitor`, `update`, `edit_done`, `title_bar_border`,
+`update`, `edit_done`, `title_bar_border`,
 `new_tab_menu` and `pane_layout_menu` (the focused pane's), `window_minimize`,
 `window_maximize` and `window_close`. With `\"title_bar.controls\": {{ \"visible\": 0 }}`
 in `elements`, the window's own three are left out (on macOS, its traffic lights),
@@ -1619,12 +1933,11 @@ as it is resized:
 A button with an `action` goes anywhere too, and acts on the focused pane or
 the workspace: `workspace::ToggleExplorer` (with `\"selected\": \"explorer_on\"`),
 `workspace::SplitRight`, `workspace::ClosePane`, `workspace::NewShellTab`,
-`workspace::RefreshChanges`, `workspace::ReviewChanges`, `file_tree::NewFile`,
-`file_tree::Refresh`. `reference/actions.md` lists them all.
+`workspace::RefreshChanges`, `file_tree::NewFile`, `file_tree::Refresh`. `reference/actions.md` lists them all.
 
 ### Icons
 
-`icons` (in `settings.json` or a theme) replaces an icon everywhere it is drawn:
+A theme's `icons` replaces an icon everywhere it is drawn:
 in templates, the ones Tern picks (file types, the tool strips, tabs) and the
 window's own buttons. A key is an icon's name, or a path for an agent's logo
 (`agents/claude.svg`); a value is another bundled icon or a `.svg` file (absolute,
@@ -1672,12 +1985,17 @@ has `part`; `agents.tab`, `pane_tab_bar.tab` and `vertical_tabs.tab` have `kind`
 ### Moving panels
 
 The explorer, scratches, changes, shells, system and usage panels sit in docks and can be dragged
-between them by their headers, or from anywhere on them while the layout is edited (View ▸ Edit
-Layout draws `panel.edit` over each). In a template:
+between them by their headers at any time (unless `layout.locked`), or from anywhere on them
+while the layout is edited (View ▸ Edit Layout draws `panel.edit` over each). Adding panel groups
+(their seams' + buttons) and dropping on a group's sides, which makes a new one, wait for Edit
+Layout. In a template:
 
 - `\"part\": \"explorer\"` draws a movable view where it sits by default
-  (`explorer`, `scratches`, `changes`, `shells`, `system`, `usage`). Give it `\"drag\": false` (or a
-  condition on the values its `when` reads) to pin it.
+  (`explorer`, `scratches`, `changes`, `shells`, `system`, `usage`, `workspace_status`). Give it `\"drag\": false` (or a
+  condition on the values its `when` reads) to pin it. `\"widget\": true` makes it a widget: a small
+  part the Widgets list (window menu, or the title bar's Widgets button) shows, hides and drags into
+  any panel group, drawn in `widget.chrome` (a grip and a close button over its right end on hover),
+  never stacked as a tab.
 - `\"dock\": \"left\"` with a `split` is an area that holds parts; its
   children are the parts it starts with. `accepts` lists the part names or
   kinds it takes (`[\"panel\"]`; none listed: nothing can be dropped in).
@@ -1752,8 +2070,8 @@ it. Copy the new `workspace` from `reference/templates.json`.
 
 ### Motion
 
-Any box can move and change as an HTML element does with CSS. `animations`
-(in `{SETTINGS}` or a theme) names keyframe sets; a box runs one with
+Any box can move and change as an HTML element does with CSS. A theme's
+`animations` names keyframe sets; a box runs one with
 `\"animation\"`:
 
 ```json
@@ -1803,7 +2121,7 @@ Any box can move and change as an HTML element does with CSS. `animations`
 by itself) fitted in the box (give it a `width` and `height` in `style`); a
 path is absolute, `~/…` or relative to this folder.
 
-`actors` (in `{SETTINGS}` or a theme) are small figures that move over a
+A theme's `actors` are small figures that move over a
 stage: the box an `\"actor\": \"rabbit\"` leaf is in (give that box `position`
 edges to size it, e.g. all four 0 to cover its parent). A stage and its
 figure take no mouse event but a click on the figure itself.
@@ -1852,7 +2170,7 @@ figure take no mouse event but a click on the figure itself.
 
 ### Templates in HTML and CSS
 
-A theme or `{SETTINGS}` can write templates as HTML with a CSS stylesheet
+A theme can write templates as HTML with a CSS stylesheet
 instead of JSON: `\"html\": [\"ui/agents.html\"]` and `\"css\": [\"ui/theme.css\"]`
 (paths relative to this folder; saving one reloads like any config file).
 They become the same templates, so docks, slots, frames, `{{name}}` holes,
@@ -1862,10 +2180,10 @@ its file, line and column (`ui/agents.html:12:5: …`), never silently dropped.
 `reference/templates.html` and `reference/templates.css` are the built-in
 templates written this way, to copy from.
 
-A theme's `templates` are over the built-in ones, its HTML over those, and
-`{SETTINGS}`'s `templates` over all of them. Every stylesheet applies to every
-HTML file (theme's first, then `{SETTINGS}`'s; a `<style>` in an HTML file
-last); a `<template>` of a name given twice is a problem.
+A theme's `templates` are over the built-in ones, and its HTML over those
+(its base's files first). Every stylesheet applies to every HTML file (a
+`<style>` in an HTML file last); a `<template>` of a name given twice is a
+problem.
 
 Each top-level `<template name=\"agents.tab\">…</template>` holds one element,
 the template's root. Elements:
@@ -1891,7 +2209,7 @@ Attributes of template behavior: `data-when`, `data-frame`, `data-element`,
 (names separated by spaces), `data-strip`, `data-empty`, `data-split`,
 `data-size`, `data-min`, `data-max`, `data-part-size`, `data-fixed`,
 `data-handle`, `data-drag`, `data-float`, `data-window`, `data-attach`,
-`data-group`, `data-grouped`, `data-overlay`, `data-border-under`,
+`data-group`, `data-shimmer`, `data-grouped`, `data-tabbed`, `data-widget`, `data-overlay`, `data-border-under`,
 `data-layout=\"fit\"`, and `data-on-click`, `data-on-hover`, `data-on-appear`
 (an animation: `data-on-click=\"pop 0.3s\"`). The `style=\"…\"` attribute is not
 supported; give the element a class.
@@ -1933,7 +2251,7 @@ CSS:
   and `deg` are for motion. `cursor`, `float`, `grid`, `calc()`, `color-mix()` and
   `hsl()` are problems.
 - Tokens: `:root {{ --row-height: 28px; --text-muted: #8b8d93 }}` defines
-  `tokens` (over the theme's own `tokens`, under `{SETTINGS}`'s).
+  `tokens` (over the theme's own `tokens`).
 - Motion: `@keyframes pulse {{ from {{ opacity: 1 }} 50% {{ opacity: 0.5; transform:
   scale(1.1) }} }}` is an entry of `animations` (a stop takes the properties
   above, and `transform` with `translate()`, `translateX()`, `translateY()`,
@@ -1973,9 +2291,9 @@ absolute, `~/…`, or relative to this folder), `background_image_fit` (`cover`,
 
 ### See-through window
 
-`window.background_opacity` below 1 (in `settings.json` or a theme's
+`window.background_opacity` below 1 (`ui.window_opacity` in `{SETTINGS}`, or a theme's
 `elements`) lets the desktop show through the window, blurred by
-`window.background_blur` points (default 20; 0 doesn't blur). On macOS the
+`window.background_blur` points (`ui.window_blur`; default 20; 0 doesn't blur). On macOS the
 radius is used as given; Windows and Linux blur as the system does, for any
 radius but 0.
 
@@ -1986,9 +2304,12 @@ radius but 0.
 Every part painted with the theme's surfaces (`background`, `sidebar`,
 `title_bar`, `tab_bar`, `status_bar`, tabs, lists, tables) and every terminal
 takes that opacity, as one layer: a part the color of the window's
-background doesn't paint it a second time. A part of another color (the
-title bar, a tab bar in some themes) is laid over the window's, so it shows
-a little more solid. Menus, dialogs and popovers stay opaque.
+background doesn't paint it a second time. A part a theme fills with an
+opaque color of its own (`\"#1a1a1a\"`, not one of its surfaces) takes the
+window's background then, so the window stays one layer; one with alpha of
+its own (`\"#00000080\"`) stays as given. A part of another surface color
+(the title bar, a tab bar in some themes) is laid over the window's, so it
+shows a little more solid. Menus, dialogs and popovers stay opaque.
 `terminal.background_opacity` goes over it, but a terminal can't be more
 see-through than the window under it.
 
@@ -2004,29 +2325,42 @@ with its `system` theme. A program set to a fixed dark theme stays dark.
 
 ## Themes
 
-A theme file in `themes/` holds one or more themes:
+\"{DEFAULT_THEME}\" and \"{LIGHT_THEME}\" come with Tern: they change only with Tern, a new
+version bringing its own, and a theme file can't replace them (one of their
+names is left out, with a note in the status bar). A theme of your own goes in
+a file in `themes/`, which holds one or more themes. The simplest starts
+from one of Tern's with `base` and changes only what it names:
 
 ```json
 {{
+  \"$schema\": \"../{THEME_SCHEMA}\",
   \"name\": \"My Themes\",
   \"themes\": [
     {{
-      \"name\": \"Midnight\",
-      \"mode\": \"dark\",
-      \"colors\": {{ \"background\": \"#0b1020\", \"foreground\": \"#d6deeb\" }},
-      \"terminal\": {{ \"background\": \"#0b1020\", \"foreground\": \"#d6deeb\" }}
+      \"name\": \"My Dark\",
+      \"base\": \"{DEFAULT_THEME}\",
+      \"colors\": {{ \"background\": \"#0b1020\" }},
+      \"tokens\": {{ \"row_height\": 24 }},
+      \"elements\": {{ \"explorer.row\": {{ \"height\": 26 }} }}
     }}
   ]
 }}
 ```
 
-Then set `\"theme\": \"Midnight\"` in `{SETTINGS}`. A color a theme leaves out
+Then set `\"theme\": \"My Dark\"` in `{SETTINGS}` (or pick it in the theme picker).
+Over a `base`, objects (`colors`, `terminal`, `tokens`, `elements`, `icons`,
+`texts`, …) merge key by key; a template, keyframe set or actor of the same
+name is replaced whole; `html` and `css` add to the base's files. A base can
+be a theme of yours too.
+
+A theme without a `base` starts from nothing. A color it leaves out
 takes the default of its `mode`; a font, size, corner radius or shadow it
 leaves out (`font.family`, `font.size`, `mono_font.family`, `mono_font.size`,
 `radius`, `radius.lg`, `shadow`) takes Tern's default, never the last theme's.
 `mono_font.family` and `mono_font.size` are the editor's and the terminal's
-font unless `{SETTINGS}` names theirs. `reference/` has the built-in themes in full:
-copy one into `themes/`, rename it, and change what you like. The UI part is
+font unless `{SETTINGS}` names theirs. `reference/` has the built-in themes in full,
+to read what they set (copied into `themes/` as they are, they are themes of
+their own named \"My …\", which no longer follow Tern's). The UI part is
 the theme format of gpui-component, so its themes work here too.
 
 A theme with only `terminal` colors (no `colors`) is enough: the window's
@@ -2124,9 +2458,9 @@ mod tests {
 
     // Not `super::*`: GPUI's glob brings its own `test` macro.
     use super::{
-        BUILTIN_SETS, LspSettings, SettingsFile, TerminalColors, TerminalSettings, TernTheme, ThemePair, ThemeSetting, elements_doc,
-        floating_root, is_app_data, lsp_config, overrides, parse_theme_set, read_theme_set, see_through, terminal_font, terminal_palette,
-        ui_config, with_value,
+        BUILTIN_SETS, LspSettings, SettingsFile, TerminalColors, TerminalSettings, TernTheme, ThemePair, ThemeSetting, all_themes,
+        elements_doc, floating_root, is_app_data, lsp_config, migrated, moved_look, overrides, parse_theme_set, see_through, terminal_font,
+        terminal_palette, ui_config, with_value,
     };
 
     #[test]
@@ -2135,8 +2469,8 @@ mod tests {
         let sub = home.join(format!("tern-floating-{}", std::process::id()));
         std::fs::create_dir_all(&sub).unwrap();
         let name = sub.file_name().unwrap().to_str().unwrap().to_owned();
-        assert_eq!(floating_root(None, &home), home);
-        assert_eq!(floating_root(Some("  "), &home), home);
+        assert_eq!(floating_root(None, &home), home.join("Tern"));
+        assert_eq!(floating_root(Some("  "), &home), home.join("Tern"));
         assert_eq!(floating_root(Some("~"), &home), home);
         assert_eq!(floating_root(Some(&format!("~/{name}")), &home), sub);
         assert_eq!(floating_root(Some(sub.to_str().unwrap()), &home), sub);
@@ -2144,6 +2478,19 @@ mod tests {
         assert_eq!(floating_root(Some(&name), &home), sub);
         assert_eq!(floating_root(Some("/no/such/dir/tern"), &home), home);
         let _ = std::fs::remove_dir_all(&sub);
+    }
+
+    #[test]
+    fn floating_dir_starts_with_claude_md_and_keeps_yours() {
+        let dir = std::env::temp_dir().join(format!("tern-floating-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        super::make_floating_dir(&dir).unwrap();
+        let md = dir.join("CLAUDE.md");
+        assert!(std::fs::read_to_string(&md).unwrap().starts_with("# Tern home"));
+        std::fs::write(&md, "mine").unwrap();
+        super::make_floating_dir(&dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&md).unwrap(), "mine");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The session and window places live next to the settings on Windows:
@@ -2180,7 +2527,7 @@ mod tests {
             for (name, theme) in parse_theme_set(text).unwrap() {
                 assert!(theme.terminal.slots().iter().all(|(_, v)| v.is_some()), "{name}: terminal colors missing");
                 let mut problems = vec![];
-                terminal_palette(&theme, &TerminalColors::default(), &mut problems);
+                terminal_palette(&theme, &mut problems);
                 assert!(problems.is_empty(), "{name}: {problems:?}");
             }
         }
@@ -2206,8 +2553,8 @@ mod tests {
         let mut theme = Theme::default();
         for t in pixel_then_plain() {
             let none = std::collections::BTreeMap::new();
-            let over = overrides(&t, &s, &none, &mut problems);
-            theme.apply_config(&Rc::new(ui_config(&t.ui, &s, &over, &mut problems).unwrap()));
+            let over = overrides(&t, &none, &mut problems);
+            theme.apply_config(&Rc::new(ui_config(&t.ui, &s, &over)));
         }
         assert!(problems.is_empty(), "{problems:?}");
         let default = Theme::default();
@@ -2255,10 +2602,10 @@ mod tests {
 
     #[test]
     fn choosing_a_theme_keeps_the_rest_of_the_file() {
-        let old = r#"{"$schema": "./settings.schema.json", "theme": "Codex Dark", "ui": {"font_size": 15}, "colors": {}}"#;
-        let new = with_value(Some(old), &["theme"], Some("Codex Light".into())).unwrap();
+        let old = r#"{"$schema": "./settings.schema.json", "theme": "Dark", "ui": {"font_size": 15}, "colors": {}}"#;
+        let new = with_value(Some(old), &["theme"], Some("Light".into())).unwrap();
         let v: serde_json::Value = serde_json::from_str(&new).unwrap();
-        assert_eq!(v["theme"], "Codex Light");
+        assert_eq!(v["theme"], "Light");
         assert_eq!(v["ui"]["font_size"], 15);
         let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
         assert_eq!(keys, ["$schema", "theme", "ui", "colors"]);
@@ -2271,7 +2618,7 @@ mod tests {
 
     #[test]
     fn setting_a_nested_value_makes_and_keeps_its_objects() {
-        let old = r#"{"theme": "Codex Dark", "terminal": {"font_family": "Menlo"}}"#;
+        let old = r#"{"theme": "Dark", "terminal": {"font_family": "Menlo"}}"#;
         let new = with_value(Some(old), &["terminal", "font_size"], Some(14.into())).unwrap();
         let v: serde_json::Value = serde_json::from_str(&new).unwrap();
         assert_eq!(v["terminal"]["font_size"], 14);
@@ -2319,12 +2666,16 @@ mod tests {
     fn terminal_colors_layer() {
         let theme = TernTheme {
             ui: ThemeConfig { mode: ThemeMode::Dark, ..Default::default() },
-            terminal: TerminalColors { red: Some("#110000".into()), ..Default::default() },
+            terminal: TerminalColors {
+                background: Some("#000001".into()),
+                red: Some("#110000".into()),
+                green: Some("bad".into()),
+                ..Default::default()
+            },
             ..Default::default()
         };
-        let over = TerminalColors { background: Some("#000001".into()), green: Some("bad".into()), ..Default::default() };
         let mut problems = vec![];
-        let p = terminal_palette(&theme, &over, &mut problems);
+        let p = terminal_palette(&theme, &mut problems);
         assert_eq!(p.background, Rgb { r: 0, g: 0, b: 1 });
         assert_eq!(p.indexed[1], Rgb { r: 0x11, g: 0, b: 0 });
         assert_eq!(p.indexed[2], DARK_ANSI[2]);
@@ -2333,21 +2684,124 @@ mod tests {
 
     #[test]
     fn theme_sets_carry_terminal_colors() {
-        let dir = std::env::temp_dir().join(format!("tern-themes-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("t.json");
-        std::fs::write(
-            &path,
-            r##"{"name": "S", "themes": [{"name": "Night", "mode": "dark", "colors": {"background": "#000000"}, "terminal": {"red": "#ff0000"}, "tokens": {"row_height": 26}, "elements": {"pane": {"border_width": 1}}}]}"##,
-        )
-        .unwrap();
-        let themes = read_theme_set(&path).unwrap();
-        std::fs::remove_dir_all(&dir).ok();
+        let set = r##"{"name": "S", "themes": [{"name": "Night", "mode": "dark", "colors": {"background": "#000000"}, "terminal": {"red": "#ff0000"}, "tokens": {"row_height": 26}, "elements": {"pane": {"border_width": 1}}}]}"##;
+        let themes = parse_theme_set(set).unwrap();
         assert_eq!(themes.len(), 1);
         assert_eq!(themes[0].0.as_ref(), "Night");
         assert_eq!(themes[0].1.terminal.red.as_deref(), Some("#ff0000"));
         assert_eq!(themes[0].1.tokens["row_height"], 26);
         assert_eq!(themes[0].1.elements["pane"]["border_width"], 1);
+    }
+
+    /// The user's theme files in a folder of their own, and the themes
+    /// there are with what is wrong in them.
+    fn themes_from(files: &[(&str, &str)]) -> (Vec<(String, TernTheme)>, Vec<String>) {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("tern-themes-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let mut problems = vec![];
+        let themes = all_themes(&dir, &mut problems);
+        std::fs::remove_dir_all(&dir).ok();
+        (themes.into_iter().map(|(n, t)| (n.to_string(), t)).collect(), problems)
+    }
+
+    /// Dark and Light ship with Tern: a theme file can't replace them,
+    /// whatever case it writes their name in.
+    #[test]
+    fn tern_s_own_themes_cant_be_replaced() {
+        let builtin = parse_theme_set(BUILTIN_SETS[0]).unwrap();
+        let (themes, problems) = themes_from(&[(
+            "mine.json",
+            r##"{"name": "S", "themes": [
+                {"name": "Dark", "mode": "dark", "colors": {"background": "#ff0000"}},
+                {"name": "light", "mode": "light", "colors": {"background": "#00ff00"}},
+                {"name": "Mine", "mode": "dark", "colors": {"background": "#0000ff"}}
+            ]}"##,
+        )]);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("\"Dark\" is a theme Tern comes with"), "{problems:?}");
+        let names: Vec<&str> = themes.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["Dark", "Light", "Mine"]);
+        for ((_, t), (_, own)) in themes.iter().zip(&builtin) {
+            assert_eq!(t.ui.colors.background, own.ui.colors.background);
+        }
+    }
+
+    /// A theme with `base` starts from it: objects merge all the way down,
+    /// templates are replaced whole, its own keys win.
+    #[test]
+    fn a_theme_starts_from_its_base() {
+        let builtin = parse_theme_set(BUILTIN_SETS[0]).unwrap();
+        let dark = &builtin[0].1;
+        let (themes, problems) = themes_from(&[
+            (
+                "a.json",
+                r##"{"name": "A", "themes": [{"name": "Mine", "base": "Dark",
+                    "colors": {"background": "#010203"},
+                    "terminal": {"red": "#ff0000"},
+                    "elements": {"pane": {"border_width": 3}},
+                    "templates": {"x": {"children": []}}}]}"##,
+            ),
+            ("b.json", r##"{"name": "B", "themes": [{"name": "Mine Too", "base": "Mine", "mode": "light"}]}"##),
+        ]);
+        assert!(problems.is_empty(), "{problems:?}");
+        let mine = &themes.iter().find(|(n, _)| n == "Mine").unwrap().1;
+        assert_eq!(mine.ui.mode, ThemeMode::Dark);
+        assert_eq!(mine.ui.colors.background.as_deref(), Some("#010203"));
+        assert_eq!(mine.ui.colors.foreground, dark.ui.colors.foreground);
+        assert_eq!(mine.terminal.red.as_deref(), Some("#ff0000"));
+        assert_eq!(mine.terminal.green, dark.terminal.green);
+        assert_eq!(mine.elements["pane"]["border_width"], 3);
+        for (el, props) in &dark.elements {
+            for (prop, v) in props {
+                if (el.as_str(), prop.as_str()) != ("pane", "border_width") {
+                    assert_eq!(&mine.elements[el][prop], v, "{el}.{prop}");
+                }
+            }
+        }
+        assert!(mine.templates.contains_key("x"));
+        let too = &themes.iter().find(|(n, _)| n == "Mine Too").unwrap().1;
+        assert_eq!(too.ui.mode, ThemeMode::Light);
+        assert_eq!(too.ui.colors.background.as_deref(), Some("#010203"));
+    }
+
+    #[test]
+    fn a_base_that_is_missing_or_comes_back_is_a_problem() {
+        let (themes, problems) = themes_from(&[(
+            "a.json",
+            r##"{"name": "A", "themes": [
+                {"name": "P", "base": "Q"}, {"name": "Q", "base": "P"}, {"name": "R", "base": "Nope"}
+            ]}"##,
+        )]);
+        assert_eq!(themes.len(), 2, "only Tern's own");
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(problems[0].contains("P → Q → P"), "{problems:?}");
+        assert!(problems[2].contains("no theme \"Nope\""), "{problems:?}");
+    }
+
+    /// The look in `settings.json` no longer applies: it is named so the
+    /// user can move it, and the Settings window's opacity moves by itself.
+    #[test]
+    fn settings_look_moves_to_themes() {
+        let s: SettingsFile = serde_json::from_str(
+            r##"{"tokens": {"row_height": 24}, "elements": {}, "terminal": {"colors": {"red": "#ff0000"}}, "texts": {"A": "B"}}"##,
+        )
+        .unwrap();
+        assert_eq!(moved_look(&s), ["tokens", "texts", "terminal.colors"]);
+        assert!(moved_look(&SettingsFile::default()).is_empty());
+
+        let old = r#"{"theme": "Dark", "elements": {"window": {"background_opacity": 0.8, "background_blur": 30}}}"#;
+        let new: serde_json::Value = serde_json::from_str(&migrated(old).unwrap()).unwrap();
+        assert_eq!(new, serde_json::json!({"theme": "Dark", "ui": {"window_opacity": 0.8, "window_blur": 30}}));
+        // What `ui` already has stays; other elements stay to be reported.
+        let old = r#"{"ui": {"window_opacity": 0.5}, "elements": {"window": {"background_opacity": 0.8}, "pane": {"x": 1}}}"#;
+        let new: serde_json::Value = serde_json::from_str(&migrated(old).unwrap()).unwrap();
+        assert_eq!(new, serde_json::json!({"ui": {"window_opacity": 0.5}, "elements": {"pane": {"x": 1}}}));
+        assert!(migrated(r#"{"theme": "Dark"}"#).is_none());
     }
 
     #[test]
@@ -2373,11 +2827,11 @@ mod tests {
 
     #[test]
     fn a_theme_is_one_name_or_a_light_and_dark_pair() {
-        let s: SettingsFile = serde_json::from_str(r#"{"theme": "Codex Dark"}"#).unwrap();
-        assert!(matches!(s.theme, Some(ThemeSetting::One(n)) if n == "Codex Dark"));
-        let s: SettingsFile = serde_json::from_str(r#"{"theme": {"light": "Codex Light", "dark": "Ink"}}"#).unwrap();
-        assert!(matches!(s.theme, Some(ThemeSetting::Pair(ThemePair { light, dark })) if light == "Codex Light" && dark == "Ink"));
-        assert!(serde_json::from_str::<SettingsFile>(r#"{"theme": {"light": "Codex Light"}}"#).is_err());
+        let s: SettingsFile = serde_json::from_str(r#"{"theme": "Dark"}"#).unwrap();
+        assert!(matches!(s.theme, Some(ThemeSetting::One(n)) if n == "Dark"));
+        let s: SettingsFile = serde_json::from_str(r#"{"theme": {"light": "Light", "dark": "Ink"}}"#).unwrap();
+        assert!(matches!(s.theme, Some(ThemeSetting::Pair(ThemePair { light, dark })) if light == "Light" && dark == "Ink"));
+        assert!(serde_json::from_str::<SettingsFile>(r#"{"theme": {"light": "Light"}}"#).is_err());
         assert!(serde_json::from_str::<SettingsFile>(r#"{"theme": {"light": "a", "dark": "b", "dim": "c"}}"#).is_err());
     }
 }

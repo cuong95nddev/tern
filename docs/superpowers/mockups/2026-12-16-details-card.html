@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Details card</title>
+<!-- T3 Code's thread details card (refs/t3code: threadDetailsPanelStyles.ts, .github/readme/hero.webp) in
+     Tern's colors, without "Open in editor"; the first row names the worktree, not the machine (Tern has only this one). Tighter than T3's at the user's word: rows 28px, and
+     what speaks of one thing shares a row (the branch with its changes, a repository with its git menu). -->
+<style>
+  :root {
+    --bg: #212121; --side: #232323; --fg: #ececec; --fg80: #ecececcc; --dim: #8f8f8f; --border: #303030; --line: #ffffff12;
+    --bubble: #2f2f2f; --input: #3d3d3d; --hover: #ffffff14; --pop: #2a2a2a; --green: #40c977; --red: #ff6b6b;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; background: #161616; color: var(--fg); font-size: 14px; display: flex; flex-direction: column; align-items: center; padding: 28px; gap: 14px; }
+  button { all: unset; box-sizing: border-box; cursor: pointer; }
+  button:focus-visible { outline: 2px solid #3b82f6; outline-offset: -2px; }
+  svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+
+  .grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 20px; width: min(1180px, 100%); }
+  @media (max-width: 980px) { .grid { grid-template-columns: minmax(0, 400px); justify-content: center; } }
+  h2 { margin: 0 0 10px; font-size: 14px; font-weight: 600; }
+  .win { position: relative; height: 420px; background: var(--bg); border: 1px solid var(--border); border-radius: 14px; overflow: hidden; }
+  .bar { display: flex; align-items: center; justify-content: flex-end; gap: 4px; height: 44px; padding: 0 12px; }
+  .bar button { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; }
+  .bar button:hover, .bar button.on { background: var(--hover); }
+
+  .card { position: absolute; top: 48px; right: 12px; width: 220px; max-width: calc(100% - 24px); background: var(--pop); border: 1px solid var(--border); border-radius: 13px; box-shadow: 0 10px 30px #0005; }
+  .card[hidden] { display: none; }
+  .sec { padding: 5px; }
+  .sec + .sec { border-top: 1px solid var(--line); }
+  .row { display: flex; align-items: center; gap: 8px; width: 100%; height: 28px; padding: 0 6px; border-radius: 8px; font-size: 13px; font-weight: 500; color: var(--fg80); }
+  .row > svg { width: 15px; height: 15px; color: var(--dim); }
+  button.row:hover, .split:hover, .split.open { background: var(--hover); }
+  .t { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .t i { font-style: normal; font-weight: 400; color: var(--dim); margin-left: 6px; }
+  .n { font: 11.5px ui-monospace, "SF Mono", Menlo, monospace; white-space: nowrap; } .a { color: var(--green); } .p { font: 500 12px -apple-system, sans-serif; color: var(--dim); white-space: nowrap; } .d { color: var(--red); margin-left: 5px; }
+
+  /* A row with more behind its chevron: the line between shows on hover only */
+  .split { position: relative; display: flex; align-items: center; border-radius: 8px; }
+  .split > .row { flex: 1; min-width: 0; padding-right: 2px; background: none !important; }
+  .split > .chev { display: grid; place-items: center; width: 22px; height: 28px; color: var(--dim); border-radius: 0 8px 8px 0; }
+  .split > .chev::before { content: ""; position: absolute; right: 22px; top: 6px; height: 16px; width: 1px; background: transparent; }
+  .split:hover > .chev::before, .split.open > .chev::before { background: #ffffff24; }
+  .split > .chev svg { width: 14px; height: 14px; }
+  .split > .chev:hover { background: #ffffff0d; }
+  .menu { position: absolute; z-index: 5; top: 30px; left: 0; right: 0; padding: 4px; background: #303030; border: 1px solid var(--input); border-radius: 10px; box-shadow: 0 10px 30px #0008; }
+  .menu .row { height: 28px; padding: 0 8px; border-radius: 6px; }
+  .menu hr { border: 0; border-top: 1px solid var(--input); margin: 4px 0; }
+
+  /* Running services: a click opens the port (or the terminal, without one); Restart and Stop show on hover */
+  .server { position: relative; border-radius: 8px; } .server:hover { background: var(--hover); } .server .row:hover { background: none; }
+  .server .dot { width: 7px; height: 7px; margin: 0 4px; border-radius: 50%; background: var(--green); flex: none; }
+  .server .acts { position: absolute; right: 2px; top: 2px; display: none; gap: 2px; }
+  .server:hover .acts { display: flex; } .server:hover .row { padding-right: 60px; }
+  .acts button { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 6px; color: var(--dim); }
+  .acts button:hover { background: var(--hover); color: var(--fg); } .acts svg { width: 13px; height: 13px; }
+  .side { display: grid; place-items: center; width: 24px; height: 24px; margin-right: -5px; border-radius: 6px; color: var(--dim); } .side:hover { background: var(--hover); color: var(--fg); } .side svg { width: 14px; height: 14px; }
+  .one { display: flex; align-items: center; }
+</style>
+</head>
+<body>
+<div class="grid">
+  <div><h2>One repository</h2><div class="win" data-case="one"></div></div>
+  <div><h2>Several repositories</h2><div class="win" data-case="many"></div></div>
+  <div><h2>A repository's menu</h2><div class="win" data-case="open"></div></div>
+</div>
+<script>
+const P = {
+  laptop: '<path d="M20 16V7a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9"/><path d="M2 19h20"/>',
+  tree: '<path d="M9 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v3"/><circle cx="13" cy="12" r="2"/><circle cx="20" cy="19" r="2"/><path d="M13 14v2a3 3 0 0 0 3 3h2"/>',
+  out: '<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+  play: '<path d="m6 4 14 8-14 8Z"/>', stop: '<rect x="5" y="5" width="14" height="14" rx="2"/>', plus: '<path d="M5 12h14M12 5v14"/>',
+  branch: '<path d="M6 3v12"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
+  commit: '<circle cx="12" cy="12" r="3"/><path d="M3 12h6M15 12h6"/>', up: '<path d="m5 12 7-7 7 7M12 19V5"/>',
+  pr: '<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7M6 9v12"/>',
+  diff: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M9 10h6M12 7v6M9 17h6"/>',
+  down: '<path d="m6 9 6 6 6-6"/>', right: '<path d="m9 6 6 6-6 6"/>', globe: '<circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2a15 15 0 0 1 0 20 15 15 0 0 1 0-20"/>',
+  log: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l4 2"/>', check: '<path d="M20 6 9 17l-5-5"/>',
+}
+P.list = '<path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/>'
+P.again = '<path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M21 3v5h-5M21 12a9 9 0 0 1-15 6.7L3 16"/><path d="M3 21v-5h5"/>'
+const i = n => `<svg viewBox="0 0 24 24">${P[n]}</svg>`
+const row = (icon, text, end = '', attr = '') => `<button class="row" ${attr}>${i(icon)}<span class="t">${text}</span>${end}</button>`
+// Each repository: its branch, uncommitted lines added and removed, commits to push, and (when not the
+// same) the lines against origin/main.
+const start = {
+  one: { tree: 'offline-sync', repos: [['tern', 'feat/offline-sync', 71, 2, 0]], services: [['web', 5173], ['api', 8000]] },
+  many: { tree: 'offline-sync' },
+  open: { tree: 'offline-sync', menu: 'r-backend' },
+}
+for (const c of ['many', 'open']) Object.assign(start[c], {
+  repos: [['backend', 'feat/offline-sync', 71, 2, 0], ['frontend', 'feat/offline-sync', 18, 5, 1], ['shared', 'feat/offline-sync', 0, 0, 2, 12, 3], ['mobile', 'feat/offline-sync', 9, 1, 0], ['docs', 'feat/offline-sync', 4, 0, 0]],
+  services: [['web', 5173], ['api', 8000], ['worker', 0]],
+})
+const SHOWN = 3
+const num = (a, d) => `<span class="n"><span class="a">+${a}</span><span class="d">-${d}</span></span>`
+const ahead = n => n ? `<span class="p" title="${n} to push">↑${n}</span>` : ''
+
+const running = c => c.services.some(([n]) => n === 'dev')
+const stop = (c, name) => { c.services = c.services.filter(([n]) => n !== name) }
+
+function card(c) {
+  const split = (id, icon, text, items, attr = '', end = '') => `<div class="split ${c.menu === id ? 'open' : ''}">${row(icon, text, end, attr)}` +
+    `<button class="chev" data-menu="${id}" aria-label="More">${i('down')}</button>${c.menu === id ? `<div class="menu">${items}</div>` : ''}</div>`
+  const lines = (a, d) => a || d ? num(a, d) : ''
+  const steps = up => row('commit', 'Commit…') + row('up', 'Push', ahead(up)) + row('pr', 'Create pull request')
+  const branches = row('branch', 'Switch branch…') + row('plus', 'New branch…') + row('log', 'Git Log')
+  const several = c.repos.length > 1
+  // Every repository of a worktree is on its branch: told once, and only when it isn't named as the
+  // worktree is (feat/offline-sync in offline-sync); a repository on another branch says so.
+  const own = c.repos[0][1]
+  let h = `<div class="sec"><div class="row" title="Worktree ~/ws/.worktrees/${c.tree}, on ${own}">${i('tree')}<span class="t">${c.tree}${several && own.split('/').pop() !== c.tree ? `<i>${own}</i>` : ''}</span><button class="side" title="Open in Finder">${i('out')}</button></div>`
+  if (!several) {
+    const [, branch, a, d, up] = c.repos[0]
+    h += split('b', 'branch', branch, branches, 'title="Show the changes"', ahead(up) + lines(a, d)) + split('g', 'commit', 'Commit, push &amp; PR', steps(up))
+  } else {
+    h += (c.all ? c.repos : c.repos.slice(0, SHOWN)).map(([n, branch, a, d, up]) =>
+      split('r-' + n, 'branch', n + (branch === own ? '' : `<i>${branch}</i>`), steps(up) + '<hr>' + branches, 'title="Show its changes"', ahead(up) + lines(a, d))).join('')
+    if (c.repos.length > SHOWN) h += `<button class="row" data-all style="color:var(--dim);padding-left:29px"><span class="t">${c.all ? 'Show fewer' : `Show ${c.repos.length - SHOWN} more`}</span></button>`
+  }
+  h += '</div><div class="sec">' + c.services.map(([n, port]) => `<div class="server"><button class="row" title="${port ? 'Open localhost:' + port : 'Show its terminal'}"><span class="dot"></span><span class="t">${n}${port ? `<i>:${port}</i>` : ''}</span></button>` +
+    `<div class="acts"><button title="Restart">${i('again')}</button><button data-stop="${n}" title="Stop">${i('stop')}</button></div></div>`).join('')
+  const scripts = ['dev', 'test', 'lint'].filter(n => !c.services.some(([s]) => s === n))
+  h += split('s', 'play', scripts[0], scripts.slice(1).map(n => row('play', n)).join('') + '<hr>' + row('plus', 'Add project script') + row('list', 'All services'), scripts[0] === 'dev' ? 'data-dev title="Run dev"' : '') + '</div>'
+  return h
+}
+function draw() {
+  document.querySelectorAll('.win').forEach(w => {
+    const c = start[w.dataset.case]
+    w.innerHTML = `<div class="bar"><button class="${c.shut ? '' : 'on'}" data-shut title="Thread Details (⌘⇧B)"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 8h10M7 12h10M7 16h10"/></svg></button>` +
+      `<button title="Show Right Panel"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M15 3v18"/></svg></button></div>` + (c.shut ? '' : `<div class="card">${card(c)}</div>`)
+  })
+}
+document.addEventListener('click', e => {
+  const b = e.target.closest('button'), w = e.target.closest('.win')
+  for (const k in start) if (!w || k !== w.dataset.case) start[k].menu = null
+  if (w) {
+    const c = start[w.dataset.case], v = b ? b.dataset : {}
+    c.menu = v.menu && v.menu !== c.menu ? v.menu : null
+    if ('dev' in v) { if (running(c)) stop(c, 'dev'); else c.services.push(['dev', 3000]) }
+    if (v.stop) stop(c, v.stop)
+    if ('shut' in v) c.shut = !c.shut
+    if ('all' in v) c.all = !c.all
+  }
+  draw()
+})
+draw()
+</script>
+</body>
+</html>

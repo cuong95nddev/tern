@@ -632,6 +632,150 @@ fn closing_ends_the_foreground_job() {
     wait_until("job ended", || !alive(job));
 }
 
+/// The daemon process of `sigterm_ends_programs_that_ignore_the_hangup`:
+/// this test binary run again with the folder to serve. Does nothing
+/// otherwise.
+#[test]
+fn sigterm_daemon_process() {
+    let Some(dir) = std::env::var_os("TERN_TEST_SIGTERM_DIR") else { return };
+    let dir = std::path::PathBuf::from(dir);
+    tern_mux::server::catch_sigterm().unwrap();
+    let opts = ServeOpts {
+        idle_exit: Duration::from_secs(60),
+        notifications: false,
+        run_root: dir.with_file_name("run"),
+        hooks: false,
+        max_queued: tern_mux::server::MAX_QUEUED,
+        max_queued_session: tern_mux::server::MAX_QUEUED_SESSION,
+        successor: None,
+    };
+    serve(&dir, opts).unwrap();
+    std::process::exit(0);
+}
+
+#[test]
+fn sigterm_ends_programs_that_ignore_the_hangup() {
+    let tmp = short_tempdir();
+    let dir = tmp.path().join("m");
+    let mut daemon = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["sigterm_daemon_process", "--exact", "--nocapture", "--test-threads=1"])
+        .env("TERN_TEST_SIGTERM_DIR", &dir)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("socket", || UnixStream::connect(paths::socket_path(&dir)).is_ok());
+    let c = client(&dir);
+    let (sink, ev) = sink();
+    let pidfile = tmp.path().join("pid");
+    // As Claude does: the hangup a closed PTY sends doesn't end it.
+    let cfg = sh(&format!("trap '' HUP; echo $$ > {}; while :; do sleep 0.1; done", pidfile.display()));
+    let _s = c.open(Open::Spawn { cfg, hook: false, seed: None, agent: None }, SIZE, 1000, sink);
+    wait_until("ready", || ready_id(&ev).is_some());
+    wait_until("pid", || std::fs::read_to_string(&pidfile).is_ok_and(|p| p.ends_with('\n')));
+    let program: u32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+    assert!(alive(program));
+
+    unsafe { libc::kill(daemon.id() as i32, libc::SIGTERM) };
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = daemon.try_wait().unwrap() {
+            break status;
+        }
+        assert!(std::time::Instant::now() < deadline, "the daemon didn't exit");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{status}");
+    // It took its program with it, and its socket.
+    assert!(!alive(program));
+    assert!(!paths::socket_path(&dir).exists());
+}
+
+#[test]
+fn closing_ends_a_background_job_in_a_group_of_its_own() {
+    let d = daemon(Duration::from_secs(60));
+    let c = client(&d.dir);
+    let (sink, ev) = sink();
+    let pidfile = d.dir.join("job");
+    // With job control a background job leads a group of its own: not the
+    // shell's, nor the foreground one.
+    let script = format!("set -m; sh -c 'trap \"\" HUP; echo $$ > {}; while :; do sleep 0.1; done' & wait", pidfile.display());
+    let s = c.open(Open::Spawn { cfg: sh(&script), hook: false, seed: None, agent: None }, SIZE, 1000, sink);
+    wait_until("ready", || ready_id(&ev).is_some());
+    wait_until("job", || std::fs::read_to_string(&pidfile).is_ok_and(|p| p.ends_with('\n')));
+    let job: u32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+    assert!(alive(job));
+    s.close();
+    wait_until("job ended", || !alive(job));
+}
+
+#[test]
+fn a_deleted_folder_is_made_again_and_its_programs_stay_reachable() {
+    let d = daemon(Duration::from_secs(60));
+    let c = client(&d.dir);
+    let (sink, ev) = sink();
+    let s = c.open(Open::Spawn { cfg: sh("echo up; read x"), hook: false, seed: None, agent: None }, SIZE, 1000, sink);
+    wait_until("ready", || ready_id(&ev).is_some());
+    let id = s.id().unwrap();
+    drop(s);
+    drop(c);
+    // A cleaner empties the caches.
+    std::fs::remove_dir_all(&d.dir).unwrap();
+    wait_until("socket again", || UnixStream::connect(paths::socket_path(&d.dir)).is_ok());
+    let c = client(&d.dir);
+    assert!(c.list().unwrap().iter().any(|i| i.id == id && !i.exited));
+    // And it holds the folder: a second daemon is refused.
+    let opts = ServeOpts {
+        idle_exit: Duration::from_secs(1),
+        notifications: false,
+        run_root: d.dir.with_file_name("run2"),
+        hooks: false,
+        max_queued: 1 << 20,
+        max_queued_session: usize::MAX,
+        successor: None,
+    };
+    assert_eq!(serve(&d.dir, opts).unwrap_err().kind(), std::io::ErrorKind::AddrInUse);
+}
+
+#[test]
+fn programs_a_dead_daemon_left_are_ended_by_the_next() {
+    use std::os::unix::process::CommandExt;
+    let tmp = short_tempdir();
+    let dir = tmp.path().join("m");
+    paths::ensure_private_dir(&dir).unwrap();
+    // As a daemon's program is left by its `kill -9`: its own session, and
+    // the hangup doesn't end it.
+    let mut cmd = std::process::Command::new("/bin/sh");
+    // Its output not the test's, so one left behind doesn't hold the run.
+    cmd.args(["-c", "trap '' HUP; while :; do sleep 0.1; done"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    unsafe { cmd.pre_exec(|| (libc::setsid() >= 0).then_some(()).ok_or_else(std::io::Error::last_os_error)) };
+    struct Reap(std::process::Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut orphan = Reap(cmd.spawn().unwrap());
+    let orphan_id = orphan.0.id();
+    let token = tern_term::procs::start_token(orphan_id).unwrap();
+    // One that has gone, and whose id may be another process's now.
+    std::fs::write(paths::programs_path(&dir), format!("{orphan_id} {token}\n{} 1\n", std::process::id())).unwrap();
+    let opts = ServeOpts {
+        idle_exit: Duration::from_secs(60),
+        notifications: false,
+        run_root: tmp.path().join("run"),
+        hooks: false,
+        max_queued: 1 << 20,
+        max_queued_session: usize::MAX,
+        successor: None,
+    };
+    let d = dir.clone();
+    std::thread::spawn(move || serve(&d, opts));
+    wait_until("orphan ended", || orphan.0.try_wait().unwrap().is_some());
+    // This process isn't the one recorded under its id: left alone.
+    assert!(alive(std::process::id()));
+}
+
 #[test]
 fn another_majors_daemon_does_not_block_this_one() {
     use std::os::fd::AsRawFd;

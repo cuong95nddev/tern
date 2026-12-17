@@ -22,7 +22,7 @@ use tern_fs::search::{Match, Query, Results};
 
 use crate::platform::shortcut;
 use crate::template::{self, Framed, on_event};
-use crate::{OpenFolder, agent_monitor, file_icons, main_window, restart, style, terminal_view, theme_picker, update, workspace};
+use crate::{OpenFolder, file_icons, main_window, restart, style, terminal_view, theme_picker, update, workspace};
 
 /// Wait this long after a keystroke before searching.
 const DEBOUNCE: Duration = Duration::from_millis(120);
@@ -95,7 +95,9 @@ macro_rules! cmd {
 #[allow(clippy::type_complexity)]
 const COMMANDS: &[(&str, &str, fn() -> Box<dyn Action>)] = &[
     cmd!("New Shell Tab", "⌘⇧T", workspace::NewShellTab),
-    cmd!("New Scratch File", "⌘N", workspace::NewScratch),
+    cmd!("New Chat…", "⌘N", main_window::NewThread),
+    cmd!("New Chat Here", "⌘⌥N", main_window::NewThreadHere),
+    cmd!("New Scratch File", "⌃⌘N", workspace::NewScratch),
     cmd!("Toggle Explorer", "⌘B", workspace::ToggleExplorer),
     cmd!("Toggle Changes", "⌘⇧G", workspace::ToggleChanges),
     cmd!("Git Log", "", workspace::OpenGitLog),
@@ -103,7 +105,12 @@ const COMMANDS: &[(&str, &str, fn() -> Box<dyn Action>)] = &[
     cmd!("Toggle System", "", workspace::ToggleSystem),
     cmd!("Show Resources", "", workspace::ShowResources),
     cmd!("Toggle Usage", "", workspace::ToggleUsage),
+    cmd!("Toggle Workspace Status", "", workspace::ToggleWorkspaceStatus),
     cmd!("Toggle Agents", "", workspace::ToggleAgents),
+    cmd!("Thread Details", "⌘⇧B", workspace::ToggleDetails),
+    cmd!("Back", "⌘[", main_window::GoBack),
+    cmd!("Forward", "⌘]", main_window::GoForward),
+    cmd!("Toggle Right Panel", "⌘⌥B", workspace::ToggleRightPanel),
     cmd!("Focus Terminal", "⌘J", workspace::FocusTerminal),
     cmd!("Split Right", "⌘\\", workspace::SplitRight),
     cmd!("Split Down", "⌘⇧\\", workspace::SplitDown),
@@ -118,7 +125,6 @@ const COMMANDS: &[(&str, &str, fn() -> Box<dyn Action>)] = &[
     cmd!("Toggle Word Wrap", "⌥Z", crate::viewer::ToggleWordWrap),
     cmd!("Go to Implementation(s)", "⌥⌘B", crate::viewer::GoToImplementation),
     cmd!("Go to Super Method", "⌘U", crate::viewer::GoToSuper),
-    cmd!("Agent Monitor", "", agent_monitor::ToggleAgentMonitor),
     cmd!("Next Workspace", "", main_window::NextWorkspace),
     cmd!("Previous Workspace", "", main_window::PrevWorkspace),
     cmd!("Close Workspace", "", main_window::CloseWorkspace),
@@ -126,6 +132,7 @@ const COMMANDS: &[(&str, &str, fn() -> Box<dyn Action>)] = &[
     cmd!("Open Folder…", "⌘O", OpenFolder),
     cmd!("Settings…", "⌘,", theme_picker::OpenSettings),
     cmd!("Open Settings File", "", theme_picker::OpenSettingsFile),
+    cmd!("Manage Workspaces…", "", crate::settings_window::ManageWorkspaces),
     cmd!("Theme…", "⌘K ⌘T", theme_picker::SelectTheme),
     cmd!("Check for Updates…", "", update::CheckForUpdates),
     cmd!("Restart Background Terminals…", "", restart::RestartBackground),
@@ -345,6 +352,16 @@ impl Palette {
             _filter: None,
             _subs: subs,
         }
+    }
+
+    /// The user's scripts, by name, are commands too.
+    pub fn set_scripts(&mut self, names: Vec<String>) {
+        self.all = commands(&tern_agent::registry());
+        self.all.extend(names.into_iter().map(|name| Command {
+            title: format!("Run {name}").into(),
+            key: "",
+            run: Do::Action(Rc::new(move || Box::new(workspace::RunScript(name.clone().into())))),
+        }));
     }
 
     /// Show `mode`, its field focused with what it holds selected.
@@ -649,7 +666,7 @@ impl Palette {
 
 /// The files `query` matches, best first (shorter paths first among equals),
 /// at most [`FILE_HITS`]: an index into `files`, the byte offsets matched.
-fn filter_files(query: &str, files: &[String]) -> Vec<(usize, Vec<usize>)> {
+pub fn filter_files(query: &str, files: &[String]) -> Vec<(usize, Vec<usize>)> {
     let mut found: Vec<(i32, usize, Vec<usize>)> =
         files.iter().enumerate().filter_map(|(i, p)| fuzzy::score(query, p).map(|(s, at)| (s, i, at))).collect();
     found.sort_by(|a, b| b.0.cmp(&a.0).then(files[a.1].len().cmp(&files[b.1].len())).then(a.1.cmp(&b.1)));

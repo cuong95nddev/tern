@@ -491,6 +491,64 @@ impl ProcessTree {
     }
 }
 
+/// When process `pid` started, as a token: the same for one process, and
+/// another for a process that got its id after it ended. `None`: none runs.
+#[cfg(target_os = "macos")]
+pub fn start_token(pid: u32) -> Option<u64> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: proc_pidinfo fills `info`, of the size given, for PROC_PIDTBSDINFO.
+    let got = unsafe { libc::proc_pidinfo(pid as libc::pid_t, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    (got == size).then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+
+#[cfg(target_os = "linux")]
+pub fn start_token(pid: u32) -> Option<u64> {
+    // Field 22 of `pid (comm) state ...`, in clock ticks since boot.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.split_whitespace().nth(19)?.parse().ok()
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+pub fn start_token(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// The processes in session `sid` (a terminal's program leads its own):
+/// its background jobs too, in groups of their own, and what they started.
+#[cfg(unix)]
+pub fn session_members(sid: u32) -> Vec<u32> {
+    if sid <= 1 {
+        return Vec::new();
+    }
+    // SAFETY: getsid only reads.
+    all_pids().into_iter().filter(|&pid| pid != sid && unsafe { libc::getsid(pid as libc::pid_t) } == sid as libc::pid_t).collect()
+}
+
+/// Every process's id.
+#[cfg(target_os = "macos")]
+fn all_pids() -> Vec<u32> {
+    // SAFETY: a null buffer asks for the count.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let mut pids = vec![0 as libc::pid_t; count.max(0) as usize + 256];
+    let size = (pids.len() * size_of::<libc::pid_t>()) as libc::c_int;
+    // SAFETY: `pids` holds `size` bytes.
+    let n = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
+    pids.truncate(n.max(0) as usize);
+    pids.into_iter().filter(|&p| p > 0).map(|p| p as u32).collect()
+}
+
+#[cfg(target_os = "linux")]
+fn all_pids() -> Vec<u32> {
+    let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
+    dir.flatten().filter_map(|e| e.file_name().to_str()?.parse().ok()).collect()
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn all_pids() -> Vec<u32> {
+    Vec::new()
+}
+
 /// How many parents [`ancestors`] goes up at most.
 const MAX_ANCESTORS: usize = 64;
 
@@ -705,6 +763,35 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::{ancestors, attached_job, is_interpreter, script_arg, shell_command};
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    use super::{session_members, start_token};
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn a_process_keeps_its_start_token() {
+        let me = std::process::id();
+        let t = start_token(me).expect("this process runs");
+        assert_eq!(start_token(me), Some(t));
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn a_session_holds_its_background_jobs() {
+        use std::os::unix::process::CommandExt;
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 & echo $!; wait"]).stdout(std::process::Stdio::piped());
+        // SAFETY: setsid is async-signal-safe.
+        unsafe { cmd.pre_exec(|| (libc::setsid() >= 0).then_some(()).ok_or_else(std::io::Error::last_os_error)) };
+        let mut child = cmd.spawn().unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.take().unwrap()), &mut line).unwrap();
+        let job: u32 = line.trim().parse().unwrap();
+        let members = session_members(child.id());
+        unsafe { libc::kill(job as i32, libc::SIGKILL) };
+        let _ = child.wait();
+        assert!(members.contains(&job), "{members:?} lacks {job}");
+        assert!(!members.contains(&child.id()));
+    }
 
     #[test]
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]

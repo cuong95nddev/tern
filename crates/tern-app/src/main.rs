@@ -3,18 +3,20 @@
 
 mod accounts;
 mod agent_cli;
-mod agent_monitor;
 mod agent_tasks;
 mod agent_ui;
 mod agents;
 mod arrange;
+mod browser;
 mod caffeine;
-mod changes_review;
 mod changes_view;
+mod chat_output;
+mod chat_settings;
 mod chat_view;
 mod composer_draft;
 #[cfg(debug_assertions)]
 mod control;
+mod details_card;
 mod diff_pane;
 mod dirs;
 mod dock;
@@ -25,28 +27,39 @@ mod floating;
 mod folder_trust;
 mod frame_trace;
 mod git_log_view;
+mod git_row;
 #[cfg(not(target_os = "macos"))]
 mod handoff;
+mod image_viewer;
 mod links;
 mod main_window;
 mod markers;
 mod menus;
+mod model_catalog;
+mod model_picker;
+mod new_chat;
+mod new_tab;
 mod palette;
+mod panel_tab;
 mod panes;
 mod part_window;
 #[cfg(target_os = "macos")]
 mod permissions;
 mod platform;
+mod power;
 mod prompt_input;
 mod resources;
 mod resources_view;
 mod restart;
 mod scratch;
 mod scratches_view;
+mod scripts;
 mod services_view;
 mod settings;
 mod settings_window;
 mod shells_view;
+mod snooze;
+mod status_widget;
 mod style;
 mod symbols;
 mod system;
@@ -57,15 +70,17 @@ mod terminal_view;
 #[cfg(target_os = "macos")]
 mod terminate;
 mod theme_picker;
+mod thread_order;
+mod thread_search;
 mod update;
 mod usage;
 mod usage_view;
 mod viewer;
-mod window_grip;
 mod window_state;
 #[cfg(windows)]
 mod winhttp;
 mod workspace;
+mod workspaces_page;
 mod worktrees;
 
 use std::path::PathBuf;
@@ -95,6 +110,9 @@ fn main() {
         let settings = std::env::args_os().nth(2).map(PathBuf::from).unwrap_or_default();
         std::process::exit(tern_bridge::relay::run(&settings, &agent_cli::guide()));
     }
+    // A daemon started through WMI has no output handles: its log.
+    #[cfg(windows)]
+    tern_mux::client::adopt_log();
     env_logger::init();
     // What an agent runs Tern with (see `agent_cli`).
     if let Some(code) = agent_cli::run() {
@@ -115,7 +133,9 @@ fn main() {
     // Tern's terminals in a browser on another device (run by hand).
     if std::env::args().nth(1).as_deref() == Some("--web") {
         let args: Vec<String> = std::env::args().skip(2).collect();
-        tern_web::run(&args);
+        // Where a chat's history is, as its tab reads it.
+        let hooks = tern_web::Hooks { saved_path: chat_view::saved_path, record_path: chat_view::record_path };
+        tern_web::run(&args, hooks);
     }
     // The menu bar agent (started by the UI): lists background terminals.
     #[cfg(target_os = "macos")]
@@ -165,18 +185,22 @@ fn main() {
         let _ = url_tx.send(urls);
     });
     app.run(move |cx| {
+        power::watch();
         gpui_kit::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
         let mono_font = platform::terminal_font(cx);
         settings::init(mono_font, cx);
         terminal_view::bind_keys(cx);
+        chat_view::bind_keys(cx);
+        chat_settings::init(cx);
         theme_picker::bind_keys(cx);
         viewer::bind_keys(cx);
         file_tree_view::bind_keys(cx);
         scratch::bind_keys(cx);
         workspace::bind_keys(cx);
         main_window::bind_keys(cx);
-        floating::bind_keys(cx);
+        // After the workspace's, whose ⌘1…⌘9 these take the place of.
+        model_picker::bind_keys(cx);
         cx.bind_keys([platform::bind("cmd-q", Quit, None), platform::bind("cmd-o", OpenFolder, None)]);
         cx.on_action(|_: &Quit, cx| quit(cx));
         // Quitting from the Dock, AppleScript or logout asks first too.
@@ -200,17 +224,14 @@ fn main() {
         }
         menus::install(cx);
         menus::init(cx);
+        browser::init(cx);
         cx.on_action(|_: &ToggleMenuBarIcon, cx| toggle_menu_bar_icon(cx));
         update::init(cx);
-        agent_monitor::init(cx);
         agent_tasks::init(cx);
         settings_window::init(cx);
         // Reached only when no window has focus.
         cx.on_action(|_: &OpenFolder, cx| main_window::prompt_open_folder(cx));
         cx.on_action(|_: &main_window::NewWindow, cx| main_window::open_window(Content::Welcome, None, cx));
-        // Reached when a dialog has the keys (dialogs aren't in the window's tree).
-        // Deferred: the window that dispatched it is still being updated.
-        cx.on_action(|_: &floating::ToggleFloating, cx| cx.defer(main_window::toggle_floating_in_active));
         let services = workspace::services(TerminalConfig::from_look(cx));
 
         // One receiver for hook events, fanned out to every workspace.
@@ -335,10 +356,8 @@ fn main() {
         cx.on_window_closed(|cx, _| {
             // Its agents keep nothing awake any more.
             caffeine::settle(cx);
-            // The agent monitor and the parts' own windows don't keep Tern open by themselves.
-            let monitor = agent_monitor::window(cx);
-            if cx.windows().iter().all(|w| Some(*w) == monitor || part_window::is_part_window(*w, cx)) {
-                agent_monitor::hide(cx);
+            // The parts' own windows don't keep Tern open by themselves.
+            if cx.windows().iter().all(|w| part_window::is_part_window(*w, cx)) {
                 // Approved up front: `cx.quit()` terminates from a main-queue
                 // block, where a "later" answer could never come.
                 quit_now(cx);

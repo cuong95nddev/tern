@@ -795,6 +795,30 @@ impl ListState {
         Point::new(px(0.), -offset)
     }
 
+    /// The first item on screen and how far into it, as last laid out: also
+    /// while the list follows its tail or rests at its end, where the
+    /// logical scroll top is only an end anchor.
+    pub fn visible_top(&self) -> ListOffset {
+        let state = &self.0.borrow();
+        let count = state.items.summary().count;
+        let top = state.logical_scroll_top();
+        if top.item_ix < count && !state.follow_state.is_following() {
+            return top;
+        }
+        // Resting at the end, the view's top is the content (with the
+        // list's padding) less the viewport.
+        let padding = state.last_padding.unwrap_or_default();
+        let height = state.last_layout_bounds.map_or(px(0.), |b| b.size.height);
+        let pixel = (state.items.summary().height + padding.top + padding.bottom - height).max(px(0.));
+        let mut cursor = state.items.cursor::<ListItemSummary>(());
+        cursor.seek(&Height(pixel), Bias::Right);
+        let start = cursor.start();
+        ListOffset {
+            item_ix: start.count.min(count),
+            offset_in_item: pixel - start.height,
+        }
+    }
+
     /// Return the bounds of the viewport in pixels.
     pub fn viewport_bounds(&self) -> Bounds<Pixels> {
         self.0.borrow().last_layout_bounds.unwrap_or_default()

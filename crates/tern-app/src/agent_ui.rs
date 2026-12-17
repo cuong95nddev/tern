@@ -10,7 +10,8 @@
 //! --worktree` made as a folder, under its repository's;
 //! `{"op": "worktree_close", "path", "force"}` closes it before it is
 //! removed; `{"op": "worktrees_changed"}` reads every repository's
-//! worktrees again once one is gone.
+//! worktrees again once one is gone. `script_*` requests (`tern --script`)
+//! go to `scripts`.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -73,10 +74,26 @@ pub fn answer(ask: u64, request: &str, cx: &mut App) {
             let answer = match str_arg("path") {
                 Some(path) => {
                     let by = request.get("by").and_then(Value::as_u64);
+                    // Made by an agent to work in: its tab works there.
+                    if let Some(by) = by.filter(|_| request.get("work_in").and_then(Value::as_bool).unwrap_or(false))
+                        && let Err(e) = main_window::tab_works_in(by, Some(PathBuf::from(&path)), cx)
+                    {
+                        log::info!("worktree {path}: {e}");
+                    }
                     main_window::open_worktree(PathBuf::from(path), by, cx);
                     json!({ "opened": true })
                 },
                 None => failed("`path` is required"),
+            };
+            reply(ask, answer, cx);
+        },
+        Some("worktree_use") => {
+            let answer = match request.get("by").and_then(Value::as_u64) {
+                Some(by) => match main_window::tab_works_in(by, str_arg("path").map(PathBuf::from), cx) {
+                    Ok(folder) => json!({ "folder": folder }),
+                    Err(e) => failed(&e),
+                },
+                None => failed("`by` is required"),
             };
             reply(ask, answer, cx);
         },
@@ -104,6 +121,10 @@ pub fn answer(ask: u64, request: &str, cx: &mut App) {
         },
         Some(op) if op.starts_with("task_") => {
             let answer = crate::agent_tasks::answer(op, &request, cx);
+            reply(ask, answer, cx);
+        },
+        Some(op) if op.starts_with("script_") => {
+            let answer = crate::scripts::answer(op, &request, cx);
             reply(ask, answer, cx);
         },
         _ => reply(ask, failed("unknown request"), cx),

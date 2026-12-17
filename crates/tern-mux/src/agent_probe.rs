@@ -3,10 +3,15 @@
 //! manager's shim picks the same one. A Claude's settings name only the hook
 //! events that version knows (see [`tern_bridge::claude_version`]); a Codex
 //! too old has no hooks (see [`tern_bridge::codex_hooks`]).
+//!
+//! What they said is kept on disk too: a new daemon (Tern installed again,
+//! a handoff) starts the next tab at once with it and asks again on the
+//! side, rather than making that tab wait for a login shell and the agent.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tern_bridge::version::{self, Version};
@@ -19,7 +24,9 @@ const FRESH: Duration = Duration::from_secs(5 * 60);
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Known {
-    at: Instant,
+    /// When it was asked; `None` for one read from disk, asked again at its
+    /// first use.
+    at: Option<Instant>,
     version: Option<Version>,
     asking: bool,
 }
@@ -27,10 +34,43 @@ struct Known {
 /// Per shell program, agent command and PATH: what its `--version` said.
 static KNOWN: Mutex<Option<HashMap<String, Known>>> = Mutex::new(None);
 
+/// The file the answers are kept in, once [`keep_in`] named it.
+static STORE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Keep the answers in daemon folder `dir`, and take the ones kept there.
+pub fn keep_in(dir: &Path) {
+    let path = dir.join("agent-versions.json");
+    let kept: HashMap<String, Option<Version>> =
+        std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let mut known = KNOWN.lock().unwrap();
+    let known = known.get_or_insert_with(HashMap::new);
+    for (key, version) in kept {
+        known.entry(key).or_insert(Known { at: None, version, asking: false });
+    }
+    let _ = STORE.set(path);
+}
+
+/// Note `version` for `key`, and keep all the answers on disk.
+fn learn(key: String, version: Option<Version>) {
+    let mut known = KNOWN.lock().unwrap();
+    let known = known.get_or_insert_with(HashMap::new);
+    known.insert(key, Known { at: Some(Instant::now()), version, asking: false });
+    let Some(path) = STORE.get() else { return };
+    let kept: HashMap<&String, Option<Version>> = known.iter().map(|(k, v)| (k, v.version)).collect();
+    let Ok(bytes) = serde_json::to_vec(&kept) else { return };
+    // Whole or not at all: another daemon may read it meanwhile.
+    let tmp = path.with_extension(format!("json.{}", std::process::id()));
+    if let Err(e) = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path)) {
+        log::warn!("can't keep agent versions in {}: {e}", path.display());
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 /// The version of agent CLI `command` that `cfg` (the tab's, its command
 /// the argument with `placeholder` in it) starts; `None` when it can't be told.
-/// The first ask waits for the answer; later ones get the last answer and
-/// ask again on the side once it is old.
+/// The first ask waits for the answer; later ones (also in a later daemon,
+/// see [`keep_in`]) get the last answer and ask again on the side once it
+/// is old.
 pub fn version(command: &str, cfg: &SpawnConfig, placeholder: &str) -> Option<Version> {
     let probe = probe_command(command, cfg, placeholder)?;
     let key = format!("{}\0{command}\0{}", probe.0, cfg.env.get("PATH").map_or("", String::as_str));
@@ -38,20 +78,16 @@ pub fn version(command: &str, cfg: &SpawnConfig, placeholder: &str) -> Option<Ve
         let mut known = KNOWN.lock().unwrap();
         let known = known.get_or_insert_with(HashMap::new);
         if let Some(k) = known.get_mut(&key) {
-            if k.at.elapsed() >= FRESH && !k.asking {
+            if k.at.is_none_or(|at| at.elapsed() >= FRESH) && !k.asking {
                 k.asking = true;
                 let key = key.clone();
-                std::thread::spawn(move || {
-                    let version = run(&probe);
-                    let mut known = KNOWN.lock().unwrap();
-                    known.get_or_insert_with(HashMap::new).insert(key, Known { at: Instant::now(), version, asking: false });
-                });
+                std::thread::spawn(move || learn(key, run(&probe)));
             }
             return k.version;
         }
     }
     let version = run(&probe);
-    KNOWN.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, Known { at: Instant::now(), version, asking: false });
+    learn(key, version);
     version
 }
 
@@ -129,5 +165,40 @@ mod tests {
             None,
         );
         assert_eq!(run(&probe), Some((2, 1, 312)));
+    }
+
+    #[test]
+    fn a_kept_answer_serves_at_once_and_is_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("kept-claude");
+        std::fs::write(&claude, "#!/bin/sh\necho '2.1.320 (Claude Code)'\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", dir.path().display());
+        let cfg = SpawnConfig {
+            program: Some("/bin/sh".into()),
+            args: vec!["-c".into(), "exec kept-claude {s}".into()],
+            cwd: None,
+            env: HashMap::from([("PATH".to_owned(), path.clone())]),
+            size: tern_term::TermSize { cols: 80, rows: 24, cell_width: 8, cell_height: 16 },
+            scrollback: 0,
+        };
+        // What an earlier daemon was told.
+        let key = format!("/bin/sh\0kept-claude\0{path}");
+        let kept = HashMap::from([(key, Some((2, 1, 300)))]);
+        std::fs::write(dir.path().join("agent-versions.json"), serde_json::to_vec(&kept).unwrap()).unwrap();
+        keep_in(dir.path());
+        assert_eq!(version("kept-claude", &cfg, "{s}"), Some((2, 1, 300)));
+        // Asked again on the side, and kept.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while version("kept-claude", &cfg, "{s}") != Some((2, 1, 320)) {
+            assert!(Instant::now() < deadline, "not asked again");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if STORE.get().is_some_and(|p| p.starts_with(dir.path())) {
+            let kept: HashMap<String, Option<Version>> =
+                serde_json::from_slice(&std::fs::read(dir.path().join("agent-versions.json")).unwrap()).unwrap();
+            assert!(kept.values().any(|v| *v == Some((2, 1, 320))));
+        }
     }
 }

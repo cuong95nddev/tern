@@ -303,6 +303,22 @@ fn load_file(path: &Path) -> Loaded {
     Loaded::Text(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Whether a tab can show `path`: a regular file, small enough, and an
+/// image or text (no NUL in its first 8 KiB, as [`load_file`] tells).
+pub fn can_show(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    match file.metadata() {
+        Ok(m) if m.is_file() && m.len() <= MAX_FILE_BYTES => {},
+        _ => return false,
+    }
+    if image_format(path).is_some() {
+        return true;
+    }
+    let mut head = Vec::with_capacity(8192);
+    file.take(8192).read_to_end(&mut head).is_ok() && !head.contains(&0)
+}
+
 type ImageCache = Arc<Mutex<HashMap<SharedUri, Found>>>;
 
 /// Where a Markdown image loads from ([`find_image`]).
@@ -986,10 +1002,10 @@ impl Viewer {
     }
 
     /// Web links go to the browser; relative links open the target file here.
-    fn open_link(&mut self, url: &str, cx: &mut Context<Self>) {
+    fn open_link(&mut self, url: &str, system: bool, window: &mut Window, cx: &mut Context<Self>) {
         let lower = url.to_ascii_lowercase();
         if ["http://", "https://", "mailto:"].iter().any(|s| lower.starts_with(s)) {
-            cx.open_url(url);
+            crate::browser::open(url, system, window, cx);
             return;
         }
         // Other schemes (file:, javascript:, ...) are ignored; so are pure anchors.
@@ -1117,7 +1133,8 @@ impl Render for Viewer {
             .var("wrap_key", crate::platform::shortcut("⌥Z"))
             .var("preview_key", crate::platform::shortcut("⌘⇧V"))
             .var("diff_key", crate::platform::shortcut("⌘⇧D"))
-            .var("open_external_key", crate::platform::shortcut("⌘⇧O"));
+            .var("open_external_key", crate::platform::shortcut("⌘⇧O"))
+            .var("reveal", crate::platform::REVEAL);
         // What the body shows: one slot (or the message) of the template's.
         let scope = if diff_mode && let Some(diff) = &self.diff {
             scope.slot("diff", diff.clone())
@@ -1149,9 +1166,9 @@ impl Render for Viewer {
                         let found = images.lock().unwrap().entry(url.clone()).or_insert_with(|| find_image(&root, &dir, url)).clone();
                         found.source(url)
                     })
-                    .on_link_click(move |url, _, _, cx| {
-                        let url = url.clone();
-                        let _ = viewer.update(cx, |v, cx| v.open_link(&url, cx));
+                    .on_link_click(move |url, ev, window, cx| {
+                        let (url, system) = (url.clone(), crate::browser::system_held(&ev.modifiers()));
+                        let _ = viewer.update(cx, |v, cx| v.open_link(&url, system, window, cx));
                     }),
             )
         } else {
@@ -1186,6 +1203,13 @@ impl Render for Viewer {
                 ("wrap", Framed::Button(b)) => b
                     .on_click(on_event(&me, |this, _: &ClickEvent, w, cx| this.toggle_word_wrap(&ToggleWordWrap, w, cx)))
                     .into_any_element(),
+                ("reveal", Framed::Button(b)) => b
+                    .on_click(on_event(&me, |this, _: &ClickEvent, _, cx| {
+                        if let Some(path) = &this.path {
+                            cx.reveal_path(path);
+                        }
+                    }))
+                    .into_any_element(),
                 ("open_external", Framed::Button(b)) => {
                     b.on_click(on_event(&me, |this, _: &ClickEvent, w, cx| this.open_external(&OpenExternal, w, cx))).into_any_element()
                 },
@@ -1198,7 +1222,9 @@ impl Render for Viewer {
 
 #[cfg(test)]
 mod tests {
-    use super::{Found, Path, PathBuf, find_image, image_format, image_markdown, is_markdown, normalize, percent_decode, relative};
+    use super::{
+        Found, Path, PathBuf, can_show, find_image, image_format, image_markdown, is_markdown, normalize, percent_decode, relative,
+    };
 
     #[test]
     fn normalize_resolves_dots() {
@@ -1271,6 +1297,21 @@ mod tests {
         assert_eq!(find_image(&root, &docs, "../../outside/x.png"), Found::Uri);
         assert_eq!(find_image(&root, &docs, "https://example.com/a.png"), Found::Uri);
         assert!(matches!(find_image(&root, &docs, "data:image/png;base64,iVBORw0KGgo="), Found::Bytes(_)));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn only_text_and_images_open_in_a_tab() {
+        let base = std::env::temp_dir().join(format!("tern-viewer-show-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("a.rs"), b"fn main() {}").unwrap();
+        std::fs::write(base.join("b.png"), b"png").unwrap();
+        std::fs::write(base.join("c.zip"), b"PK\x03\x04\0\0").unwrap();
+        assert!(can_show(&base.join("a.rs")));
+        assert!(can_show(&base.join("b.png")));
+        assert!(!can_show(&base.join("c.zip")));
+        assert!(!can_show(&base));
+        assert!(!can_show(&base.join("missing.txt")));
         std::fs::remove_dir_all(&base).unwrap();
     }
 

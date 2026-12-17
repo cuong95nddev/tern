@@ -149,6 +149,22 @@ impl MessageScrollerState {
         true
     }
 
+    /// The first row on screen and how far into it.
+    pub fn visible_top(&self) -> ListOffset {
+        self.list_state.visible_top()
+    }
+
+    /// Keep `top` (from [`Self::visible_top`]) at the top while rows below
+    /// it change size, as when the user opens one: what they clicked stays
+    /// where it was, and the list stops following its tail until scrolled
+    /// back to the end.
+    pub fn hold(&mut self, top: ListOffset, cx: &mut Context<Self>) {
+        if top.item_ix < self.list_state.item_count() {
+            self.list_state.scroll_to(top);
+            cx.notify();
+        }
+    }
+
     /// Resume tail following and scroll to the latest row.
     pub fn scroll_to_end(&mut self, cx: &mut Context<Self>) {
         self.list_state.set_follow_mode(FollowMode::Tail);

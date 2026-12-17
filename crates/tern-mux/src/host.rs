@@ -48,6 +48,7 @@ use tern_term::vt::tty::{PTY_CHILD_EVENT_TOKEN, PTY_READ_WRITE_TOKEN};
 use tern_term::vt::vte::ansi::{Processor, Rgb, StdSyncHandler};
 use tern_term::{SpawnConfig, TermSize};
 
+use crate::Locked;
 use crate::proto::{ServerMsg, SessionInfo};
 
 /// alacritty's poll keys for the PTY and its child-exit pipe: crate-private
@@ -116,6 +117,9 @@ struct AgentHooks {
     status: Option<AgentStatus>,
     /// The turn end last told as finished.
     announced: Option<u64>,
+    /// The user has seen its last turn end (see [`Host::seen`]): its Done
+    /// is no longer news, until a turn starts.
+    seen: bool,
     /// A hook came since its session file was last read.
     hooked: bool,
     /// Reads of its session file in a row that found it at its prompt while
@@ -163,6 +167,9 @@ impl AgentHooks {
             TurnState::Done if st.session_boundary => ActivityStatus::None,
             TurnState::Done => ActivityStatus::Done,
         };
+        // A turn the user has seen stays seen; the next one is news.
+        self.seen &= new != ActivityStatus::Working && new != ActivityStatus::Blocked;
+        let new = if new == ActivityStatus::Done && self.seen { ActivityStatus::None } else { new };
         let told = new == ActivityStatus::Done && st.turn_completed_at.is_some() && st.turn_completed_at == self.announced;
         let old = std::mem::replace(&mut *status.lock().unwrap(), new);
         if old != new && !told {
@@ -511,6 +518,18 @@ impl Host {
         self.shared.hooks.lock().unwrap().lane = AgentLane::for_agent(agent);
     }
 
+    /// The user saw its finished turn: its Done is no longer news here
+    /// either, so a UI attaching later (Tern started again) doesn't show it
+    /// as new, nor do its hooks bring it back.
+    pub fn seen(&self) {
+        let mut hooks = self.shared.hooks.lock().unwrap();
+        let mut status = self.shared.status.lock().unwrap();
+        if *status == ActivityStatus::Done {
+            hooks.seen = true;
+            *status = ActivityStatus::None;
+        }
+    }
+
     /// Its agent's status from its hooks, once one came.
     pub fn agent_status(&self) -> Option<AgentStatus> {
         self.shared.hooks.lock().unwrap().status.clone()
@@ -527,6 +546,10 @@ impl Host {
         let mut hooks = self.shared.hooks.lock().unwrap();
         hooks.status = lane.current(epoch_ms());
         hooks.announced = hooks.status.as_ref().and_then(|s| s.turn_completed_at);
+        // Handed over no longer done although its turn is: the user saw it.
+        if *self.shared.status.lock().unwrap() == ActivityStatus::None {
+            hooks.seen = hooks.status.as_ref().is_some_and(|s| s.state == TurnState::Done && !s.session_boundary);
+        }
         hooks.lane = Some(lane);
     }
 
@@ -760,6 +783,9 @@ impl HostPty for tty::Pty {
 struct AdoptedPty {
     file: File,
     pid: libc::pid_t,
+    /// When it started, as it was adopted: a process that got its id after
+    /// it ended is told apart (none where that can't be read).
+    started: Option<u64>,
 }
 
 #[cfg(unix)]
@@ -772,7 +798,7 @@ impl AdoptedPty {
                 return Err(io::Error::last_os_error());
             }
         }
-        Ok(Self { file, pid })
+        Ok(Self { file, pid, started: tern_term::procs::start_token(pid as u32) })
     }
 }
 
@@ -844,7 +870,9 @@ impl HostPty for AdoptedPty {
             return Some(libc::WIFEXITED(st).then(|| libc::WEXITSTATUS(st)));
         }
         let gone = r < 0 && unsafe { libc::kill(self.pid, 0) } < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-        gone.then_some(None)
+        // Its id may have gone to another process since.
+        let replaced = self.started.is_some() && tern_term::procs::start_token(self.pid as u32) != self.started;
+        (gone || replaced).then_some(None)
     }
 
     fn reaped(&mut self) -> bool {
@@ -945,7 +973,21 @@ impl<P: HostPty> Driver<P> {
     }
 
     fn run(mut self) {
-        match self.drive() {
+        // A bug in reading or parsing its output ends this session alone,
+        // as closing its tab would: the tab learns of the end, the daemon
+        // goes on.
+        let stop = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.drive())) {
+            Ok(stop) => stop,
+            Err(_) => {
+                log::error!("host {}: panicked; ending its program", self.id);
+                #[cfg(unix)]
+                if !self.hang_up() {
+                    return self.abandon();
+                }
+                Stop::Ended
+            },
+        };
+        match stop {
             Stop::Exited(code) => self.finish(code),
             #[cfg(unix)]
             Stop::Ended => self.finish(None),
@@ -1354,53 +1396,64 @@ impl<P: HostPty> Driver<P> {
         Ok(())
     }
 
-    /// End the program and the jobs it runs in the foreground: SIGHUP to
-    /// their process groups (as the kernel would on a hangup, which can't
-    /// come while the UI holds the PTY too), SIGKILL after a grace period.
+    /// End the program and everything in its session (its foreground job,
+    /// background jobs in groups of their own), as herdr does: SIGHUP (as
+    /// the kernel would on a hangup, which can't come while the UI holds the
+    /// PTY too), then SIGTERM, which ends what ignores the hangup (Claude
+    /// does) in its own way, then SIGKILL, each after a grace period.
     /// Whether it ended: a program can be stuck past SIGKILL, and this never
     /// waits for one forever.
     #[cfg(unix)]
     fn hang_up(&mut self) -> bool {
+        // Already gone (and an adopted program's id maybe someone else's).
+        if self.pty.reaped() {
+            return true;
+        }
         let pid = self.pty.pid();
         // SAFETY: plain syscalls on our program and its PTY.
         let fg = unsafe { libc::tcgetpgrp(self.pty.master().as_raw_fd()) };
+        // The child leads its own session.
+        let members = tern_term::procs::session_members(pid as u32);
         let signal = |sig| {
-            // The child leads its own session, so its group id is its pid.
+            // The child leads its own group too, so its group id is its pid.
             unsafe { libc::kill(-pid, sig) };
             if fg > 0 && fg != pid {
                 unsafe { libc::kill(-fg, sig) };
             }
+            for &m in &members {
+                unsafe { libc::kill(m as libc::pid_t, sig) };
+            }
         };
-        signal(libc::SIGHUP);
-        // Stopped jobs only see the hangup once continued.
-        signal(libc::SIGCONT);
-        // Reap it here, so the Pty's drop doesn't wait forever on a program
-        // that ignores SIGHUP.
-        let mut deadline = Instant::now() + KILL_GRACE;
-        let mut killed = false;
         let mut sink = [0u8; 4096];
-        loop {
-            // A program on its way out still writes its last output to the
-            // tty, and its exit waits until that's read: read it, or it
-            // never ends (and the wait below never returns).
-            while matches!(self.pty.master().read(&mut sink), Ok(n) if n > 0) {}
-            if self.pty.reaped() {
-                // Its foreground job may outlive it.
-                if fg > 0 && fg != pid {
-                    unsafe { libc::kill(-fg, libc::SIGKILL) };
+        for sig in [libc::SIGHUP, libc::SIGTERM, libc::SIGKILL] {
+            signal(sig);
+            // Stopped jobs only see a signal once continued.
+            signal(libc::SIGCONT);
+            // Reap it here, so the Pty's drop doesn't wait forever on a
+            // program that ignores signals.
+            let deadline = Instant::now() + if sig == libc::SIGKILL { KILL_GRACE } else { KILL_GRACE / 2 };
+            loop {
+                // A program on its way out still writes its last output to
+                // the tty, and its exit waits until that's read: read it,
+                // or it never ends (and the wait never returns).
+                while matches!(self.pty.master().read(&mut sink), Ok(n) if n > 0) {}
+                if self.pty.reaped() {
+                    // What it ran may outlive it: what is left gets a moment
+                    // to go on its own.
+                    if sig != libc::SIGKILL {
+                        signal(libc::SIGTERM);
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    signal(libc::SIGKILL);
+                    return true;
                 }
-                return true;
-            }
-            if Instant::now() >= deadline {
-                if killed {
-                    return false;
+                if Instant::now() >= deadline {
+                    break;
                 }
-                signal(libc::SIGKILL);
-                killed = true;
-                deadline = Instant::now() + KILL_GRACE;
+                std::thread::sleep(Duration::from_millis(20));
             }
-            std::thread::sleep(Duration::from_millis(20));
         }
+        false
     }
 
     /// The program is gone (`code` = its exit status, if known).
@@ -1430,8 +1483,9 @@ impl<P: HostPty> Driver<P> {
         let _ = self.pty.deregister(&self.poller);
         {
             let _term = self.term.lock();
-            *self.shared.exited.lock().unwrap() = Some(code);
-            *self.shared.status.lock().unwrap() = ActivityStatus::None;
+            // Locks a panic may have poisoned.
+            *self.shared.exited.locked() = Some(code);
+            *self.shared.status.locked() = ActivityStatus::None;
             self.emit_marker(&Marker::Exited(code));
         }
         self.observer.exited(self.id, code);
@@ -1456,5 +1510,45 @@ impl<P: HostPty> Paused for Driver<P> {
 
     fn forget(self: Box<Self>) {
         std::mem::forget(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Quiet;
+
+    impl Observer for Quiet {
+        fn status(&self, _: u64, _: ActivityStatus, _: ActivityStatus) {}
+        fn notify(&self, _: u64, _: Option<String>, _: String) {}
+        fn exited(&self, _: u64, _: Option<i32>) {}
+    }
+
+    fn st(state: TurnState) -> AgentStatus {
+        AgentStatus {
+            state,
+            monitoring: false,
+            wakeup: None,
+            main_agent: None,
+            turn_completed_at: None,
+            subagents: vec![],
+            session_boundary: false,
+            held: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_seen_turn_stays_seen_until_the_next_one() {
+        let (mut hooks, status) = (AgentHooks { seen: true, ..Default::default() }, Mutex::new(ActivityStatus::None));
+        // Its hooks tell again that the turn ended (a UI attaching, a
+        // notification): not news.
+        hooks.apply(1, st(TurnState::Done), &status, &Quiet);
+        assert_eq!(*status.lock().unwrap(), ActivityStatus::None);
+        // A new turn, and its end, are.
+        hooks.apply(1, st(TurnState::Working), &status, &Quiet);
+        assert_eq!(*status.lock().unwrap(), ActivityStatus::Working);
+        hooks.apply(1, st(TurnState::Done), &status, &Quiet);
+        assert_eq!(*status.lock().unwrap(), ActivityStatus::Done);
     }
 }

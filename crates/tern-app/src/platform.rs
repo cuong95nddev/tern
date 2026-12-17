@@ -261,6 +261,33 @@ pub fn set_blur_radius(window: &Window, radius: u32) {
     }
 }
 
+/// Makes `window` opaque to the window server, black where its surface
+/// paints nothing, as GPUI's opaque surface is: for a window whose GPUI
+/// appearance is `Transparent` only so that views beneath its surface show
+/// through the holes it paints (`crate::browser`).
+#[cfg(target_os = "macos")]
+pub fn make_opaque(window: &Window) {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else { return };
+    let view = handle.ns_view.as_ptr().cast::<AnyObject>();
+    // SAFETY: `view` is this live window's content view; `window`,
+    // `setOpaque:`, `blackColor` and `setBackgroundColor:` are plain
+    // NSView / NSWindow / NSColor calls on the main thread.
+    unsafe {
+        let ns_window: *mut AnyObject = msg_send![view, window];
+        if ns_window.is_null() {
+            return;
+        }
+        let black: *mut AnyObject = msg_send![objc2::class!(NSColor), blackColor];
+        let _: () = msg_send![ns_window, setOpaque: true];
+        let _: () = msg_send![ns_window, setBackgroundColor: black];
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(windows)]

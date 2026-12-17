@@ -109,15 +109,15 @@ fn item_text(item: &Value) -> Option<String> {
 }
 
 /// What a finished item shows as.
-fn item_entries(item: &Value) -> Vec<Entry> {
+fn item_entries(item: &Value, at: Option<u64>) -> Vec<Entry> {
     let done = |name: &str, input: Value| {
         let mut tool = Tool::new(name.to_owned(), input);
         tool.result = Some(String::new());
         Entry::Tool(tool)
     };
     match item.get("type").and_then(Value::as_str) {
-        Some("UserMessage") => item_text(item).map(|text| Entry::User { text, images: Vec::new() }).into_iter().collect(),
-        Some("AgentMessage") => item_text(item).map(|text| Entry::Text { text, streaming: false }).into_iter().collect(),
+        Some("UserMessage") => item_text(item).map(|text| Entry::User { text, images: Vec::new(), at, id: None }).into_iter().collect(),
+        Some("AgentMessage") => item_text(item).map(|text| Entry::Text { text, streaming: false, at }).into_iter().collect(),
         // `[shell, -lc, line]`.
         Some("CommandExecution") => {
             let line = item.get("command").and_then(Value::as_array).and_then(|c| c.last()).and_then(Value::as_str);
@@ -135,7 +135,7 @@ fn item_entries(item: &Value) -> Vec<Entry> {
 pub(crate) fn entries(text: &str) -> Vec<Entry> {
     let mut items: Vec<_> = events_back(text, "item_completed").collect();
     items.reverse();
-    items.iter().filter_map(|p| p.get("item")).flat_map(item_entries).collect()
+    items.iter().filter_map(|p| p.get("item")).flat_map(|i| item_entries(i, None)).collect()
 }
 
 /// What the rollout lines `text` show as in a chat, with the ends of their
@@ -155,7 +155,7 @@ pub(crate) fn history(text: &str, before: Option<u64>) -> Vec<Entry> {
         let p = &v["payload"];
         let ms = p.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
         match p.get("type").and_then(Value::as_str) {
-            Some("item_completed") => shown.extend(p.get("item").into_iter().flat_map(item_entries)),
+            Some("item_completed") => shown.extend(p.get("item").into_iter().flat_map(|i| item_entries(i, at))),
             Some("task_complete") => shown.push(Entry::TurnEnd(TurnEnd { ms, interrupted: false, error: None })),
             Some("turn_aborted") => shown.push(Entry::TurnEnd(TurnEnd { ms, interrupted: true, error: None })),
             _ => {},

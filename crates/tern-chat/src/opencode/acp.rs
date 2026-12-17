@@ -13,7 +13,7 @@ use tern_bridge::context::Reading;
 
 use crate::claude::launch;
 use crate::codex::app_server::{id_text, wire_id};
-use crate::driver::{ChatCaps, ChatDriver, ChatFollow, Said};
+use crate::driver::{ChatCaps, ChatDriver, ChatFollow, Said, Start};
 use crate::model::{Answer, Ask, Elicit, ElicitAnswer, Entry, PermissionMode, Tool, Transcript, TurnEnd};
 use crate::summary;
 
@@ -170,7 +170,7 @@ impl OpenCodeDriver {
     fn prompted(&mut self, t: &mut Transcript, v: &Value) {
         let blocks = v.pointer("/params/prompt").and_then(Value::as_array).into_iter().flatten();
         let text = blocks.filter_map(|b| b.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n");
-        t.entries.push(Entry::User { text, images: Vec::new() });
+        t.entries.push(Entry::User { text, images: Vec::new(), at: Some(crate::now_ms()), id: None });
         self.working(t);
     }
 
@@ -215,10 +215,12 @@ impl OpenCodeDriver {
         let u = &params["update"];
         let (id, piece) = (str_at(u, "/messageId"), str_at(u, "/content/text"));
         match str_at(u, "/sessionUpdate") {
-            "user_message_chunk" => self.chunk(t, id, piece, |text| Entry::User { text, images: Vec::new() }),
+            "user_message_chunk" => {
+                self.chunk(t, id, piece, |text| Entry::User { text, images: Vec::new(), at: Some(crate::now_ms()), id: None })
+            },
             "agent_message_chunk" => {
                 self.working(t);
-                self.chunk(t, id, piece, |text| Entry::Text { text, streaming: true });
+                self.chunk(t, id, piece, |text| Entry::Text { text, streaming: true, at: Some(crate::now_ms()) });
             },
             "tool_call" => {
                 self.working(t);
@@ -310,7 +312,7 @@ impl ChatDriver for OpenCodeDriver {
         ChatCaps { interrupt: true, ..ChatCaps::default() }
     }
 
-    fn command(&self, user_args: &str, _: &str, _: bool, _: Option<&str>, _: Option<PermissionMode>, quote: fn(&str) -> String) -> String {
+    fn command(&self, user_args: &str, _: &Start, quote: fn(&str) -> String) -> String {
         // Its descriptor's command and args: a user file may change them.
         let registry = tern_agent::registry();
         let mut line = registry.get(tern_agent::OPENCODE).map_or_else(|| tern_agent::OPENCODE.to_owned(), |d| launch::start(d, quote));
@@ -391,7 +393,7 @@ impl ChatDriver for OpenCodeDriver {
         let option = match answer_to {
             Answer::Allow => "once",
             Answer::AllowSession => "always",
-            Answer::Deny => "reject",
+            Answer::Deny | Answer::DenyWith(_) => "reject",
             Answer::Answered(_) | Answer::Withdrawn => return None,
         };
         Some(answer(&wire_id(&ask.request_id), option))
@@ -683,7 +685,7 @@ mod tests {
     #[test]
     fn a_cancelled_turn_ends_interrupted() {
         let (mut d, mut t) = opened();
-        t.push_user("x", Vec::new());
+        t.push_user("x", Vec::new(), None);
         let (id, _) = d.user_line("s", "x", &[]);
         d.fold_line(&mut t, &json!({"id": id, "result": {"stopReason": "cancelled"}}).to_string());
         assert!(matches!(t.entries.last(), Some(Entry::TurnEnd(e)) if e.interrupted && e.error.is_none()));
@@ -693,7 +695,7 @@ mod tests {
     #[test]
     fn a_provider_error_ends_the_turn_with_its_message() {
         let (mut d, mut t) = opened();
-        t.push_user("x", Vec::new());
+        t.push_user("x", Vec::new(), None);
         let (id, _) = d.user_line("s", "x", &[]);
         d.fold_line(&mut t, &json!({"id": id, "error": {"code": -32603, "message": "Free usage limit reached"}}).to_string());
         assert!(matches!(t.entries.last(), Some(Entry::TurnEnd(e)) if e.error.as_deref() == Some("Free usage limit reached")));
@@ -728,9 +730,9 @@ mod tests {
     #[test]
     fn a_message_during_a_turn_waits_for_its_end() {
         let (mut d, mut t) = opened();
-        t.push_user("one", Vec::new());
+        t.push_user("one", Vec::new(), None);
         let (id, _) = d.user_line("s", "one", &[]);
-        t.push_user("two", Vec::new());
+        t.push_user("two", Vec::new(), None);
         assert_eq!(d.user_line("s", "two", &[]).1, "");
         let reply = d.fold_line(&mut t, &json!({"id": id, "result": {"stopReason": "end_turn"}}).to_string()).expect("it goes in");
         assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["params"]["prompt"][0]["text"], "two");
@@ -865,9 +867,12 @@ mod tests {
     /// `t`'s entries, with what a replay can't know left out.
     fn shown(t: &Transcript) -> Vec<Entry> {
         let mut entries = t.entries.clone();
+        // Times differ from run to run.
         for e in &mut entries {
-            if let Entry::TurnEnd(end) = e {
-                end.ms = 0;
+            match e {
+                Entry::TurnEnd(end) => end.ms = 0,
+                Entry::User { at, .. } | Entry::Text { at, .. } => *at = None,
+                _ => {},
             }
         }
         entries
@@ -883,7 +888,7 @@ mod tests {
         live.start_lines("new", false, Path::new("/w"));
         let mut kept = vec![opened_line.clone()];
         live.fold_line(&mut t, &opened_line);
-        t.push_user("hi", Vec::new());
+        t.push_user("hi", Vec::new(), None);
         let (_, written) = live.user_line("s", "hi", &[]);
         kept.push(written);
         for line in [chunk("m", "hel"), chunk("m", "lo"), tool, end_turn()] {
@@ -991,7 +996,7 @@ mod tests {
     fn what_the_user_sent_during_a_load_shows_after_its_history() {
         let (mut d, mut t) = (OpenCodeDriver::default(), Transcript::default());
         d.start_lines("s", true, Path::new("/w"));
-        t.push_user("typed", Vec::new());
+        t.push_user("typed", Vec::new(), None);
         assert_eq!(d.user_line("s", "typed", &[]).1, "");
         let old = update(json!({"sessionUpdate": "user_message_chunk", "messageId": "u", "content": {"type": "text", "text": "old"}}));
         let tool = update(

@@ -21,6 +21,8 @@ use serde_json::Value;
 const MAX_BODY: usize = 8 * 1024 * 1024;
 const MAX_HEADER_BYTES: u64 = 16 * 1024;
 const MAX_CONNECTIONS: usize = 32;
+/// How long the accept loop rests after a failed accept or spawn.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Reader that fails once an absolute deadline passes.
@@ -129,17 +131,32 @@ impl HookServer {
         let active = Arc::new(AtomicUsize::new(0));
         let accept = listener.try_clone()?;
         thread::Builder::new().name("hook-server".into()).spawn(move || {
-            for stream in accept.incoming().flatten() {
+            for stream in accept.incoming() {
+                let stream = match stream {
+                    Ok(s) => s,
+                    Err(e) => {
+                        // Out of fds, say: rest rather than spin until some close.
+                        log::warn!("hook server accept: {e}");
+                        thread::sleep(ACCEPT_BACKOFF);
+                        continue;
+                    },
+                };
                 // Bound concurrent connections so a local flood can't exhaust threads.
                 if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONNECTIONS {
                     active.fetch_sub(1, Ordering::AcqRel);
                     continue; // drop
                 }
-                let (sink, tokens, active) = (sink.clone(), t.clone(), active.clone());
-                thread::spawn(move || {
+                let (sink, tokens, done) = (sink.clone(), t.clone(), active.clone());
+                // Out of threads drops this hook, not the hook server.
+                let spawned = thread::Builder::new().name("hook".into()).spawn(move || {
                     let _ = handle(stream, &tokens, &sink);
-                    active.fetch_sub(1, Ordering::AcqRel);
+                    done.fetch_sub(1, Ordering::AcqRel);
                 });
+                if let Err(e) = spawned {
+                    log::warn!("hook server: {e}");
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    thread::sleep(ACCEPT_BACKOFF);
+                }
             }
         })?;
         Ok(Self { port, tokens, listener: Arc::new(listener) })

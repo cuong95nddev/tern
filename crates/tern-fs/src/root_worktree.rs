@@ -152,6 +152,103 @@ pub fn owner(dir: &Path) -> Option<(PathBuf, Option<String>)> {
     worktree::linked(dir).or_else(|| of(dir).map(|rw| (rw.root.clone(), rw.branch().map(str::to_owned))))
 }
 
+/// The worktree Tern made below `root` that `path` is in, if any: a
+/// `.worktrees/NAME` of `root` (a root worktree) or of a repository below
+/// it, the innermost one. None for a path outside `root`.
+pub fn containing(root: &Path, path: &Path) -> Option<PathBuf> {
+    let (root, rel) = match path.strip_prefix(root) {
+        Ok(rel) => (root.to_path_buf(), rel.to_path_buf()),
+        // One of them reached through a link (`/tmp`, `/var` on macOS).
+        Err(_) => {
+            let root = real(root);
+            let rel = real(path).strip_prefix(&root).ok()?.to_path_buf();
+            (root, rel)
+        },
+    };
+    let parts: Vec<_> = rel.components().collect();
+    let mut dir = root;
+    let mut found = None;
+    for (i, c) in parts.iter().enumerate() {
+        dir.push(c);
+        if c.as_os_str() == DIR
+            && let Some(name) = parts.get(i + 1)
+        {
+            let w = dir.join(name);
+            if owner(&w).is_some() {
+                found = Some(w);
+            }
+        }
+    }
+    found
+}
+
+/// Where under folder `root` a path an agent works at (its working folder,
+/// a file it wrote) is, as far as worktrees go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    /// In this worktree Tern made below `root` ([`containing`]).
+    Worktree(PathBuf),
+    /// In a checkout of `root`'s own (a repository's main one), below
+    /// `root`: not in a worktree.
+    Checkout,
+    /// Nowhere telling: `root` itself (where an agent starts), a file of a
+    /// root's outside its repositories, or outside `root`.
+    Neither,
+}
+
+/// Where `path` is below `root` ([`Place`]).
+pub fn place(root: &Path, path: &Path) -> Place {
+    if let Some(w) = containing(root, path) {
+        return Place::Worktree(w);
+    }
+    let (root, path) = if path.starts_with(root) { (root.to_path_buf(), path.to_path_buf()) } else { (real(root), real(path)) };
+    if path == root || !path.starts_with(&root) {
+        return Place::Neither;
+    }
+    if crate::git::repo_for(&path).is_some() { Place::Checkout } else { Place::Neither }
+}
+
+/// A worktree Tern made below a folder ([`below`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Below {
+    /// Its folder.
+    pub path: PathBuf,
+    /// The branch it has checked out (None: detached).
+    pub branch: Option<String>,
+    /// For a worktree of a repository below the folder (not the folder's
+    /// own, nor a root worktree): that repository, relative to the folder.
+    pub repo: Option<PathBuf>,
+}
+
+/// Every worktree Tern made below folder `root`: its root worktrees, or
+/// its own (a repository's `.worktrees`), then those of the repositories
+/// below it, each by name.
+pub fn below(root: &Path) -> Vec<Below> {
+    let root = real(root);
+    let mut out: Vec<Below> =
+        list(&root).into_iter().map(|rw| Below { branch: rw.branch().map(str::to_owned), path: rw.path, repo: None }).collect();
+    let repos: Vec<(PathBuf, Option<PathBuf>)> = if crate::git::repo_for(&root).is_some_and(|top| top == root) {
+        vec![(root.clone(), None)]
+    } else {
+        repos_of(&root).into_iter().map(|rel| (root.join(&rel), Some(rel))).collect()
+    };
+    for (repo, rel) in repos {
+        let dir = repo.join(DIR);
+        if !dir.is_dir() {
+            continue;
+        }
+        let mut own: Vec<Below> = worktree::list(&repo)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|w| w.path.parent() == Some(dir.as_path()))
+            .map(|w| Below { path: w.path, branch: w.branch, repo: rel.clone() })
+            .collect();
+        own.sort_by(|a, b| a.path.cmp(&b.path));
+        out.extend(own);
+    }
+    out
+}
+
 /// The root worktrees of `root`, by name.
 pub fn list(root: &Path) -> Vec<RootWorktree> {
     sorted_dir(&root.join(DIR)).iter().filter_map(|e| of(&e.path())).collect()
@@ -413,6 +510,33 @@ mod tests {
         assert_eq!(find_root(&w.join("a")), None, "in a repository's worktree: per repository");
         assert_eq!(list(&r), vec![rw.clone()]);
         assert!(create(&r, "x", &chosen, "tern/x", None).unwrap_err().contains("there already"));
+        // Where an agent works, from a path it is in.
+        assert_eq!(containing(&r, &w.join("services/api/src")), Some(w.clone()));
+        assert_eq!(containing(&r, &w), Some(w.clone()));
+        assert_eq!(containing(&r, &r.join("a")), None, "the root's own checkout");
+        assert_eq!(containing(&r, &r.join(".worktrees/nothing/a")), None, "no worktree there");
+        assert_eq!(containing(&r.join("a"), &w.join("a")), None, "outside the folder");
+        // A worktree of a repository below the folder.
+        let y = r.join("b").join(DIR).join("y");
+        worktree::create(&r.join("b"), &y, "tern/y", None).unwrap();
+        assert_eq!(containing(&r, &y.join("a.txt")), Some(y.clone()));
+        assert_eq!(containing(&r.join("b"), &y), Some(y.clone()));
+        // Telling places, and places that tell nothing.
+        assert_eq!(place(&r, &w.join("a/a.txt")), Place::Worktree(w.clone()));
+        assert_eq!(place(&r, &r.join("a/a.txt")), Place::Checkout);
+        assert_eq!(place(&r, &r), Place::Neither, "where an agent starts");
+        assert_eq!(place(&r, &r.join("notes.txt")), Place::Neither, "the root's own file");
+        assert_eq!(place(&r.join("a"), &r.join("b/a.txt")), Place::Neither, "outside the folder");
+        assert_eq!(place(&r.join("b"), &r.join("b")), Place::Neither);
+        assert_eq!(place(&r.join("b"), &r.join("b/a.txt")), Place::Checkout);
+        // All of them, the root's first.
+        let all = below(&r);
+        assert_eq!(
+            all.iter().map(|b| (b.path.clone(), b.repo.clone())).collect::<Vec<_>>(),
+            vec![(w.clone(), None), (y.clone(), Some(PathBuf::from("b")))]
+        );
+        assert_eq!(all[1].branch.as_deref(), Some("tern/y"));
+        assert_eq!(below(&r.join("b")).iter().map(|b| b.path.clone()).collect::<Vec<_>>(), vec![y.clone()]);
 
         // Nothing of its own yet; a file written at its top level is.
         assert!(own_files(&rw).is_empty());

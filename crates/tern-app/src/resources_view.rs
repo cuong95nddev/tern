@@ -76,6 +76,8 @@ pub struct ResourcesView {
     /// Folds whose open state is the other one than [`Fold::starts_open`].
     toggled: HashSet<Fold>,
     rows: Vec<Row>,
+    /// The background sessions, which their folder's row ends.
+    background: Vec<u64>,
     scroll: UniformListScrollHandle,
     _sub: Subscription,
 }
@@ -90,6 +92,7 @@ impl ResourcesView {
             flipped: false,
             toggled: HashSet::new(),
             rows: Vec::new(),
+            background: Vec::new(),
             scroll: UniformListScrollHandle::new(),
             _sub: sub,
         }
@@ -246,6 +249,12 @@ impl ResourcesView {
                     Kind::Term(Owner::Session(_)) => (false, true),
                     _ => (false, false),
                 };
+                let all = matches!(row.kind, Kind::Fold(Fold::Background)) && !self.background.is_empty();
+                let end_tip = match self.background.len() {
+                    _ if !all => "End Session".to_owned(),
+                    1 => "End Background Session".to_owned(),
+                    n => format!("End {n} Background Sessions"),
+                };
                 let max = row.history.iter().copied().max().unwrap_or(0);
                 let spark = row
                     .history
@@ -272,12 +281,14 @@ impl ResourcesView {
                     .var("show", session || row.workspace.is_some())
                     .var("show_tip", if session { "Show in a Tab" } else { "Show Workspace" })
                     .var("close", tab)
-                    .var("end", session);
+                    .var("end", session || all)
+                    .var("end_tip", end_tip);
                 let owner = match &row.kind {
                     Kind::Term(o) => Some(o.clone()),
                     _ => None,
                 };
                 let label = row.label.clone();
+                let background = if all { self.background.clone() } else { Vec::new() };
                 let workspace = row.workspace.clone();
                 Some(template::render(
                     ROW,
@@ -310,11 +321,18 @@ impl ResourcesView {
                             .into_any_element()
                         },
                         ("end", Framed::Button(b)) => {
-                            let (owner, label) = (owner.clone(), label.clone());
+                            let (owner, label, ids) = (owner.clone(), label.clone(), background.clone());
                             b.on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 if let Some(Owner::Session(id)) = owner {
                                     this.end_sessions(vec![id], &format!("End \u{201c}{label}\u{201d}?"), window, cx);
+                                } else if !ids.is_empty() {
+                                    let q = if ids.len() == 1 {
+                                        "End the background session?".to_owned()
+                                    } else {
+                                        format!("End {} background sessions?", ids.len())
+                                    };
+                                    this.end_sessions(ids.clone(), &q, window, cx);
                                 }
                             }))
                             .into_any_element()
@@ -405,7 +423,7 @@ impl Render for ResourcesView {
         let snap = self.store.read(cx).snapshot.as_ref();
         let ready = snap.is_some();
         let total = snap.map(|s| s.total).unwrap_or_default();
-        let background: Vec<u64> = snap
+        self.background = snap
             .into_iter()
             .flat_map(|s| &s.background)
             .filter_map(|i| match i.owner {
@@ -440,9 +458,8 @@ impl Render for ResourcesView {
         };
         let list = uniform_list("resources", self.rows.len(), cx.processor(Self::render_rows)).track_scroll(&self.scroll).size_full();
         // As tall as its rows; past `max_height` it scrolls.
-        let height = style::el(ROW, cx).px("height") * self.rows.len() as f32;
+        let height = style::el(ROW, cx).px("height") * self.rows.len() as f32 + style::el("resources.list", cx).px("padding_y") * 2.;
         let list = div().id("resources-list").w_full().h(height).child(list).map(|d| style::el("resources.list", cx).apply(d));
-        let n = background.len();
         let scope = template::Scope::new("resources")
             .var("ready", ready)
             .var("cpu", resources::percent(total.cpu))
@@ -454,8 +471,6 @@ impl Render for ResourcesView {
             .var("by_name", self.sort == Sort::Name)
             .var("by_cpu", self.sort == Sort::Cpu)
             .var("by_mem", self.sort == Sort::Mem)
-            .var("background", n as f64)
-            .var("end_background_label", if n == 1 { "End Background Session".to_owned() } else { format!("End {n} Background Sessions") })
             .slot("list", list);
         template::render(
             "resources.card",
@@ -466,18 +481,6 @@ impl Render for ResourcesView {
                 },
                 ("sort_cpu", Framed::Button(b)) => b.on_click(cx.listener(|this, _, _, cx| this.sort_by(Sort::Cpu, cx))).into_any_element(),
                 ("sort_mem", Framed::Button(b)) => b.on_click(cx.listener(|this, _, _, cx| this.sort_by(Sort::Mem, cx))).into_any_element(),
-                ("end_background", Framed::Button(b)) => {
-                    let ids = background.clone();
-                    b.on_click(cx.listener(move |this, _, window, cx| {
-                        let q = if ids.len() == 1 {
-                            "End the background session?".to_owned()
-                        } else {
-                            format!("End {} background sessions?", ids.len())
-                        };
-                        this.end_sessions(ids.clone(), &q, window, cx);
-                    }))
-                    .into_any_element()
-                },
                 (_, f) => f.into_any_element(),
             },
             cx,

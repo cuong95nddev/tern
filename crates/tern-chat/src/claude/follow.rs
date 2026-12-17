@@ -15,6 +15,7 @@ impl ChatFollow for ClaudeFollow {
     fn follow(&mut self, v: &Value, out: &mut Vec<Said>) {
         let s = |p: &str| v.pointer(p).and_then(Value::as_str).unwrap_or_default().to_owned();
         let id = |p: &str| v.pointer(p).and_then(Value::as_str).map(str::to_owned);
+        let known = self.meter.reading().is_some();
         self.meter.read(v);
         let kind = v.get("type").and_then(Value::as_str).unwrap_or_default();
         // Only these read anew: another line may come after a fresh
@@ -22,6 +23,10 @@ impl ChatFollow for ClaudeFollow {
         if matches!(kind, "assistant" | "result")
             && let Some(r) = self.meter.reading()
         {
+            // Known only now: how full it began, then how full it is.
+            if !known {
+                out.extend(self.meter.first_reading().map(Said::Reading));
+            }
             out.push(Said::Reading(r));
         }
         match kind {
@@ -30,7 +35,13 @@ impl ChatFollow for ClaudeFollow {
                 out.extend(user_text(v).map(Said::Title));
             },
             "stream_event" => out.push(Said::Streamed),
-            "result" => out.push(Said::TurnEnded),
+            "result" => {
+                out.push(Said::TurnEnded);
+                let aborted = v.get("terminal_reason").and_then(Value::as_str).is_some_and(|r| r.starts_with("aborted"));
+                if s("/subtype") == "success" && !aborted {
+                    out.push(Said::Done);
+                }
+            },
             "system" if s("/subtype") == "init" => out.push(Said::Session(s("/session_id"))),
             // A permission, a question, or an MCP server's form: the user's turn.
             "control_request" => {
@@ -173,6 +184,15 @@ mod tests {
         );
     }
 
+    /// Only a turn that ended by itself is one the guard may follow up.
+    #[test]
+    fn a_stopped_or_failed_turn_is_not_done() {
+        let end = |subtype: &str, reason: &str| said(&[json!({"type": "result", "subtype": subtype, "terminal_reason": reason})]);
+        assert_eq!(end("success", "completed"), [Said::TurnEnded, Said::Done]);
+        assert_eq!(end("success", "aborted_streaming"), [Said::TurnEnded]);
+        assert_eq!(end("error_during_execution", "error"), [Said::TurnEnded]);
+    }
+
     #[test]
     fn claude_follower_reads_context_when_a_turn_ends() {
         let lines = [
@@ -180,6 +200,7 @@ mod tests {
             json!({"type":"result","modelUsage":{"m":{"contextWindow":100}}}),
         ];
         let reading = tern_bridge::context::Reading { percent: 40., size: 100 };
-        assert_eq!(said(&lines), [Said::Reading(reading), Said::TurnEnded]);
+        // Known only now: how full the conversation began comes first.
+        assert_eq!(said(&lines), [Said::Reading(reading), Said::Reading(reading), Said::TurnEnded]);
     }
 }

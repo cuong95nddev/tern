@@ -64,6 +64,10 @@ Name: "contextmenu"; Description: "Add ""Open in Tern"" to the folder context me
 
 [Files]
 Source: "{#StageDir}\tern.exe"; DestDir: "{app}"; Flags: ignoreversion
+; Microsoft's ConPTY, staged by scripts/release-windows.ps1 (CI's script
+; check stages tern.exe alone). The daemon runs its own copy of it.
+Source: "{#StageDir}\conpty\*"; DestDir: "{app}\conpty"; Flags: ignoreversion recursesubdirs skipifsourcedoesntexist
+Source: "{#StageDir}\THIRD-PARTY-NOTICES\*"; DestDir: "{app}\THIRD-PARTY-NOTICES"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]

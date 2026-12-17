@@ -144,7 +144,7 @@
           "height": 32,
           "radius": 8,
           "font_weight": 500,
-          "padding_left": 8
+          "padding_left": 10
         },
         "agents.tab": {
           "height": 32,
@@ -153,7 +153,8 @@
           "done_weight": 500
         },
         "pane_tab_bar": {
-          "border_bottom_width": 0
+          "border_bottom_width": 0,
+          "padding_left": 6
         },
         "pane_tab_bar.tab": {
           "height": 28,
@@ -185,11 +186,11 @@
         },
         "agents.header": {
           "text_transform": "none",
-          "font_weight": 600,
-          "font_size": "1.0625rem",
-          "text": "$text",
+          "font_weight": 400,
+          "font_size": "$text_sm",
+          "text": "$text_muted",
           "padding_left": 16,
-          "height": 44
+          "height": 36
         },
         "explorer.header": {
           "text_transform": "none",
@@ -416,7 +417,7 @@
           "height": 32,
           "radius": 8,
           "font_weight": 500,
-          "padding_left": 8
+          "padding_left": 10
         },
         "agents.tab": {
           "height": 32,
@@ -425,7 +426,8 @@
           "done_weight": 500
         },
         "pane_tab_bar": {
-          "border_bottom_width": 0
+          "border_bottom_width": 0,
+          "padding_left": 6
         },
         "pane_tab_bar.tab": {
           "height": 28,
@@ -457,11 +459,11 @@
         },
         "agents.header": {
           "text_transform": "none",
-          "font_weight": 600,
-          "font_size": "1.0625rem",
-          "text": "$text",
+          "font_weight": 400,
+          "font_size": "$text_sm",
+          "text": "$text_muted",
           "padding_left": 16,
-          "height": 44
+          "height": 36
         },
         "explorer.header": {
           "text_transform": "none",

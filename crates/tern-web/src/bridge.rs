@@ -12,21 +12,29 @@
 //! typing is dropped, until the desktop takes it back (then only typing or
 //! asking takes it again) or the page leaves. Session ids go as strings: they
 //! don't fit a JavaScript number.
+//!
+//! Chats (see [`crate::chat`]): to the page, `chats` (the list, when it
+//! changes), `chat` (a chat view began: its entries) and `chat-entries`
+//! (the entries from `from` on changed). From the page: `chat` (view one),
+//! `say` (a message), `answer` (a permission or a question), `elicit` (a
+//! form) and `stop` (the turn).
 
 use std::io::BufReader;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
-use serde_json::json;
-use tern_mux::proto::Controller;
+use serde_json::{Value, json};
+use tern_mux::proto::{ChatInfo, Controller};
 use tern_mux::viewer::{ViewEvent, Viewer};
 use tern_term::TermSize;
 use tern_term::mirror::Marker;
 use tern_term::palette::{Palette, PaletteFile};
 use tern_term::vt::vte::ansi::Rgb;
 
+use crate::Hooks;
 use crate::access::Role;
+use crate::chat::ChatView;
 use crate::ws::{self, Message, Sender};
 
 #[derive(Deserialize)]
@@ -48,14 +56,42 @@ enum FromPage {
         cell_width: u16,
         cell_height: u16,
     },
+    Chat {
+        #[serde(with = "id_string")]
+        id: u64,
+    },
+    Say {
+        text: String,
+    },
+    Answer {
+        request_id: String,
+        choice: String,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        answers: Option<Value>,
+    },
+    Elicit {
+        request_id: String,
+        /// None declines.
+        #[serde(default)]
+        values: Option<Value>,
+    },
+    Stop,
 }
 
 /// Whether a device with `role` may send `msg`: one that only watches
 /// can't type, take a session or change its size.
 fn allowed(msg: &FromPage, role: Role) -> bool {
     match msg {
-        FromPage::View { .. } | FromPage::Leave => true,
-        FromPage::Drive | FromPage::Input { .. } | FromPage::Resize { .. } => role.may_type(),
+        FromPage::View { .. } | FromPage::Leave | FromPage::Chat { .. } => true,
+        FromPage::Drive
+        | FromPage::Input { .. }
+        | FromPage::Resize { .. }
+        | FromPage::Say { .. }
+        | FromPage::Answer { .. }
+        | FromPage::Elicit { .. }
+        | FromPage::Stop => role.may_type(),
     }
 }
 
@@ -63,6 +99,9 @@ fn allowed(msg: &FromPage, role: Role) -> bool {
 #[derive(Default)]
 struct State {
     id: Option<u64>,
+    chat: Option<ChatView>,
+    /// The chats, as the daemon said last.
+    chats: Vec<ChatInfo>,
 }
 
 impl State {
@@ -71,11 +110,14 @@ impl State {
         if let Some(id) = self.id.take() {
             let _ = viewer.unview(id);
         }
+        if let Some(c) = self.chat.take() {
+            let _ = viewer.unview_chat(c.id);
+        }
     }
 }
 
 /// Serve a page of a device with `role` (a change of role ends the page).
-pub fn serve(mut reader: BufReader<crate::http::Deadline>, sender: Arc<Sender>, mux_dir: &Path, role: Role) {
+pub fn serve(mut reader: BufReader<crate::http::Deadline>, sender: Arc<Sender>, mux_dir: &Path, role: Role, hooks: Hooks) {
     let palette = PaletteFile::new(tern_mux::paths::palette_path()).get();
     if sender
         .text(&json!({ "t": "hello", "theme": theme(&palette), "build": tern_mux::paths::build_id(), "role": role }).to_string())
@@ -100,7 +142,7 @@ pub fn serve(mut reader: BufReader<crate::http::Deadline>, sender: Arc<Sender>, 
         let (viewer, sender, state) = (viewer.clone(), sender.clone(), state.clone());
         std::thread::Builder::new().name("web daemon".into()).spawn(move || {
             while let Some(event) = stream.next() {
-                if on_event(event, &viewer, &sender, &state).is_err() {
+                if on_event(event, &viewer, &sender, &state, &hooks).is_err() {
                     break;
                 }
             }
@@ -141,6 +183,66 @@ pub fn serve(mut reader: BufReader<crate::http::Deadline>, sender: Arc<Sender>, 
                 let _ = viewer.view(id);
             },
             FromPage::Leave => st.leave(&viewer),
+            FromPage::Chat { id } => {
+                st.leave(&viewer);
+                let view = st.chats.iter().find(|c| c.id == id).and_then(ChatView::new);
+                let started = match &view {
+                    Some(_) => viewer.view_chat(id),
+                    None => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                };
+                match started {
+                    Ok(()) => st.chat = view,
+                    Err(e) => {
+                        drop(st);
+                        let message = if e.kind() == std::io::ErrorKind::Unsupported {
+                            json!({ "t": "error", "message": "Tern's background server is older than this page: quit Tern and start it again" })
+                        } else {
+                            json!({ "t": "gone", "id": id.to_string() })
+                        };
+                        let _ = sender.text(&message.to_string());
+                        continue;
+                    },
+                }
+            },
+            FromPage::Say { text } => {
+                let Some(c) = st.chat.as_mut() else { continue };
+                let line = c.say(&text);
+                let (id, changes) = (c.id, c.changes());
+                let _ = viewer.chat_input(id, line);
+                drop(st);
+                if let Some(m) = changes {
+                    let _ = sender.text(&m.to_string());
+                }
+            },
+            FromPage::Answer { request_id, choice, text, answers } => {
+                let Some(c) = st.chat.as_mut() else { continue };
+                if let Some(line) = c.answer(&request_id, &choice, text, answers) {
+                    let _ = viewer.chat_input(c.id, line);
+                }
+                let changes = c.changes();
+                drop(st);
+                if let Some(m) = changes {
+                    let _ = sender.text(&m.to_string());
+                }
+            },
+            FromPage::Elicit { request_id, values } => {
+                let Some(c) = st.chat.as_mut() else { continue };
+                if let Some(line) = c.elicit(&request_id, values) {
+                    let _ = viewer.chat_input(c.id, line);
+                }
+                let changes = c.changes();
+                drop(st);
+                if let Some(m) = changes {
+                    let _ = sender.text(&m.to_string());
+                }
+            },
+            FromPage::Stop => {
+                if let Some(c) = st.chat.as_ref()
+                    && let Some(line) = c.interrupt()
+                {
+                    let _ = viewer.chat_input(c.id, line);
+                }
+            },
             FromPage::Drive => {
                 if let Some(id) = st.id {
                     let _ = viewer.drive(id);
@@ -165,9 +267,52 @@ pub fn serve(mut reader: BufReader<crate::http::Deadline>, sender: Arc<Sender>, 
 }
 
 /// Pass one daemon event on to the page. Errs when the page is gone.
-fn on_event(event: ViewEvent, viewer: &Viewer, sender: &Sender, state: &Mutex<State>) -> std::io::Result<()> {
+fn on_event(event: ViewEvent, viewer: &Viewer, sender: &Sender, state: &Mutex<State>, hooks: &Hooks) -> std::io::Result<()> {
     let mut st = state.lock().unwrap();
     match event {
+        ViewEvent::Chats(list) => {
+            let shown: Vec<Value> = list
+                .iter()
+                .map(|c| {
+                    json!({
+                        "id": c.id.to_string(),
+                        "cwd": c.cwd,
+                        "title": c.title,
+                        "status": c.status,
+                        "agent": c.agent_id().to_string(),
+                        "exited": c.exited,
+                        "attached": c.attached,
+                    })
+                })
+                .collect();
+            st.chats = list;
+            drop(st);
+            sender.text(&json!({ "t": "chats", "list": shown }).to_string())
+        },
+        ViewEvent::ChatViewing { id, started, lines, exited } => {
+            let Some(c) = st.chat.as_mut().filter(|c| c.id == id) else { return Ok(()) };
+            let mut m = c.viewing(started, &lines, exited.as_ref(), hooks);
+            m["id"] = id.to_string().into();
+            drop(st);
+            sender.text(&m.to_string())
+        },
+        ViewEvent::ChatLine { id, line } => {
+            let Some(c) = st.chat.as_mut().filter(|c| c.id == id) else { return Ok(()) };
+            let changes = c.line(&line);
+            drop(st);
+            changes.map_or(Ok(()), |m| sender.text(&m.to_string()))
+        },
+        ViewEvent::ChatExited { id, exit } => {
+            let Some(c) = st.chat.as_mut().filter(|c| c.id == id) else { return Ok(()) };
+            let changes = c.exited(&exit);
+            drop(st);
+            changes.map_or(Ok(()), |m| sender.text(&m.to_string()))
+        },
+        ViewEvent::NotFound { id } if st.chat.as_ref().is_some_and(|c| c.id == id) => {
+            st.chat = None;
+            drop(st);
+            sender.text(&json!({ "t": "gone", "id": id.to_string() }).to_string())
+        },
         ViewEvent::Sessions(list) => {
             drop(st);
             let list: Vec<_> = list

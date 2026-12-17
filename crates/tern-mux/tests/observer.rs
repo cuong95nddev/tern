@@ -122,6 +122,61 @@ fn an_agent_asks_the_ui() {
     assert!(err.to_string().contains("went away"), "{err}");
 }
 
+/// What the chat of `an_agent_in_a_chat_is_who_asks` runs: this test binary,
+/// asking the UI as `tern --worktree use` does.
+#[test]
+#[ignore = "run by an_agent_in_a_chat_is_who_asks"]
+fn asks_the_ui_from_a_chat() {
+    let Some(dir) = std::env::var_os("TERN_TEST_DAEMON") else { return };
+    let mut agent = tern_mux::services::Services::connect(std::path::Path::new(&dir), false).unwrap();
+    println!("\n{}", agent.ask_ui(r#"{"op":"worktree_use","by":7}"#.into()).unwrap());
+}
+
+#[test]
+fn an_agent_in_a_chat_is_who_asks() {
+    use tern_mux::client::{ChatEvent, OpenChat, UiRequest};
+    let d = daemon(Duration::from_secs(60));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ui = tern_mux::client::MuxClient::connect(
+        &d.dir,
+        false,
+        std::sync::Arc::new(|_, _| {}),
+        std::sync::Arc::new(move |r| {
+            let _ = tx.send(r);
+        }),
+    )
+    .unwrap();
+    ui.list().unwrap();
+    let (line_tx, lines) = std::sync::mpsc::channel();
+    let line_tx = std::sync::Mutex::new(line_tx);
+    let sink = std::sync::Arc::new(move |ev| {
+        if let ChatEvent::Line(line) = ev {
+            let _ = line_tx.lock().unwrap().send(line);
+        }
+    });
+    // Under a shell, as an agent's Bash tool runs it.
+    let test = std::env::current_exe().unwrap();
+    let spec = proto::ChatSpec {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), format!("'{}' --ignored --exact asks_the_ui_from_a_chat --nocapture; read x", test.display())],
+        cwd: "/".into(),
+        env: [("TERN_TEST_DAEMON".into(), d.dir.display().to_string())].into_iter().collect(),
+        session: "conv-1".into(),
+        account: "acct".into(),
+        record: None,
+        agent: None,
+    };
+    let chat = ui.open_chat(OpenChat::Spawn(Box::new(spec)), sink);
+    let UiRequest::Ask { ask, request } = rx.recv_timeout(Duration::from_secs(20)).unwrap() else { panic!("not an ask") };
+    let request: serde_json::Value = serde_json::from_str(&request).unwrap();
+    // The chat, not the session it claims.
+    assert_eq!(request["by"].as_u64(), chat.id());
+    assert!(chat.id().is_some());
+    ui.answer_ui(ask, r#"{"folder":"/r"}"#.into());
+    while lines.recv_timeout(Duration::from_secs(20)).unwrap() != r#"{"folder":"/r"}"# {}
+    chat.close();
+}
+
 #[test]
 fn watcher_ends_when_the_daemon_goes() {
     let d = daemon(Duration::from_millis(300));

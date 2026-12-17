@@ -10,6 +10,11 @@ serde_json = { version = "1.0.154", features = ["preserve_order"] }
 similar = "2.7.0"
 tern-agent = { path = "../tern-agent" }
 tern-bridge = { version = "0.1.0", path = "../tern-bridge" }
+unicode-width = "0.2.2"
+vte = "0.15.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.190"
 
 [dev-dependencies]
 tempfile = "3.27.0"

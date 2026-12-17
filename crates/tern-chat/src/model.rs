@@ -62,6 +62,11 @@ impl PermissionMode {
     }
 }
 
+/// The time now, in ms since the Unix epoch.
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
 /// An image sent with a user message.
 #[derive(Clone, PartialEq)]
 pub struct UserImage {
@@ -94,11 +99,17 @@ pub enum Entry {
     User {
         text: String,
         images: Vec<UserImage>,
+        /// When it was sent (ms since the Unix epoch), if known.
+        at: Option<u64>,
+        /// The id the agent saved it under (Claude's `uuid`), for a rewind to find it.
+        id: Option<String>,
     },
     /// Claude's reply text (Markdown); `streaming` while it still grows.
     Text {
         text: String,
         streaming: bool,
+        /// When Claude wrote it (ms since the Unix epoch), if known.
+        at: Option<u64>,
     },
     /// Claude's thinking, as the CLI shows it.
     Thinking {
@@ -144,17 +155,53 @@ pub struct Tool {
     pub patch: Option<String>,
     /// The images in its result (a screenshot, an image it read).
     pub images: Vec<UserImage>,
+    /// What a command printed while it runs, as it came (escapes and all):
+    /// the tail of [`MAX_STREAM`] bytes.
+    pub stream: Vec<u8>,
+    /// All the bytes [`Tool::push_output`] was given, the ones dropped from
+    /// the front of `stream` too: a reader knows by it what is new.
+    pub streamed: u64,
+    /// The background task Claude Code runs the command as, whose output
+    /// file holds what it prints: (session, task id).
+    pub task: Option<(String, String)>,
 }
+
+/// The most of a running command's output a [`Tool`] keeps.
+pub const MAX_STREAM: usize = 256 * 1024;
 
 impl Tool {
     /// A call of `name` with `input` that hasn't run.
     pub fn new(name: String, input: Value) -> Self {
-        Self { id: String::new(), name, input, partial: String::new(), result: None, error: false, patch: None, images: Vec::new() }
+        Self {
+            id: String::new(),
+            name,
+            input,
+            partial: String::new(),
+            result: None,
+            error: false,
+            patch: None,
+            images: Vec::new(),
+            stream: Vec::new(),
+            streamed: 0,
+            task: None,
+        }
     }
 
     /// It ran (or the turn ended without it running).
     pub fn done(&self) -> bool {
         self.result.is_some()
+    }
+
+    /// The next bytes the running command printed.
+    pub fn push_output(&mut self, bytes: &[u8]) {
+        self.streamed += bytes.len() as u64;
+        self.stream.extend_from_slice(bytes);
+        if self.stream.len() > MAX_STREAM {
+            // Cut at a line's start, so no escape is cut in two.
+            let cut = self.stream.len() - MAX_STREAM;
+            let at = self.stream[cut..].iter().position(|&b| b == b'\n').map_or(cut, |i| cut + i + 1);
+            self.stream.drain(..at);
+        }
     }
 }
 
@@ -301,6 +348,8 @@ pub enum Answer {
     /// Allowed, with the CLI's suggested rules for the rest of the session.
     AllowSession,
     Deny,
+    /// Denied, with what the user told the agent to do instead.
+    DenyWith(String),
     /// The user's answers to `AskUserQuestion`, by question text.
     Answered(Value),
     /// Claude took the request back (the turn was interrupted).
@@ -317,13 +366,31 @@ pub struct TurnEnd {
     pub error: Option<String>,
 }
 
-/// A model Claude offers (from its `initialize` answer).
-#[derive(Debug, Clone, PartialEq)]
+/// A model an agent offers (Claude's `initialize` answer, Codex's `model/list`).
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Model {
-    /// What `set_model` takes (`default`, `opus`, ...).
+    /// What picking it takes (`default`, `opus`, `gpt-6-luna`, ...).
     pub value: String,
     pub name: String,
     pub description: String,
+    /// The effort levels it takes, weakest first; none when it takes none.
+    pub efforts: Vec<String>,
+    /// The level it runs at unless told otherwise, when the agent says.
+    pub default_effort: Option<String>,
+    /// The model `value` stands for, as the agent names the one it runs.
+    pub resolved: String,
+    /// The agent runs it unless told otherwise.
+    pub is_default: bool,
+    /// It has a fast mode.
+    pub fast: bool,
+}
+
+/// Whether the agent runs in its fast mode, as it said last.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastState {
+    pub on: bool,
+    /// Why it can't, for the user to read.
+    pub blocked: Option<String>,
 }
 
 /// The conversation so far, and the session's state.
@@ -336,25 +403,37 @@ pub struct Transcript {
     /// The slash commands the agent takes: name, description.
     pub commands: Vec<(String, String)>,
     pub models: Vec<Model>,
+    pub fast: Option<FastState>,
     /// A turn runs: from a sent message to its end.
     pub busy: bool,
     /// Bumped on every change.
     pub version: u64,
     /// How full the conversation's context window is, once the agent said.
     pub context: Option<tern_bridge::context::Reading>,
+    /// What the user or the agent named the conversation.
+    pub title: Option<String>,
     /// News of its handoff, for the chat to take: one was written (at this
     /// path), or the conversation was cleared (`None`).
     pub handoff: Option<Option<String>>,
     /// The entries before this one are a conversation's history, loaded as
     /// it opened: their turns are over, ended or not.
     pub history: usize,
+    /// The conversation was cleared (`/clear`): its entries went, for the
+    /// chat to take and forget what it held of them.
+    pub cleared: bool,
+    /// The agent's answers to the chat's [`crate::Control`]s, for it to take.
+    pub replies: Vec<crate::ControlReply>,
+    /// What the agent guesses the user will say next, told after a turn:
+    /// the message box offers it until another turn starts.
+    pub suggestion: Option<String>,
 }
 
 impl Transcript {
     /// Show a message the user sends, and start a turn.
-    pub fn push_user(&mut self, text: &str, images: Vec<UserImage>) {
-        self.entries.push(Entry::User { text: text.to_owned(), images });
+    pub fn push_user(&mut self, text: &str, images: Vec<UserImage>, id: Option<String>) {
+        self.entries.push(Entry::User { text: text.to_owned(), images, at: Some(now_ms()), id });
         self.busy = true;
+        self.suggestion = None;
         self.version += 1;
     }
 

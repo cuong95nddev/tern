@@ -71,6 +71,10 @@ pub struct DiffPane {
     message: Option<SharedString>,
     focus: FocusHandle,
     _load: Option<Task<()>>,
+    /// `diff` is drawn as an element inside this cached view, so its own
+    /// notifies (highlighting done, rows measured, ...) mark nothing dirty:
+    /// passed on as this view's.
+    _diff_changed: Option<Subscription>,
     _settings: Subscription,
 }
 
@@ -98,10 +102,16 @@ impl DiffPane {
                 diff.update(cx, |d, cx| d.set_mode(mode, cx));
             }
         });
-        let mut this =
-            Self {
-                path, commit, diff: None, message: Some("Loading…".into()), focus: cx.focus_handle(), _load: None, _settings: settings
-            };
+        let mut this = Self {
+            path,
+            commit,
+            diff: None,
+            message: Some("Loading…".into()),
+            focus: cx.focus_handle(),
+            _load: None,
+            _diff_changed: None,
+            _settings: settings,
+        };
         this.reload(cx);
         this
     }
@@ -145,10 +155,12 @@ impl DiffPane {
                         None => {
                             let mode = split_mode(cx);
                             let context = crate::style::el("diff", cx).num_opt("context_lines").map(|n| n.max(0.) as usize);
-                            this.diff = Some(cx.new(|cx| {
+                            let state = cx.new(|cx| {
                                 let state = DiffState::new(files, cx).with_mode(mode);
                                 if context.is_some() { state.with_context_lines(context) } else { state }
-                            }));
+                            });
+                            this._diff_changed = Some(cx.observe(&state, |_, _, cx| cx.notify()));
+                            this.diff = Some(state);
                         },
                     }
                 }

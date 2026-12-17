@@ -28,6 +28,7 @@ pub enum Edge {
 }
 
 impl Edge {
+    #[cfg(debug_assertions)]
     pub const ALL: [Edge; 4] = [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom];
 
     /// The split that puts something on this side.
@@ -43,6 +44,7 @@ impl Edge {
         matches!(self, Edge::Right | Edge::Bottom)
     }
 
+    #[cfg(debug_assertions)]
     pub fn key(self) -> &'static str {
         match self {
             Edge::Left => "left",
@@ -52,6 +54,7 @@ impl Edge {
         }
     }
 
+    #[cfg(debug_assertions)]
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|e| e.key() == s)
     }
@@ -84,6 +87,7 @@ impl Zone {
         }
     }
 
+    #[cfg(debug_assertions)]
     pub fn parse(s: &str) -> Option<Self> {
         if s == "center" { Some(Zone::Center) } else { Edge::parse(s).map(Zone::Edge) }
     }
@@ -207,6 +211,7 @@ pub fn group_dock(name: &str) -> DockInfo {
         accepts: vec![GROUP_KIND.to_string()],
         defaults: Tree::Split(Dir::Column, vec![]),
         grouped: false,
+        tabbed: false,
     }
 }
 
@@ -221,6 +226,8 @@ pub struct DockInfo {
     /// Its panels are always in panel groups: one dropped in it, or placed in
     /// it by the template, gets a group of its own around it.
     pub grouped: bool,
+    /// All its panels are one row of tabs: never split, and in no group.
+    pub tabbed: bool,
 }
 
 impl DockInfo {
@@ -595,6 +602,23 @@ fn replace_part(tree: &mut Tree, name: &str, with: &Tree) -> bool {
 }
 
 /// Puts `part` into `root` at `at`; false when the drop target isn't there.
+/// The parts beside `part` in the split that holds it in `tree` (a
+/// template's defaults), nearest first: those before it (true: `part` goes
+/// after them), then those after it.
+fn template_siblings(tree: &Tree, part: &str) -> Option<Vec<(String, bool)>> {
+    let Tree::Split(_, items) = tree else { return None };
+    if let Some(i) = items.iter().position(|(t, _)| matches!(t, Tree::Part(p) if p == part)) {
+        let leaf = |t: &Tree| match t {
+            Tree::Part(p) => Some(p.clone()),
+            _ => None,
+        };
+        let before = items[..i].iter().rev().filter_map(|(t, _)| leaf(t)).map(|p| (p, true));
+        let after = items[i + 1..].iter().filter_map(|(t, _)| leaf(t)).map(|p| (p, false));
+        return Some(before.chain(after).collect());
+    }
+    items.iter().find_map(|(t, _)| template_siblings(t, part))
+}
+
 fn place(root: &mut Option<Tree>, dir: Dir, part: &str, at: &Drop) -> bool {
     let new = Tree::Part(part.to_string());
     match at {
@@ -650,10 +674,68 @@ impl Arrangement {
         format!("group-{n}")
     }
 
+    /// Makes each `tabbed` dock one stack of all its panels, taken out of the
+    /// splits and groups an older arrangement (or a drop) has them in.
+    fn join_tabs(&mut self, docks: &[DockInfo]) {
+        for d in docks.iter().filter(|d| d.tabbed) {
+            let Some(Some(tree)) = self.docks.get(&d.name) else { continue };
+            let parts: Vec<String> = tree.parts().into_iter().map(str::to_owned).collect();
+            let active = match tree {
+                Tree::Stack(names, i) => names.get(*i).cloned(),
+                _ => None,
+            };
+            let inside = self.with_group_parts(parts);
+            let (groups, _): (Vec<String>, Vec<String>) = inside.into_iter().partition(|p| self.groups.contains_key(p));
+            let panels: Vec<String> = tree.parts().iter().flat_map(|p| self.panels_in(p)).collect();
+            for g in &groups {
+                self.groups.remove(g);
+                self.borderless.remove(g);
+                self.docks.remove(g);
+                // What floats, or is among the panes, from it goes back to the dock.
+                self.floating.values_mut().filter(|f| f.from == *g).for_each(|f| f.from = d.name.clone());
+                self.center.values_mut().filter(|f| *f == g).for_each(|f| *f = d.name.clone());
+            }
+            let at = active.and_then(|a| panels.iter().position(|p| *p == a)).unwrap_or(0);
+            self.docks.insert(d.name.clone(), (!panels.is_empty()).then_some(Tree::Stack(panels, at)));
+        }
+    }
+
+    /// Puts `part` among the tabs of `tabbed` dock `dock`, beside the one
+    /// `at` names (else last), and shows it.
+    fn move_tab(&mut self, part: &str, dock: &str, at: &Drop) -> bool {
+        let mut next = self.clone();
+        let panels = self.panels_in(part);
+        if panels.is_empty() {
+            return false;
+        }
+        next.take_out(part);
+        if next.groups.remove(part).is_some() {
+            next.borderless.remove(part);
+            next.docks.remove(part);
+        }
+        let mut names: Vec<String> =
+            next.docks.get(dock).and_then(Option::as_ref).iter().flat_map(|t| t.parts()).map(str::to_owned).collect();
+        let place = |t: &String| names.iter().position(|n| n == t);
+        let i = match at {
+            Drop::Before(t) => place(t),
+            Drop::After(t) => place(t).map(|i| i + 1),
+            _ => None,
+        };
+        let i = i.unwrap_or(names.len());
+        names.splice(i..i, panels);
+        next.docks.insert(dock.to_owned(), Some(Tree::Stack(names, i)));
+        if next == *self {
+            return false;
+        }
+        *self = next;
+        true
+    }
+
     /// Puts each part sitting in a `grouped` dock outside a group, or
     /// floating from one, in a group of its own (parts stacked as tabs go
     /// together, in a group of tabs).
     pub fn wrap_loose(&mut self, docks: &[DockInfo]) {
+        self.join_tabs(docks);
         fn walk(tree: &mut Tree, a: &mut Arrangement) {
             let loose = match tree {
                 Tree::Part(p) => !a.groups.contains_key(p),
@@ -694,7 +776,7 @@ impl Arrangement {
     /// template's, or a group); its name, or None when it can't go there.
     pub fn add_group(&mut self, dock: &str, at: Drop, docks: &[DockInfo]) -> Option<String> {
         let info = self.dock_info(dock, docks)?;
-        if !info.takes("", GROUP_KIND) {
+        if info.tabbed || !info.takes("", GROUP_KIND) {
             return None;
         }
         let g = self.next_group();
@@ -712,6 +794,30 @@ impl Arrangement {
     /// The dock named `name`: one of the template's, or a panel group.
     fn dock_info(&self, name: &str, docks: &[DockInfo]) -> Option<DockInfo> {
         docks.iter().find(|d| d.name == name).cloned().or_else(|| self.groups.contains_key(name).then(|| group_dock(name)))
+    }
+
+    /// The panels `part` stands for: itself, or the panels in a panel group
+    /// at any depth, in order (none for an empty group).
+    pub fn panels_in(&self, part: &str) -> Vec<String> {
+        let mut out = vec![];
+        self.collect_panels(part, 0, &mut out);
+        out
+    }
+
+    fn collect_panels(&self, part: &str, depth: usize, out: &mut Vec<String>) {
+        if !self.groups.contains_key(part) {
+            out.push(part.to_owned());
+            return;
+        }
+        // A stored arrangement could nest groups in a loop.
+        if depth > 32 {
+            return;
+        }
+        if let Some(Some(tree)) = self.docks.get(part) {
+            for p in tree.parts() {
+                self.collect_panels(p, depth + 1, out);
+            }
+        }
     }
 
     /// True when `inner` is group `outer`, or is somewhere inside it.
@@ -867,6 +973,9 @@ impl Arrangement {
         }
         if at.target() == Some(part) {
             return false;
+        }
+        if info.tabbed {
+            return self.move_tab(part, dock, &at);
         }
         if already_there(self.docks.get(dock).and_then(|t| t.as_ref()), part, &at) {
             return false;
@@ -1154,6 +1263,9 @@ impl Arrangement {
             if seen.contains(part) {
                 continue;
             }
+            if self.place_by_template(part, docks) {
+                continue;
+            }
             if self.send_to_default(part, Some(kind), docks).is_none() {
                 problems.push(format!("layout: \"{part}\" has no dock"));
             }
@@ -1201,6 +1313,35 @@ impl Arrangement {
     }
 
     /// Appends `part` to its default dock (or the first dock that takes its kind); the dock's name.
+    /// A part new to this arrangement goes beside the part its template puts
+    /// it next to (as the Workspace Status widget after System, in the
+    /// widgets' row), when that one is placed: not at the end of its dock,
+    /// where it would take up the dock's free space. Whether it went.
+    fn place_by_template(&mut self, part: &str, docks: &[DockInfo]) -> bool {
+        let Some(siblings) = docks.iter().find_map(|d| template_siblings(&d.defaults, part)) else { return false };
+        for (sibling, after) in siblings {
+            // What holds it in a dock: itself, or the group it is in.
+            let holder = self.docks.iter().find_map(|(name, t)| {
+                let t = t.as_ref()?;
+                t.parts().contains(&sibling.as_str()).then(|| if self.groups.contains_key(name) { name.clone() } else { sibling.clone() })
+            });
+            let Some(holder) = holder else { continue };
+            let dock = self.docks.iter().find_map(|(name, t)| {
+                let t = t.as_ref()?;
+                (t.parts().contains(&holder.as_str()) && !(self.groups.contains_key(name) && *name == holder)).then(|| name.clone())
+            });
+            let Some(dock) = dock else { continue };
+            let dir = docks.iter().find(|d| d.name == dock).map_or(Dir::Column, |d| d.dir);
+            let at = if after { Drop::After(holder) } else { Drop::Before(holder) };
+            if let Some(root) = self.docks.get_mut(&dock)
+                && place(root, dir, part, &at)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     fn send_to_default(&mut self, part: &str, kind: Option<&str>, docks: &[DockInfo]) -> Option<String> {
         let info = default_dock(part, kind?, docks)?;
         let root = self.docks.entry(info.name.clone()).or_insert(None);
@@ -1559,12 +1700,33 @@ mod tests {
                 accepts: vec!["panel".into()],
                 defaults: Tree::Split(Dir::Column, vec![(part("explorer"), Size::Auto), (part("scratches"), Size::Frac(0.3))]),
                 grouped: false,
+                tabbed: false,
             },
-            DockInfo { name: "right".into(), dir: Dir::Column, accepts: vec!["panel".into()], defaults: part("changes"), grouped: false },
+            DockInfo {
+                name: "right".into(),
+                dir: Dir::Column,
+                accepts: vec!["panel".into()],
+                defaults: part("changes"),
+                grouped: false,
+                tabbed: false,
+            },
         ]
     }
 
     const DEFAULT: &str = "left=[c explorer@- scratches@0.3];right=changes";
+
+    #[test]
+    fn panels_of_a_group_at_any_depth() {
+        let mut a = fresh();
+        let g = a.add_group("left", Drop::End, &docks()).unwrap();
+        assert!(a.move_part("explorer", "panel", &g, Drop::End, &docks()));
+        assert_eq!(a.panels_in(&g), ["explorer"]);
+        assert!(a.move_part("scratches", "panel", &g, Drop::End, &docks()));
+        assert_eq!(a.panels_in(&g), ["explorer", "scratches"]);
+        assert_eq!(a.panels_in("changes"), ["changes"]);
+        let empty = a.add_group("right", Drop::End, &docks()).unwrap();
+        assert!(a.panels_in(&empty).is_empty());
+    }
 
     fn fresh() -> Arrangement {
         Arrangement::defaults("workspace/left+right", &docks())
@@ -1697,6 +1859,35 @@ mod tests {
         let problems = a.reconcile(&docks(), &parts, &[]);
         assert_eq!(a.encode(), "left=[c explorer@- scratches@-];right=changes");
         assert_eq!(problems, vec!["layout: \"explorer\" is placed twice".to_string()]);
+    }
+
+    #[test]
+    fn reconcile_puts_a_new_part_beside_its_template_neighbor() {
+        let docks = vec![DockInfo {
+            name: "main".into(),
+            dir: Dir::Column,
+            accepts: vec!["panel".into()],
+            defaults: Tree::Split(
+                Dir::Column,
+                vec![
+                    (part("panes"), Size::Auto),
+                    (
+                        Tree::Split(
+                            Dir::Row,
+                            vec![(part("usage"), Size::Auto), (part("system"), Size::Auto), (part("status"), Size::Auto)],
+                        ),
+                        Size::Px(32.0),
+                    ),
+                ],
+            ),
+            grouped: false,
+            tabbed: false,
+        }];
+        let parts = [("panes", "panel"), ("usage", "panel"), ("system", "panel"), ("status", "panel")];
+        // Saved before `status` was a part: it joins the widgets' row, not the column.
+        let mut a = Arrangement::decode("k", "main=[c panes@- [r usage@- system@120px]@32px]").unwrap();
+        a.reconcile(&docks, &parts, &[]);
+        assert_eq!(a.encode(), "main=[c panes@- [r usage@- system@120px status@-]@32px]");
     }
 
     #[test]
@@ -2189,7 +2380,7 @@ mod tests {
     }
 
     fn grouped_docks() -> Vec<DockInfo> {
-        docks().into_iter().map(|d| DockInfo { grouped: true, ..d }).collect()
+        docks().into_iter().map(|d| DockInfo { grouped: true, tabbed: false, ..d }).collect()
     }
 
     #[test]
@@ -2218,5 +2409,55 @@ mod tests {
         assert_eq!(a.add_group("left", Drop::Edge("group-5".into(), Edge::Right), &d), Some("group-6".into()));
         assert_eq!(a.docks["left"].as_ref().unwrap().parts(), ["group-1", "group-4", "group-5", "group-6", "group-2"]);
         assert!(a.encode().contains("[r group-5@- group-6@-]"), "{}", a.encode());
+    }
+
+    /// A right dock whose panels are one row of tabs.
+    fn tabbed() -> Vec<DockInfo> {
+        let mut d = docks();
+        d[1].tabbed = true;
+        d[1].defaults = Tree::Split(Dir::Column, vec![(part("changes"), Size::Auto), (part("shells"), Size::Auto)]);
+        d
+    }
+
+    fn right(a: &Arrangement) -> Option<(Vec<&str>, usize)> {
+        match a.docks["right"].as_ref()? {
+            Tree::Stack(names, i) => Some((names.iter().map(String::as_str).collect(), *i)),
+            t => panic!("{t:?}"),
+        }
+    }
+
+    #[test]
+    fn a_tabbed_dock_is_one_stack() {
+        let d = tabbed();
+        let mut a = Arrangement::defaults("k", &d);
+        assert_eq!(right(&a), Some((vec!["changes", "shells"], 0)));
+        // One dropped in it goes beside the tab it fell on, and shows.
+        assert!(a.move_part("explorer", "panel", "right", Drop::Before("shells".into()), &d));
+        assert_eq!(right(&a), Some((vec!["changes", "explorer", "shells"], 1)));
+        assert!(a.move_part("changes", "panel", "right", Drop::After("shells".into()), &d));
+        assert_eq!(right(&a), Some((vec!["explorer", "shells", "changes"], 2)));
+        assert!(!a.docks["left"].as_ref().unwrap().has("explorer"));
+        assert_eq!(a.add_group("right", Drop::End, &d), None);
+        // Down to one tab, it is still a stack, also once read back.
+        for p in ["explorer", "shells"] {
+            assert!(a.move_part(p, "panel", "left", Drop::End, &d));
+        }
+        let mut b = Arrangement::decode("k", &a.encode()).unwrap();
+        b.reconcile(&d, &[("explorer", "panel"), ("scratches", "panel"), ("changes", "panel"), ("shells", "panel")], &[]);
+        assert_eq!(right(&b), Some((vec!["changes"], 0)));
+    }
+
+    #[test]
+    fn an_older_arrangement_of_groups_becomes_tabs() {
+        let mut d = tabbed();
+        d[1].tabbed = false;
+        d[1].grouped = true;
+        let old = Arrangement::defaults("k", &d);
+        assert_eq!(old.groups.len(), 2);
+        let mut a = Arrangement::decode("k", &old.encode()).unwrap();
+        a.reconcile(&tabbed(), &[("explorer", "panel"), ("scratches", "panel"), ("changes", "panel"), ("shells", "panel")], &[]);
+        assert_eq!(right(&a), Some((vec!["changes", "shells"], 0)));
+        assert!(a.groups.is_empty());
+        assert_eq!(a.docks.len(), 2);
     }
 }

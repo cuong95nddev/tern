@@ -79,7 +79,17 @@ fn daemon_pair() -> Pair {
 }
 
 fn hand_off(dir: &Path) -> std::io::Result<()> {
-    client(dir).request_hand_off("/nonexistent/tern".into())
+    // Any executable: the test's successor starts no process from it.
+    client(dir).request_hand_off(std::env::current_exe().unwrap())
+}
+
+#[test]
+fn a_handoff_to_no_executable_is_refused() {
+    let p = daemon_pair();
+    assert!(client(&p.dir).request_hand_off("/nonexistent/tern".into()).is_err());
+    // No successor was started, and the daemon serves on.
+    assert!(p.new.lock().unwrap().is_none());
+    assert!(client(&p.dir).list().is_ok());
 }
 
 #[test]

@@ -26,9 +26,15 @@ pub struct ClaudeFold {
     asks: HashMap<String, usize>,
     /// The ids of the messages sent from here, so their replays aren't shown twice.
     pub(crate) sent: HashSet<String>,
+    /// The chat's questions to Claude waiting for their answer, by request id.
+    pub(crate) controls: HashMap<String, crate::Control>,
     /// The rate limit's last status (`allowed`, `allowed_warning`,
     /// `rejected`), to tell only a change.
     rate_limit: Option<String>,
+    /// When the frame folding in was written: its own time, else now.
+    at: Option<u64>,
+    /// The frame's own id (`uuid`), if it has one.
+    uuid: Option<String>,
 }
 
 impl ClaudeFold {
@@ -56,7 +62,7 @@ impl ClaudeFold {
     /// each where its time puts it.
     pub fn load(&mut self, path: &Path, before: Option<u64>, mut extra: Vec<(u64, Value)>) -> std::io::Result<Transcript> {
         let text = std::fs::read_to_string(path)?;
-        let mut t = Transcript::default();
+        let mut t = Transcript { title: super::launch::given_title(&text), ..Default::default() };
         let mut f = Folder { t: &mut t, f: self };
         extra.retain(|(ms, _)| before.is_none_or(|b| *ms < b));
         extra.sort_by_key(|(ms, _)| *ms);
@@ -114,6 +120,22 @@ struct Folder<'a> {
 }
 
 impl Folder<'_> {
+    /// The conversation was cleared: what it showed goes.
+    fn clear(&mut self) {
+        self.t.entries.clear();
+        self.t.history = 0;
+        self.t.handoff = Some(None);
+        self.t.title = None;
+        self.t.suggestion = None;
+        self.t.cleared = true;
+        self.t.version += 1;
+        self.f.blocks.clear();
+        self.f.streamed.clear();
+        self.f.stream_msg = None;
+        self.f.tools.clear();
+        self.f.asks.clear();
+    }
+
     /// Find tools and requests again after entries moved.
     fn reindex(&mut self) {
         self.f.tools.clear();
@@ -142,6 +164,8 @@ impl Folder<'_> {
             return None;
         }
         self.t.version += 1;
+        self.f.at = Some(frame_ms(v).unwrap_or_else(crate::now_ms));
+        self.f.uuid = v.get("uuid").and_then(Value::as_str).map(str::to_owned);
         self.f.meter.read(v);
         self.t.context = self.f.meter.reading();
         let Some(kind) = v.get("type").and_then(Value::as_str) else {
@@ -161,6 +185,12 @@ impl Folder<'_> {
                 self.t.set_answer(id, Answer::Withdrawn);
             },
             "rate_limit_event" => self.rate_limit(v),
+            // Its guess at the user's next message, a moment after a turn:
+            // too late once another one runs.
+            "prompt_suggestion" => {
+                let text = v.get("suggestion").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                self.t.suggestion = text.filter(|_| !self.t.busy).map(str::to_owned);
+            },
             "auth_status" => {
                 let lines: Vec<&str> = v.get("output").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
                 let error = v.get("error").and_then(Value::as_str).filter(|e| !e.is_empty());
@@ -172,8 +202,9 @@ impl Folder<'_> {
             // How queued messages stand, and a running tool's heartbeat: the
             // chat shows the turn working its own way.
             "command_lifecycle" | "keep_alive" | "tool_progress" => {},
-            // `/clear`: its echo shows, and a fresh `init` follows.
-            "conversation_reset" => self.t.handoff = Some(None),
+            // `/clear`: a fresh conversation (its `init` follows), shown
+            // empty as in Claude's own screen.
+            "conversation_reset" => self.clear(),
             other => self.raw(format!("A message of type “{other}”"), v),
         }
         None
@@ -186,6 +217,13 @@ impl Folder<'_> {
             return None;
         }
         if let Ok(v) = serde_json::from_str::<Value>(line) {
+            // It answers: a turn runs, also one the chat didn't start (the
+            // daemon's handoff, a background task's news).
+            let sub = v.get("parent_tool_use_id").is_some_and(|p| !p.is_null());
+            if !sub && matches!(v.get("type").and_then(Value::as_str), Some("assistant" | "stream_event")) {
+                self.t.busy = true;
+                self.t.suggestion = None;
+            }
             return self.apply(&v);
         }
         self.t.version += 1;
@@ -226,6 +264,23 @@ impl Folder<'_> {
         self.t.entries.push(raw_entry(title, v));
     }
 
+    /// A command of a tool call runs as a task: its output file holds what
+    /// it prints (see [`super::task_tail`]). One sent to the background goes
+    /// on past its call, and older Claude Code builds say nothing of it.
+    fn task_started(&mut self, v: &Value) {
+        let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default();
+        if s("task_type") != "local_bash" || v.get("is_backgrounded").and_then(Value::as_bool) == Some(true) {
+            return;
+        }
+        let (id, session, task) = (s("tool_use_id"), s("session_id"), s("task_id"));
+        if session.is_empty() || task.is_empty() {
+            return;
+        }
+        if let Some(Entry::Tool(tool)) = self.t.entries.iter_mut().rev().find(|e| matches!(e, Entry::Tool(t) if t.id == id)) {
+            tool.task = Some((session.to_owned(), task.to_owned()));
+        }
+    }
+
     fn system(&mut self, v: &Value) {
         let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
         match v.get("subtype").and_then(Value::as_str) {
@@ -233,6 +288,7 @@ impl Folder<'_> {
                 self.t.session_id = s("session_id").or(self.t.session_id.take());
                 self.t.model = s("model");
                 self.t.permission_mode = s("permissionMode");
+                self.t.fast = fast_state(v).or(self.t.fast.take());
             },
             Some("compact_boundary") => {
                 let how = v.pointer("/compact_metadata/trigger").and_then(Value::as_str);
@@ -304,8 +360,21 @@ impl Folder<'_> {
                 | "background_tasks_changed"
                 | "session_state_changed"
                 | "files_persisted"
-                | "elicitation_complete",
+                | "elicitation_complete"
+                // The name the chat gave it.
+                | "session_title_changed",
             ) => {},
+            // A task a tool call of this conversation runs (a command): its
+            // line tells it already.
+            Some(subtype @ ("task_started" | "task_notification"))
+                if v.get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| self.t.entries.iter().any(|e| matches!(e, Entry::Tool(t) if t.id == id))) =>
+            {
+                if subtype == "task_started" {
+                    self.task_started(v);
+                }
+            },
             subtype => match ["content", "text", "summary", "description"]
                 .iter()
                 .find_map(|k| v.get(*k).and_then(Value::as_str))
@@ -331,7 +400,7 @@ impl Folder<'_> {
             },
             Some("content_block_start") => {
                 let (Some(index), Some(block)) = (index, ev.get("content_block")) else { return };
-                let ix = self.push(new_entry(block, true));
+                let ix = self.push(new_entry(block, true, self.f.at));
                 self.f.blocks.insert(index, ix);
                 if let Some(msg) = &self.f.stream_msg {
                     self.f.streamed.entry(msg.clone()).or_default().0.push(ix);
@@ -373,7 +442,7 @@ impl Folder<'_> {
         let msg = v.pointer("/message/id").and_then(Value::as_str).unwrap_or_default().to_owned();
         let Some(blocks) = v.pointer("/message/content").and_then(Value::as_array) else { return };
         for block in blocks {
-            let whole = new_entry(block, false);
+            let whole = new_entry(block, false, self.f.at);
             // The entry its stream made, if it streamed.
             let streamed = self.f.streamed.get_mut(&msg).and_then(|(ixs, used)| {
                 let ix = ixs.get(*used).copied()?;
@@ -400,11 +469,14 @@ impl Folder<'_> {
         if self.f.sent.contains(uuid) || v.get("isMeta").and_then(Value::as_bool) == Some(true) {
             return;
         }
+        // The CLI's own words as the user, live (a skill's text, a hook's
+        // feedback): what a saved line calls `isMeta`.
+        let synthetic = v.get("isSynthetic").and_then(Value::as_bool) == Some(true);
         // What the tool reported besides its text: `tool_use_result` in the
         // stream, `toolUseResult` in the saved lines.
         let meta = v.get("tool_use_result").or_else(|| v.get("toolUseResult"));
         match v.pointer("/message/content") {
-            Some(Value::String(text)) => self.user_text(text, Vec::new()),
+            Some(Value::String(text)) => self.user_text(text, Vec::new(), synthetic),
             Some(Value::Array(blocks)) => {
                 let mut text = String::new();
                 let mut images = Vec::new();
@@ -440,7 +512,7 @@ impl Folder<'_> {
                     }
                 }
                 if !text.is_empty() || !images.is_empty() {
-                    self.user_text(&text, images);
+                    self.user_text(&text, images, synthetic);
                 }
                 self.t.entries.extend(extra);
             },
@@ -451,7 +523,9 @@ impl Folder<'_> {
 
     /// A user message from the CLI: a replay of one typed elsewhere, a saved
     /// one, or a line the CLI writes as the user (an interruption).
-    fn user_text(&mut self, text: &str, images: Vec<UserImage>) {
+    /// `synthetic`: nobody typed it, so it never shows as a message.
+    fn user_text(&mut self, text: &str, images: Vec<UserImage>, synthetic: bool) {
+        self.t.suggestion = None;
         let t = text.trim();
         if t.starts_with("[Request interrupted") {
             self.t.entries.push(Entry::Notice { text: "Interrupted".into(), error: false });
@@ -465,11 +539,11 @@ impl Folder<'_> {
         if let Some(name) = tag(t, "command-name") {
             let args = tag(t, "command-args").unwrap_or_default();
             let typed = if args.is_empty() { name.to_owned() } else { format!("{name} {args}") };
-            self.t.entries.push(Entry::User { text: typed, images });
+            self.t.entries.push(Entry::User { text: typed, images, at: self.f.at, id: self.f.uuid.clone() });
             return;
         }
         if let Some(cmd) = tag(t, "bash-input") {
-            self.t.entries.push(Entry::User { text: format!("! {cmd}"), images });
+            self.t.entries.push(Entry::User { text: format!("! {cmd}"), images, at: self.f.at, id: self.f.uuid.clone() });
             return;
         }
         // What a command printed.
@@ -487,7 +561,10 @@ impl Folder<'_> {
             self.t.entries.push(Entry::Notice { text, error: false });
             return;
         }
-        self.t.entries.push(Entry::User { text: text.to_owned(), images });
+        if synthetic {
+            return;
+        }
+        self.t.entries.push(Entry::User { text: text.to_owned(), images, at: self.f.at, id: self.f.uuid.clone() });
     }
 
     fn result(&mut self, v: &Value) {
@@ -519,6 +596,7 @@ impl Folder<'_> {
         if let Some(path) = v.get("result").and_then(Value::as_str).and_then(tern_bridge::context::handoff_path) {
             self.t.handoff = Some(Some(path));
         }
+        self.t.fast = fast_state(v).or(self.t.fast.take());
         let ms = v.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
         // The turn's end says it was stopped.
         if interrupted && matches!(self.t.entries.last(), Some(Entry::Notice { text, .. }) if text == "Interrupted") {
@@ -534,13 +612,33 @@ impl Folder<'_> {
     fn control_response(&mut self, r: &Value) {
         let id = r.get("request_id").and_then(Value::as_str).unwrap_or_default();
         let body = r.get("response");
+        if let Some(control) = self.f.controls.remove(id) {
+            let reply = control_reply(control, r);
+            self.t.replies.push(reply);
+            self.t.version += 1;
+            return;
+        }
         if let Some(Value::Array(commands)) = body.and_then(|b| b.get("commands")) {
             let s = |c: &Value, k: &str| c.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
             self.t.commands = command_list(commands);
             if let Some(Value::Array(models)) = body.and_then(|b| b.get("models")) {
                 self.t.models = models
                     .iter()
-                    .map(|m| Model { value: s(m, "value"), name: s(m, "displayName"), description: s(m, "description") })
+                    .map(|m| Model {
+                        value: s(m, "value"),
+                        name: s(m, "displayName"),
+                        description: s(m, "description"),
+                        efforts: m
+                            .get("supportedEffortLevels")
+                            .and_then(Value::as_array)
+                            .filter(|_| m.get("supportsEffort").and_then(Value::as_bool) != Some(false))
+                            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+                            .unwrap_or_default(),
+                        default_effort: None,
+                        resolved: s(m, "resolvedModel"),
+                        is_default: s(m, "value") == "default",
+                        fast: m.get("supportsFastMode").and_then(Value::as_bool) == Some(true),
+                    })
                     .filter(|m| !m.value.is_empty())
                     .collect();
             }
@@ -560,9 +658,14 @@ impl Folder<'_> {
             self.t.set_elicit_answer(id, answer);
             return;
         }
-        let answer = match body.and_then(|b| b.get("behavior")).and_then(Value::as_str) {
+        let s = |k: &str| body.and_then(|b| b.get(k));
+        let answer = match s("behavior").and_then(Value::as_str) {
+            Some("allow") if s("updatedPermissions").and_then(Value::as_array).is_some_and(|p| !p.is_empty()) => Answer::AllowSession,
             Some("allow") => Answer::Allow,
-            Some("deny") => Answer::Deny,
+            Some("deny") => match s("message").and_then(Value::as_str).and_then(super::launch::denial_words) {
+                Some(words) => Answer::DenyWith(words),
+                None => Answer::Deny,
+            },
             _ => return,
         };
         if matches!(self.f.asks.get(id).and_then(|&i| self.t.entries.get(i)), Some(Entry::Ask(a)) if a.answer.is_none()) {
@@ -637,21 +740,12 @@ impl Folder<'_> {
 }
 
 /// The entry a content block starts.
-fn new_entry(block: &Value, streaming: bool) -> Entry {
+fn new_entry(block: &Value, streaming: bool, at: Option<u64>) -> Entry {
     let s = |k: &str| block.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
     match block.get("type").and_then(Value::as_str).unwrap_or_default() {
-        "text" => Entry::Text { text: with_citations(s("text"), block), streaming },
+        "text" => Entry::Text { text: with_citations(s("text"), block), streaming, at },
         "thinking" => Entry::Thinking { text: s("thinking"), streaming },
-        "tool_use" => Entry::Tool(Tool {
-            id: s("id"),
-            name: s("name"),
-            input: block.get("input").cloned().unwrap_or_else(|| json!({})),
-            partial: String::new(),
-            result: None,
-            error: false,
-            patch: None,
-            images: Vec::new(),
-        }),
+        "tool_use" => Entry::Tool(Tool { id: s("id"), ..Tool::new(s("name"), block.get("input").cloned().unwrap_or_else(|| json!({}))) }),
         "redacted_thinking" => raw_entry("Thinking, redacted".into(), block),
         other => raw_entry(format!("Content of type “{other}”"), block),
     }
@@ -758,6 +852,16 @@ fn result_text(content: Option<&Value>) -> String {
 }
 
 /// Milliseconds since 1970 of an RFC 3339 UTC time (`2026-10-30T07:49:25.177Z`).
+/// When frame `v` was written (ms since the Unix epoch): its `timestamp`
+/// (saved lines, whole messages) or `written_at`.
+fn frame_ms(v: &Value) -> Option<u64> {
+    ["timestamp", "written_at"].iter().find_map(|k| match v.get(*k)? {
+        Value::String(s) => timestamp_ms(s),
+        Value::Number(n) => n.as_u64(),
+        _ => None,
+    })
+}
+
 pub(crate) fn timestamp_ms(s: &str) -> Option<u64> {
     let (date, time) = s.strip_suffix('Z')?.split_once('T')?;
     let mut d = date.splitn(3, '-').map(|p| p.parse::<i64>().ok());
@@ -774,6 +878,144 @@ pub(crate) fn timestamp_ms(s: &str) -> Option<u64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     u64::try_from(((days * 24 + h) * 60 + min) * 60_000 + sec * 1000 + ms).ok()
+}
+
+/// What Claude's `control_response` `r` says to the chat's `control`.
+fn control_reply(control: crate::Control, r: &Value) -> crate::ControlReply {
+    use crate::{Control, ControlReply};
+    if r.get("subtype").and_then(Value::as_str) != Some("success") {
+        let error = r.get("error").and_then(Value::as_str).unwrap_or("Claude couldn't do it").to_owned();
+        return ControlReply::Failed { control, error };
+    }
+    let body = r.get("response").unwrap_or(&Value::Null);
+    match control {
+        Control::McpStatus => {
+            ControlReply::Mcp(body.get("mcpServers").and_then(Value::as_array).into_iter().flatten().map(mcp_server).collect())
+        },
+        Control::McpToggle { server, .. } | Control::McpReconnect { server } | Control::McpCallback { server, .. } => {
+            ControlReply::McpDone { server }
+        },
+        Control::McpSignIn { server } => ControlReply::McpSignIn {
+            server,
+            url: body.get("authUrl").and_then(Value::as_str).map(str::to_owned),
+            callback: body.get("callbackExpected").and_then(Value::as_bool) == Some(true),
+        },
+        Control::Usage => ControlReply::Usage(usage(body)),
+        Control::Rename { title } => ControlReply::Title(Some(title)),
+        Control::Settings => {
+            let is = |k: &str| body.pointer("/applied").and_then(|a| a.get(k)).and_then(Value::as_bool) == Some(true);
+            ControlReply::Settings(crate::Settings {
+                effort: body.pointer("/applied/effort").and_then(Value::as_str).map(str::to_owned),
+                ultracode: is("ultracode"),
+                ultracode_available: is("ultracodeAvailable"),
+            })
+        },
+        Control::Title { .. } | Control::TitleFor { .. } => {
+            let title = body.get("title").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
+            ControlReply::Title(title.map(str::to_owned))
+        },
+    }
+}
+
+/// What frame `v` says of the fast mode. Only a turn asked to be fast says
+/// why it can't: otherwise it is off since nobody asked.
+fn fast_state(v: &Value) -> Option<crate::FastState> {
+    let state = v.get("fast_mode_state").and_then(Value::as_str)?;
+    let blocked = match v.get("fast_mode_disabled_reason").and_then(Value::as_str) {
+        None | Some("sdk_opt_in_required") => None,
+        Some("preference") => Some("Fast mode has been disabled by your organization".to_owned()),
+        Some("free") => Some("Fast mode requires a paid subscription".to_owned()),
+        Some("extra_usage_disabled") => Some("Fast mode requires usage credits".to_owned()),
+        Some("network_error") => Some("Fast mode is unavailable: the network could not be reached".to_owned()),
+        Some(other) => Some(format!("Fast mode is unavailable ({})", other.replace('_', " "))),
+    };
+    Some(crate::FastState { on: state == "on", blocked })
+}
+
+/// One server of Claude's `mcp_status` answer.
+fn mcp_server(v: &Value) -> crate::McpServer {
+    let s = |k: &str| v.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    let url_host = || {
+        let url = v.pointer("/config/url")?.as_str()?;
+        let rest = url.split_once("://").map_or(url, |(_, r)| r);
+        rest.split(['/', '?', '#']).next().map(str::to_owned)
+    };
+    crate::McpServer {
+        name: s("name").unwrap_or_default(),
+        status: crate::McpStatus::parse(&s("status").unwrap_or_default()),
+        source: s("source").or_else(|| s("scope")).unwrap_or_default(),
+        host: s("urlHost").or_else(url_host),
+        error: s("error"),
+        tools: v
+            .get("tools")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect(),
+    }
+}
+
+/// Claude's `get_usage` answer: its `limits`, else the older `rate_limits`.
+fn usage(v: &Value) -> crate::Usage {
+    let num = |v: Option<&Value>| v.and_then(Value::as_f64);
+    let mut limits: Vec<crate::UsageLimit> = v
+        .get("limits")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|l| {
+            let scope = l.pointer("/scope/model/display_name").and_then(Value::as_str);
+            let label = match (l.get("kind").and_then(Value::as_str).unwrap_or_default(), scope) {
+                ("session", _) => "Session".to_owned(),
+                ("weekly_all", _) => "Weekly".to_owned(),
+                (_, Some(model)) => format!("Weekly · {model}"),
+                (kind, None) => kind.replace('_', " "),
+            };
+            crate::UsageLimit {
+                label,
+                percent: num(l.get("percent_precise")).or_else(|| num(l.get("percent"))).unwrap_or(0.),
+                resets_at: l.get("resets_at").and_then(Value::as_str).and_then(iso_ms),
+                severity: l.get("severity").and_then(Value::as_str).unwrap_or("normal").to_owned(),
+            }
+        })
+        .collect();
+    if limits.is_empty() {
+        for (key, label) in [("five_hour", "Session"), ("seven_day", "Weekly")] {
+            if let Some(l) = v.get("rate_limits").and_then(|r| r.get(key)).filter(|l| l.is_object()) {
+                limits.push(crate::UsageLimit {
+                    label: label.to_owned(),
+                    percent: num(l.get("utilization_precise")).or_else(|| num(l.get("utilization"))).unwrap_or(0.),
+                    resets_at: l.get("resets_at").and_then(Value::as_str).and_then(iso_ms),
+                    severity: "normal".to_owned(),
+                });
+            }
+        }
+    }
+    let session = v.get("session");
+    let int = |k: &str| session.and_then(|s| s.get(k)).and_then(Value::as_u64).unwrap_or(0);
+    crate::Usage {
+        plan: v.get("subscription_type").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
+        limits,
+        cost_usd: num(session.and_then(|s| s.get("total_cost_usd"))).unwrap_or(0.),
+        lines_added: int("total_lines_added"),
+        lines_removed: int("total_lines_removed"),
+        api_ms: int("total_api_duration_ms"),
+    }
+}
+
+/// An ISO 8601 time with an offset (`…T12:00:00.018+00:00`, `…Z`) in ms
+/// since the Unix epoch.
+fn iso_ms(s: &str) -> Option<u64> {
+    if s.ends_with('Z') {
+        return timestamp_ms(s);
+    }
+    let (at, sign, off) = s.rfind(['+', '-']).filter(|&i| i > 10).map(|i| (&s[..i], &s[i..i + 1], &s[i + 1..]))?;
+    let (h, m) = off.split_once(':').unwrap_or((off, "0"));
+    let off_ms = (h.parse::<i64>().ok()? * 60 + m.parse::<i64>().ok()?) * 60_000;
+    let utc = timestamp_ms(&format!("{at}Z"))? as i64;
+    u64::try_from(if sign == "+" { utc - off_ms } else { utc + off_ms }).ok()
 }
 
 /// A `control_response` answering request `id` with `response`.
@@ -820,7 +1062,7 @@ mod tests {
         /// As the driver's `user_line` then the chat's `push_user`.
         fn push_user(&mut self, text: &str, images: Vec<UserImage>, uuid: &str) {
             self.fold.sent.insert(uuid.to_owned());
-            self.t.push_user(text, images);
+            self.t.push_user(text, images, Some(uuid.to_owned()));
         }
     }
 
@@ -857,12 +1099,46 @@ mod tests {
                 json!({"type":"some_future_frame","anything":1}),
             ],
         );
-        let [Entry::Raw { title, body }, Entry::Text { text, streaming: false }, Entry::Raw { title: frame, .. }] = &t.entries[..] else {
+        let [Entry::Raw { title, body }, Entry::Text { text, streaming: false, .. }, Entry::Raw { title: frame, .. }] = &t.entries[..]
+        else {
             panic!("{:?}", t.entries)
         };
         assert_eq!((title.as_str(), text.as_str()), ("Thinking, redacted", "Hi"));
         assert!(body.contains("redacted_thinking"));
         assert!(frame.contains("some_future_frame"));
+    }
+
+    #[test]
+    fn a_task_a_tool_call_runs_is_told_by_its_line() {
+        let mut t = Transcript::default();
+        feed(
+            &mut t,
+            &[
+                json!({"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"sleep 8"}}]}}),
+                json!({"type":"system","subtype":"task_started","task_id":"k1","tool_use_id":"tu1","description":"Wait 8 seconds"}),
+                json!({"type":"system","subtype":"task_notification","task_id":"k1","tool_use_id":"tu1","status":"completed","summary":"Wait 8 seconds"}),
+                json!({"type":"system","subtype":"task_started","task_id":"k2","description":"A task of its own"}),
+            ],
+        );
+        let [Entry::Tool(_), Entry::Notice { text, .. }] = &t.entries[..] else { panic!("{:?}", t.entries) };
+        assert_eq!(text, "A task of its own");
+    }
+
+    #[test]
+    fn a_command_run_as_a_task_keeps_where_its_output_goes() {
+        let mut t = Transcript::default();
+        let call = |id: &str| json!({"type":"assistant","message":{"id":format!("m{id}"),"content":[{"type":"tool_use","id":id,"name":"Bash","input":{"command":"ls"}}]}});
+        feed(
+            &mut t,
+            &[
+                call("tu1"),
+                json!({"type":"system","subtype":"task_started","task_id":"k1","tool_use_id":"tu1","task_type":"local_bash","session_id":"s1"}),
+                call("tu2"),
+                json!({"type":"system","subtype":"task_started","task_id":"k2","tool_use_id":"tu2","task_type":"local_bash","session_id":"s1","is_backgrounded":true}),
+            ],
+        );
+        let tasks: Vec<_> = t.entries.iter().filter_map(|e| if let Entry::Tool(t) = e { Some(t.task.clone()) } else { None }).collect();
+        assert_eq!(tasks, [Some(("s1".into(), "k1".into())), None]);
     }
 
     #[test]
@@ -876,6 +1152,7 @@ mod tests {
                 json!({"type":"system","subtype":"status","status":"requesting"}),
                 json!({"type":"system","subtype":"hook_started","hook_name":"SessionStart"}),
                 json!({"type":"system","subtype":"hook_response","hook_name":"Stop","outcome":"success","stdout":"{}"}),
+                json!({"type":"system","subtype":"session_title_changed","title":"A name"}),
                 json!({"type":"system","subtype":"commands_changed","commands":[{"name":"review","description":"Review"}]}),
                 json!({"type":"stream_event","event":{"type":"ping"}}),
             ],
@@ -979,16 +1256,117 @@ Handoff: `docs/h.md`"}));
     }
 
     #[test]
-    fn a_cleared_conversation_starts_over_quietly() {
+    fn the_chats_questions_get_their_answers() {
+        use crate::{Control, ControlReply, McpStatus};
         let mut t = Transcript::default();
-        t.apply(&json!({"type":"assistant","message":{"id":"m","model":"m","content":[],"usage":{"input_tokens":10}}}));
+        let ask = |t: &mut Transcript, id: &str, c: Control| {
+            t.fold.controls.insert(id.to_owned(), c);
+        };
+        ask(&mut t, "m", Control::McpStatus);
+        ask(&mut t, "u", Control::Usage);
+        ask(&mut t, "x", Control::McpToggle { server: "a".into(), enabled: false });
+        ask(&mut t, "s", Control::McpSignIn { server: "b".into() });
+        ask(&mut t, "t", Control::Title { about: "c".into() });
+        ask(&mut t, "n", Control::Title { about: "c".into() });
+        t.apply(&json!({"type":"control_response","response":{"subtype":"success","request_id":"m","response":{"mcpServers":[
+            {"name":"plugin:p:docs","status":"needs-auth","config":{"type":"http","url":"https://mcp.example.com/mcp?x=1"},"source":"plugin"},
+            {"name":"chrome","status":"connected","scope":"user","tools":[{"name":"click"},{"name":"fill"}]},
+            {"name":"bad","status":"failed","error":"spawn ENOENT","source":"project"}]}}}));
+        t.apply(&json!({"type":"control_response","response":{"subtype":"success","request_id":"u","response":{
+            "subscription_type":"max",
+            "session":{"total_cost_usd":0.25,"total_lines_added":3,"total_lines_removed":1,"total_api_duration_ms":900},
+            "limits":[
+                {"kind":"session","percent":28,"percent_precise":27.4,"severity":"normal","resets_at":"2026-12-16T12:00:00.018124+00:00"},
+                {"kind":"weekly_scoped","percent":0,"severity":"normal","resets_at":"2026-12-18T02:00:00+02:00","scope":{"model":{"display_name":"Fable"}}}]}}}));
+        t.apply(&json!({"type":"control_response","response":{"subtype":"error","request_id":"x","error":"No such server"}}));
+        t.apply(&json!({"type":"control_response","response":{"subtype":"success","request_id":"s","response":{"authUrl":"https://auth","callbackExpected":true}}}));
+        let r = &t.replies;
+        assert_eq!(r.len(), 4, "{r:?}");
+        let ControlReply::Mcp(servers) = &r[0] else { panic!("{r:?}") };
+        assert_eq!(
+            (servers[0].display_name(), servers[0].status, servers[0].host.as_deref()),
+            ("docs", McpStatus::NeedsAuth, Some("mcp.example.com"))
+        );
+        assert_eq!((servers[1].source_label(), servers[1].status_line()), ("User".to_owned(), "2 tools".to_owned()));
+        assert_eq!(servers[2].status_line(), "spawn ENOENT");
+        let ControlReply::Usage(u) = &r[1] else { panic!("{r:?}") };
+        assert_eq!((u.plan.as_deref(), u.cost_usd, u.lines_added), (Some("max"), 0.25, 3));
+        assert_eq!((u.limits[0].label.as_str(), u.limits[0].percent), ("Session", 27.4));
+        assert_eq!(u.limits[0].resets_at, Some(1_797_422_400_018));
+        assert_eq!((u.limits[1].label.as_str(), u.limits[1].resets_at), ("Weekly · Fable", Some(1_797_552_000_000)));
+        assert!(matches!(&r[2], ControlReply::Failed { error, .. } if error == "No such server"));
+        assert_eq!(r[3], ControlReply::McpSignIn { server: "b".into(), url: Some("https://auth".into()), callback: true });
+        t.apply(&json!({"type":"control_response","response":{"subtype":"success","request_id":"t","response":{"title":"A name"}}}));
+        t.apply(&json!({"type":"control_response","response":{"subtype":"success","request_id":"n","response":{"title":null}}}));
+        assert!(t.replies.ends_with(&[ControlReply::Title(Some("A name".into())), ControlReply::Title(None)]));
+        // Nothing of them shows in the conversation.
+        assert!(t.entries.is_empty(), "{:?}", t.entries);
+    }
+
+    #[test]
+    fn a_turn_the_chat_did_not_start_is_one_too() {
+        let mut t = Transcript::default();
+        let mut line = |v: Value| {
+            t.apply_line(&v.to_string());
+            t.busy
+        };
+        // A command's echo and a subagent's words are no turn of its own.
+        assert!(!line(json!({"type":"user","message":{"role":"user","content":"Continue the work from the handoff."}})));
+        assert!(!line(json!({"type":"assistant","parent_tool_use_id":"t","message":{"id":"s","content":[{"type":"text","text":"x"}]}})));
+        assert!(line(json!({"type":"assistant","message":{"id":"m","content":[{"type":"text","text":"ok"}]}})));
+        assert!(!line(json!({"type":"result","subtype":"success","is_error":false,"duration_ms":1,"result":"ok"})));
+    }
+
+    #[test]
+    fn a_suggested_prompt_stands_until_the_next_turn() {
+        let said = |text: &str| json!({"type":"prompt_suggestion","suggestion":text,"uuid":"s","session_id":"x"});
+        let end = json!({"type":"result","subtype":"success","duration_ms":1});
+        let mut t = Transcript::default();
+        t.push_user("hi", vec![], "u1");
+        t.apply(&end);
+        let shown = t.entries.len();
+        t.apply(&said("  write the tests\n"));
+        assert_eq!(t.suggestion.as_deref(), Some("write the tests"));
+        assert_eq!(t.entries.len(), shown, "it is no message");
+        t.apply(&said("  "));
+        assert_eq!(t.suggestion, None);
+
+        // Sent meanwhile: one that comes late is for a turn gone by.
+        t.apply(&said("write the tests"));
+        t.push_user("go on", vec![], "u2");
+        assert_eq!(t.suggestion, None);
+        t.apply(&said("late"));
+        assert_eq!(t.suggestion, None);
+
+        // A turn the chat didn't start, a message replayed, a cleared chat.
+        let answer = r#"{"type":"assistant","message":{"id":"m","content":[{"type":"text","text":"news"}]}}"#;
+        let replayed = r#"{"type":"user","uuid":"u3","message":{"content":[{"type":"text","text":"typed elsewhere"}]}}"#;
+        for next in [answer, replayed, r#"{"type":"conversation_reset"}"#] {
+            t.apply(&end);
+            t.apply(&said("write the tests"));
+            assert!(t.suggestion.is_some(), "{next}");
+            t.apply_line(next);
+            assert_eq!(t.suggestion, None, "{next}");
+        }
+    }
+
+    #[test]
+    fn a_cleared_conversation_starts_over_empty() {
+        let mut t = Transcript::default();
+        t.push_user("hi", Vec::new(), "u1");
+        t.apply(&json!({"type":"assistant","message":{"id":"m","model":"m","content":[{"type":"text","text":"hello"}],"usage":{"input_tokens":10}}}));
         t.apply(&json!({"type":"result","subtype":"success","modelUsage":{"m":{"contextWindow":100}}}));
         assert_eq!(t.context.map(|r| r.percent), Some(10.));
-        let before = t.entries.len();
+        assert!(!t.entries.is_empty());
+        t.push_user("/clear", Vec::new(), "u2");
         t.apply(&json!({"type":"conversation_reset"}));
-        assert_eq!(t.entries.len(), before);
+        assert!(t.entries.is_empty(), "{:?}", t.entries);
+        assert!(t.cleared);
         assert_eq!(t.context, None);
         assert_eq!(t.handoff.take(), Some(None));
+        // The fresh conversation's lines show from the top.
+        t.apply(&json!({"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"new"}]}}));
+        assert!(matches!(&t.entries[..], [Entry::Text { .. }]), "{:?}", t.entries);
     }
 
     #[test]
@@ -1162,7 +1540,7 @@ Handoff: `docs/h.md`"}));
             {"type":"image","source":{"type":"url","url":"https://x"}},
             {"type":"text","text":"what is this"},
         ]}}));
-        let [Entry::User { text, images }, Entry::Raw { title, .. }] = &t.entries[..] else { panic!("{:?}", t.entries) };
+        let [Entry::User { text, images, .. }, Entry::Raw { title, .. }] = &t.entries[..] else { panic!("{:?}", t.entries) };
         assert_eq!(text, "what is this");
         // Images it can draw: a base64 one; a link shows as it came, after.
         assert_eq!(images.len(), 1);
@@ -1184,7 +1562,7 @@ Handoff: `docs/h.md`"}));
                 json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}}}),
             ],
         );
-        assert_eq!(t.entries[1], Entry::Text { text: "Hel".into(), streaming: true });
+        assert!(matches!(&t.entries[1], Entry::Text { text, streaming: true, at: Some(_) } if text == "Hel"), "{:?}", t.entries[1]);
         feed(
             &mut t,
             &[
@@ -1196,7 +1574,7 @@ Handoff: `docs/h.md`"}));
         );
         assert_eq!(t.session_id.as_deref(), Some("s1"));
         assert_eq!(t.entries.len(), 3, "the replay isn't shown twice: {:?}", t.entries);
-        assert_eq!(t.entries[1], Entry::Text { text: "Hello".into(), streaming: false });
+        assert!(matches!(&t.entries[1], Entry::Text { text, streaming: false, .. } if text == "Hello"), "{:?}", t.entries[1]);
         assert_eq!(t.entries[2], Entry::TurnEnd(TurnEnd { ms: 1200, interrupted: false, error: None }));
         assert!(!t.busy);
     }
@@ -1227,6 +1605,17 @@ Handoff: `docs/h.md`"}));
         assert_eq!(t.entries.len(), 1);
         let Entry::Tool(tool) = &t.entries[0] else { panic!() };
         assert_eq!(tool.result.as_deref(), Some("a.txt"));
+    }
+
+    /// Claude streams a loaded skill's text as the user, marked `isSynthetic`.
+    #[test]
+    fn a_skills_text_is_no_message_but_a_tasks_news_still_shows() {
+        let mut t = Transcript::default();
+        let said = |text: &str| json!({"type":"user","uuid":"s","isSynthetic":true,"message":{"role":"user","content":[{"type":"text","text":text}]}});
+        t.apply(&said("Base directory for this skill: /x\n\n# Skill"));
+        assert!(t.entries.is_empty(), "{:?}", t.entries);
+        t.apply(&said("<task-notification><summary>Build done</summary></task-notification>"));
+        assert!(matches!(&t.entries[..], [Entry::Notice { text, .. }] if text == "Build done"), "{:?}", t.entries);
     }
 
     #[test]
@@ -1284,15 +1673,70 @@ Handoff: `docs/h.md`"}));
     }
 
     #[test]
+    fn a_replayed_answer_keeps_what_the_user_said_and_for_how_long() {
+        let mut t = Transcript::default();
+        for id in ["r1", "r2"] {
+            t.apply(&json!({"type":"control_request","request_id":id,"request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"tool_use_id":id,"permission_suggestions":[{"type":"addRules"}]}}));
+        }
+        let asks: Vec<Ask> = t.open_asks().cloned().collect();
+        let given = [Answer::DenyWith("use y instead".into()), Answer::AllowSession];
+        for (ask, answer) in asks.iter().zip(&given) {
+            t.apply(&serde_json::from_str(&crate::claude::wire::answer(ask, answer)).unwrap());
+        }
+        let answers: Vec<Answer> = t
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Ask(a) => a.answer.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers, given);
+    }
+
+    #[test]
     fn reads_what_initialize_answers() {
         let mut t = Transcript::default();
         t.apply(&json!({"type":"control_response","response":{"subtype":"success","request_id":"i","response":{
             "commands":[{"name":"compact","description":"Compact the conversation"}],
-            "models":[{"value":"opus","displayName":"Opus","description":"Most capable"}],
+            "models":[{"value":"opus","displayName":"Opus","description":"Most capable","supportsEffort":true,"supportedEffortLevels":["low","high"]}],
             "current_permission_mode":"auto"}}}));
         assert_eq!(t.commands, [("compact".to_owned(), "Compact the conversation".to_owned())]);
         assert_eq!(t.models[0].value, "opus");
+        assert_eq!(t.models[0].efforts, ["low", "high"]);
         assert_eq!(t.permission_mode.as_deref(), Some("auto"));
+        assert!(!t.models[0].fast);
+        t.apply(&json!({"type":"control_response","response":{"subtype":"success","request_id":"i","response":{
+            "commands":[],
+            "models":[{"value":"claude-opus-5","resolvedModel":"claude-opus-5","displayName":"Opus 5","supportsFastMode":true}]}}}));
+        let m = &t.models[0];
+        assert_eq!((m.resolved.as_str(), m.fast, m.efforts.len()), ("claude-opus-5", true, 0));
+    }
+
+    #[test]
+    fn says_what_it_runs_at_and_why_not_fast() {
+        use crate::{Control, ControlReply, FastState, Settings};
+        let mut t = Transcript::default();
+        let mut fold = ClaudeFold::default();
+        fold.controls.insert("s".into(), Control::Settings);
+        let mut t2 = Transcript::default();
+        fold.apply_line(
+            &mut t2,
+            &json!({"type":"control_response","response":{"subtype":"success","request_id":"s","response":{
+                "applied":{"effort":"medium","ultracode":false,"ultracodeAvailable":true}}}})
+            .to_string(),
+        );
+        assert_eq!(
+            t2.replies,
+            [ControlReply::Settings(Settings { effort: Some("medium".into()), ultracode: false, ultracode_available: true })]
+        );
+        t.apply(&json!({"type":"system","subtype":"init","session_id":"s","model":"m","fast_mode_state":"on"}));
+        assert_eq!(t.fast, Some(FastState { on: true, blocked: None }));
+        t.apply(&json!({"type":"result","subtype":"success","fast_mode_state":"off","fast_mode_disabled_reason":"preference"}));
+        assert!(t.fast.as_ref().is_some_and(|f| !f.on && f.blocked.as_deref().is_some_and(|b| b.contains("organization"))));
+        // Nobody asked for it.
+        t.apply(&json!({"type":"result","subtype":"success","fast_mode_state":"off","fast_mode_disabled_reason":"sdk_opt_in_required"}));
+        assert_eq!(t.fast, Some(FastState { on: false, blocked: None }));
     }
 
     #[test]
@@ -1328,6 +1772,19 @@ Handoff: `docs/h.md`"}));
         assert_eq!(t.entries[2], end(2500));
         assert_eq!(t.entries[5], end(1000));
         assert!(!t.busy);
+        assert_eq!(t.title, None);
+        // Its name: Claude's, unless the user gave one.
+        let named = |more: &[Value]| {
+            let all = lines.iter().chain(more).map(|l| l.to_string() + "\n").collect::<String>();
+            std::fs::write(&path, all).unwrap();
+            Transcript::load_before(&path, Some(1_793_346_600_000)).unwrap().title.clone()
+        };
+        let (old, new) = (json!({"type":"ai-title","aiTitle":"Old"}), json!({"type":"ai-title","aiTitle":"New"}));
+        assert_eq!(named(&[old.clone(), new.clone()]).as_deref(), Some("New"));
+        assert_eq!(named(&[json!({"type":"custom-title","customTitle":"Mine"}), new]).as_deref(), Some("Mine"));
+        // Each message keeps the time its line was saved at.
+        assert!(matches!(&t.entries[0], Entry::User { at: Some(1_793_346_565_000), .. }), "{:?}", t.entries[0]);
+        assert!(matches!(&t.entries[1], Entry::Text { at: Some(1_793_346_567_500), .. }), "{:?}", t.entries[1]);
     }
 
     #[test]

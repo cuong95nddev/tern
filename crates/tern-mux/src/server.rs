@@ -49,7 +49,7 @@ use crate::proto::{
 };
 #[cfg(unix)]
 use crate::proto::{HANDOFF_VERSION, HandedChat, HandedSession, HandoffMsg};
-use crate::{UnixListener, UnixStream};
+use crate::{Locked, UnixListener, UnixStream};
 
 /// Queued output a client may fall behind by, over all its sessions, before
 /// it is dropped.
@@ -88,6 +88,93 @@ type PassedPty = std::convert::Infallible;
 pub const WATCH_INTERVAL: Duration = Duration::from_millis(250);
 /// A watcher's list asks the OS about processes every this many checks.
 const WATCH_SCANS_EVERY: u32 = 8;
+/// How long the programs a dead daemon left get to end before they are killed.
+#[cfg(unix)]
+const ORPHAN_GRACE: Duration = Duration::from_secs(2);
+/// How long one write to a client may block before the client is dropped.
+const WRITE_STALL: Duration = Duration::from_secs(30);
+/// How long the accept loop rests after a failed accept.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+/// How long SIGTERM waits for the programs to end: a hangup, then a kill
+/// after the host's grace, each waited for.
+#[cfg(unix)]
+const TERM_GRACE: Duration = Duration::from_secs(8);
+/// The soft limit on open files the daemon raises its own to: each
+/// session or chat holds about ten, and macOS starts apps at 256.
+#[cfg(unix)]
+const FD_LIMIT: libc::rlim_t = 8192;
+/// The pipe SIGTERM's handler writes to (-1: none, or taken).
+#[cfg(unix)]
+static TERM_READ: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+#[cfg(unix)]
+static TERM_WRITE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+#[cfg(unix)]
+extern "C" fn on_term(_: libc::c_int) {
+    let fd = TERM_WRITE.load(Ordering::Relaxed);
+    if fd >= 0 {
+        // SAFETY: write is async-signal-safe; the pipe never blocks.
+        unsafe { libc::write(fd, b"t".as_ptr().cast(), 1) };
+    }
+}
+
+/// Catch SIGTERM, for [`Server::terminate`] (in the daemon [`serve`] runs
+/// next): its handler only writes to a pipe a thread waits on. Programs
+/// start with the default action again.
+#[cfg(unix)]
+pub fn catch_sigterm() -> io::Result<()> {
+    let mut fds = [0; 2];
+    // SAFETY: plain syscalls on the two fds pipe makes.
+    unsafe {
+        if libc::pipe(fds.as_mut_ptr()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for fd in fds {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        libc::fcntl(fds[1], libc::F_SETFL, libc::O_NONBLOCK);
+    }
+    TERM_READ.store(fds[0], Ordering::Release);
+    TERM_WRITE.store(fds[1], Ordering::Release);
+    // SAFETY: sigaction is plain data; the handler is async-signal-safe.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_term as *const () as usize;
+        sa.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        if libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Raise the soft limit on open files to [`FD_LIMIT`] (within the hard
+/// one), as herdr does: at macOS's 256 some twenty tabs and chats run out.
+#[cfg(unix)]
+fn raise_fd_limit() {
+    // SAFETY: rlimit is plain data, filled by getrlimit.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return log::warn!("getrlimit: {}", io::Error::last_os_error());
+    }
+    let Some(target) = fd_limit_target(limit.rlim_cur, limit.rlim_max) else { return };
+    let previous = limit.rlim_cur;
+    limit.rlim_cur = target;
+    // SAFETY: as above.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+        return log::warn!("setrlimit: {}", io::Error::last_os_error());
+    }
+    log::info!("open files limit {previous} -> {target}");
+}
+
+/// The soft limit to raise `current` to under `hard`, if it is lower.
+#[cfg(unix)]
+fn fd_limit_target(current: libc::rlim_t, hard: libc::rlim_t) -> Option<libc::rlim_t> {
+    let target = if hard == libc::RLIM_INFINITY { FD_LIMIT } else { FD_LIMIT.min(hard) };
+    (current < target).then_some(target)
+}
+
 /// How long either daemon waits for the other's next step in a handoff.
 #[cfg(unix)]
 const HANDOFF_TIMEOUT: Duration = Duration::from_secs(10);
@@ -142,6 +229,12 @@ pub fn run() -> ! {
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
         libc::signal(libc::SIGINT, libc::SIG_IGN);
     }
+    #[cfg(unix)]
+    if let Err(e) = catch_sigterm() {
+        log::warn!("can't catch SIGTERM: {e}");
+    }
+    #[cfg(unix)]
+    raise_fd_limit();
     let opts = ServeOpts::daemon();
     #[cfg(unix)]
     let result = if std::env::args().any(|a| a == "--adopt") {
@@ -155,7 +248,14 @@ pub fn run() -> ! {
         serve(&paths::mux_dir(), opts)
     };
     #[cfg(windows)]
-    let result = serve(&paths::mux_dir(), opts);
+    let result = {
+        match std::env::current_exe().and_then(|exe| tern_term::conpty::load(&exe)) {
+            Ok(Some(bundle)) => log::info!("ConPTY from {}", bundle.display()),
+            Ok(None) => log::info!("no ConPTY shipped: Windows' own"),
+            Err(e) => log::warn!("not using the shipped ConPTY: {e}"),
+        }
+        serve(&paths::mux_dir(), opts)
+    };
     let code = match result {
         Ok(()) => 0,
         Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
@@ -357,6 +457,9 @@ struct UiAsk {
 /// Why a daemon stops serving.
 enum End {
     Idle,
+    /// SIGTERM: its programs were ended first (see [`Server::terminate`]).
+    #[cfg(unix)]
+    Terminated,
     /// Another daemon serves its sessions now (and owns its files).
     #[cfg(unix)]
     HandedOff,
@@ -383,6 +486,13 @@ pub(crate) struct Server {
     /// The daemon lock, handed over with the sessions.
     #[cfg_attr(windows, allow(dead_code))]
     lock: Mutex<Option<File>>,
+    /// The daemon's folder.
+    #[cfg_attr(windows, allow(dead_code))]
+    dir: PathBuf,
+    /// The socket file this daemon listens on, as (device, inode): it
+    /// removes only that, and binds again when it is gone.
+    #[cfg(unix)]
+    sock_id: Mutex<Option<(u64, u64)>>,
     /// The accept loops stop.
     stopped: AtomicBool,
     end: Mutex<Option<Sender<End>>>,
@@ -397,6 +507,9 @@ pub fn serve(dir: &Path, opts: ServeOpts) -> io::Result<()> {
     // Before an update can replace the executable.
     paths::build_id();
     let lock = lock(&paths::lock_path(dir))?;
+    #[cfg(unix)]
+    end_orphans(dir);
+    crate::agent_probe::keep_in(dir);
     let pid_file = paths::pid_path(dir);
     write_pid(&pid_file);
     let sock = paths::socket_path(dir);
@@ -409,8 +522,12 @@ pub fn serve(dir: &Path, opts: ServeOpts) -> io::Result<()> {
     // The socket shows only once it listens: a client that sees it can connect.
     #[cfg(unix)]
     let listener = bind_over(&sock)?;
-    #[cfg(not(unix))]
-    let listener = UnixListener::bind(&sock)?;
+    #[cfg(windows)]
+    let listener = {
+        let listener = UnixListener::bind(&sock)?;
+        crate::winsec::guard_socket(&sock)?;
+        listener
+    };
     tern_bridge::sweep_run_dirs(&opts.run_root);
     let run_dir = opts.run_root.join(std::process::id().to_string());
     let hooks = if opts.hooks { Hooks::Start } else { Hooks::Off };
@@ -433,6 +550,59 @@ fn lock(path: &Path) -> io::Result<File> {
         Err(std::fs::TryLockError::WouldBlock) => Err(io::ErrorKind::AddrInUse.into()),
         Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
+}
+
+/// End the programs a daemon of this major left running when it died
+/// without ending them (`kill -9`, a crash): no tab can reach them, and an
+/// agent among them would run beside the one its tab starts again. Only
+/// those still the processes that were recorded (same start time).
+#[cfg(unix)]
+fn end_orphans(dir: &Path) {
+    let path = paths::programs_path(dir);
+    let Ok(text) = std::fs::read_to_string(&path) else { return };
+    let _ = std::fs::remove_file(&path);
+    let orphans: Vec<u32> = text
+        .lines()
+        .filter_map(|l| {
+            let (pid, token) = l.split_once(' ')?;
+            let (pid, token) = (pid.parse::<u32>().ok()?, token.parse::<u64>().ok()?);
+            (pid > 1 && tern_term::procs::start_token(pid) == Some(token)).then_some(pid)
+        })
+        .collect();
+    if orphans.is_empty() {
+        return;
+    }
+    log::warn!("ending {} programs a dead daemon left running: {orphans:?}", orphans.len());
+    // Each leads its own session (a terminal's program) or group (a chat).
+    let mut targets: Vec<u32> = orphans.iter().flat_map(|&p| tern_term::procs::session_members(p)).collect();
+    targets.extend(&orphans);
+    let signal = |sig| {
+        for &p in &orphans {
+            // SAFETY: plain signals to processes checked above.
+            unsafe { libc::kill(-(p as libc::pid_t), sig) };
+        }
+        for &p in &targets {
+            unsafe { libc::kill(p as libc::pid_t, sig) };
+        }
+    };
+    signal(libc::SIGHUP);
+    signal(libc::SIGTERM);
+    signal(libc::SIGCONT);
+    // Off the start: a moment for them to go, then the rest is killed.
+    let _ = std::thread::Builder::new().name("orphans".into()).spawn(move || {
+        std::thread::sleep(ORPHAN_GRACE);
+        let alive: Vec<u32> = targets.iter().copied().filter(|&p| unsafe { libc::kill(p as libc::pid_t, 0) } == 0).collect();
+        for p in alive {
+            unsafe { libc::kill(p as libc::pid_t, libc::SIGKILL) };
+        }
+    });
+}
+
+/// A file's (device, inode), to tell it from another made at its path.
+#[cfg(unix)]
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
 /// Bind `sock` without a moment when no socket is there: bound beside it,
@@ -580,6 +750,9 @@ impl Server {
                 max_queued: opts.max_queued,
                 max_queued_session: opts.max_queued_session,
                 lock: Mutex::new(Some(lock)),
+                dir: dir.to_owned(),
+                #[cfg(unix)]
+                sock_id: Mutex::new(None),
                 stopped: AtomicBool::new(false),
                 end: Mutex::new(None),
                 #[cfg(unix)]
@@ -598,20 +771,28 @@ impl Server {
 
     /// Serve on `listener` until idle for `idle_exit` or handed off.
     fn run(self: &Arc<Self>, listener: UnixListener, idle_exit: Duration) -> io::Result<()> {
+        #[cfg(unix)]
+        self.note_socket();
         let (end_tx, end_rx) = mpsc::channel();
-        *self.end.lock().unwrap() = Some(end_tx.clone());
+        *self.end.locked() = Some(end_tx.clone());
         {
             let server = self.clone();
             std::thread::Builder::new().name("idle".into()).spawn(move || {
                 // Wakes when an idle daemon may be due to exit, and once a
                 // second otherwise to see whether it has gone idle.
                 let mut wait = Duration::from_millis(100).min(idle_exit);
+                #[cfg(unix)]
+                let mut recorded = None;
                 loop {
                     std::thread::sleep(wait);
+                    #[cfg(unix)]
+                    server.heal();
+                    #[cfg(unix)]
+                    server.record_programs(&mut recorded);
                     // Decided under the lock, so a connection either counted
                     // before it or is turned away after it.
                     let (idle, after) = {
-                        let mut st = server.state.lock().unwrap();
+                        let mut st = server.state.locked();
                         // Ended programs are kept a while for their tabs.
                         let after = if st.sessions.is_empty() && st.chats.is_empty() { idle_exit } else { idle_exit.max(ENDED_GRACE) };
                         let idle = st.idle_since.map(|t| t.elapsed());
@@ -635,22 +816,189 @@ impl Server {
             })?;
         }
         self.accept_on(listener)?;
+        #[cfg(unix)]
+        self.watch_term();
         match end_rx.recv() {
+            #[cfg(unix)]
+            Ok(End::Terminated) => {
+                self.clean_up();
+                log::info!("daemon terminated, exiting");
+            },
             Ok(End::Idle) | Err(_) => {
-                let _ = std::fs::remove_file(&self.sock);
-                let _ = std::fs::remove_file(&self.pid_file);
-                let _ = std::fs::remove_dir_all(&self.run_dir);
-                // Observers learn at once that this daemon is gone.
-                let observers = std::mem::take(&mut self.state.lock().unwrap().observers);
-                for c in observers.iter().filter_map(Weak::upgrade) {
-                    c.close();
-                }
+                self.clean_up();
                 log::info!("daemon idle, exiting");
             },
             #[cfg(unix)]
             Ok(End::HandedOff) => log::info!("daemon handed off, exiting"),
         }
         Ok(())
+    }
+
+    /// Remove the daemon's files, and tell observers it is gone.
+    fn clean_up(&self) {
+        // Not another daemon's, bound over it since.
+        #[cfg(unix)]
+        if file_id(&self.sock).is_some() && file_id(&self.sock) == *self.sock_id.locked() {
+            let _ = std::fs::remove_file(&self.sock);
+        }
+        #[cfg(windows)]
+        let _ = std::fs::remove_file(&self.sock);
+        let _ = std::fs::remove_file(&self.pid_file);
+        let _ = std::fs::remove_file(paths::programs_path(&self.dir));
+        let _ = std::fs::remove_dir_all(&self.run_dir);
+        // Observers learn at once that this daemon is gone.
+        let observers = std::mem::take(&mut self.state.locked().observers);
+        for c in observers.iter().filter_map(Weak::upgrade) {
+            c.close();
+        }
+    }
+
+    /// Write the programs that run here to [`paths::programs_path`] when
+    /// they changed since `recorded` (what was last written).
+    #[cfg(unix)]
+    fn record_programs(&self, recorded: &mut Option<String>) {
+        let pids: Vec<u32> = {
+            let st = self.state.locked();
+            // Mid-handoff the new daemon takes them over.
+            if st.handing_off {
+                return;
+            }
+            st.sessions
+                .values()
+                .filter(|s| s.host.exited().is_none())
+                .map(|s| s.host.pid())
+                .chain(st.chats.values().filter(|c| c.exited().is_none()).map(|c| c.pid))
+                .collect()
+        };
+        let text: String =
+            pids.into_iter().filter(|&p| p > 1).filter_map(|p| tern_term::procs::start_token(p).map(|t| format!("{p} {t}\n"))).collect();
+        if recorded.as_ref() == Some(&text) {
+            return;
+        }
+        let path = paths::programs_path(&self.dir);
+        let tmp = path.with_extension(format!("programs.{}", std::process::id()));
+        match std::fs::write(&tmp, &text).and_then(|()| std::fs::rename(&tmp, &path)) {
+            Ok(()) => *recorded = Some(text),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                log::warn!("can't write {}: {e}", path.display());
+            },
+        }
+    }
+
+    /// Remember the socket file just bound as this daemon's.
+    #[cfg(unix)]
+    fn note_socket(&self) {
+        *self.sock_id.locked() = file_id(&self.sock);
+    }
+
+    /// Listen again when the socket is gone (its folder deleted, by a
+    /// cleaner of `~/Library/Caches` say), taking the lock again from a new
+    /// file if it went too: else every program here would run on with no
+    /// way to reach it, and the next UI would start a second daemon beside
+    /// it. Left alone when another daemon took the folder meanwhile.
+    #[cfg(unix)]
+    fn heal(self: &Arc<Self>) {
+        let ours = *self.sock_id.locked();
+        if ours.is_none() || file_id(&self.sock) == ours || self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let st = self.state.locked();
+            // A handoff binds the new daemon over it.
+            if st.exiting || st.handing_off {
+                return;
+            }
+        }
+        if let Err(e) = paths::ensure_private_dir(&self.dir) {
+            return log::warn!("socket gone, and can't make {}: {e}", self.dir.display());
+        }
+        let lock_path = paths::lock_path(&self.dir);
+        let held = self.lock.locked().as_ref().and_then(|f| f.metadata().ok()).map(|m| {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino())
+        });
+        if held.is_none() || file_id(&lock_path) != held {
+            match lock(&lock_path) {
+                Ok(f) => *self.lock.locked() = Some(f),
+                Err(e) => {
+                    // Forget the socket: this won't be tried again.
+                    *self.sock_id.locked() = None;
+                    return log::warn!("socket gone and the folder taken by another daemon ({e}): this one can't be reached");
+                },
+            }
+        }
+        match bind_over(&self.sock) {
+            Ok(listener) => {
+                self.note_socket();
+                write_pid(&self.pid_file);
+                self.claim_run_dir();
+                match self.accept_on(listener) {
+                    Ok(()) => log::warn!("socket {} was gone: listening again", self.sock.display()),
+                    Err(e) => log::error!("can't accept again: {e}"),
+                }
+            },
+            Err(e) => log::warn!("socket gone, and can't bind {}: {e}", self.sock.display()),
+        }
+    }
+
+    /// On SIGTERM (see [`catch_sigterm`]), [`terminate`](Self::terminate).
+    #[cfg(unix)]
+    fn watch_term(self: &Arc<Self>) {
+        let fd = TERM_READ.swap(-1, Ordering::AcqRel);
+        if fd < 0 {
+            return;
+        }
+        let server = self.clone();
+        let watch = std::thread::Builder::new().name("sigterm".into()).spawn(move || {
+            let mut byte = 0u8;
+            loop {
+                // SAFETY: reads one byte into `byte` from the pipe we own.
+                match unsafe { libc::read(fd, (&raw mut byte).cast(), 1) } {
+                    1 => break,
+                    n if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {},
+                    _ => return,
+                }
+            }
+            server.terminate();
+        });
+        if let Err(e) = watch {
+            log::warn!("can't watch for SIGTERM: {e}");
+        }
+    }
+
+    /// End every program and chat, as closing their tabs does, then the
+    /// daemon: what SIGTERM does (Restart Background Terminals, an older
+    /// Tern's daemon stopped, a `kill`). Exiting at once would leave them
+    /// running with no tab: the hangup a closed PTY sends doesn't end Claude.
+    #[cfg(unix)]
+    fn terminate(self: &Arc<Self>) {
+        let (hosts, chats) = {
+            let mut st = self.state.locked();
+            if st.handing_off {
+                log::warn!("SIGTERM during a handoff: ignored");
+                return;
+            }
+            st.exiting = true;
+            (st.sessions.values().map(|s| s.host.clone()).collect::<Vec<_>>(), st.chats.values().cloned().collect::<Vec<_>>())
+        };
+        log::info!("SIGTERM: ending {} programs and {} chats", hosts.len(), chats.len());
+        self.stopped.store(true, Ordering::Release);
+        // Wake the accept loop.
+        let _ = UnixStream::connect(&self.sock);
+        for h in &hosts {
+            h.kill();
+        }
+        for c in &chats {
+            c.kill();
+        }
+        let deadline = Instant::now() + TERM_GRACE;
+        while Instant::now() < deadline && (hosts.iter().any(|h| h.exited().is_none()) || chats.iter().any(|c| c.exited().is_none())) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if let Some(end) = self.end.locked().as_ref() {
+            let _ = end.send(End::Terminated);
+        }
     }
 
     /// Accept connections on `listener` until the daemon stops.
@@ -665,6 +1013,9 @@ impl Server {
                     Ok(s) => s,
                     Err(e) => {
                         log::warn!("accept: {e}");
+                        // Out of fds, say: don't spin (and fill the log)
+                        // until some close.
+                        std::thread::sleep(ACCEPT_BACKOFF);
                         continue;
                     },
                 };
@@ -698,7 +1049,7 @@ impl Server {
 
     fn handle(self: &Arc<Self>, stream: UnixStream) -> io::Result<()> {
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.locked();
             if st.exiting {
                 // Closed without a Hello: the client starts a new daemon (or,
                 // during a handoff, finds the new one).
@@ -710,7 +1061,7 @@ impl Server {
         let conn = match stream.try_clone().and_then(|s| Conn::start(s, self.max_queued, self.max_queued_session)) {
             Ok(c) => c,
             Err(e) => {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.locked();
                 st.connecting -= 1;
                 Self::update_idle(&mut st);
                 return Err(e);
@@ -730,7 +1081,7 @@ impl Server {
         let _ = reader.get_ref().set_read_timeout(None);
         let role = {
             // Past its Hello: a UI holds the daemon from now on, the others don't.
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.locked();
             st.connecting -= 1;
             let role = match hello {
                 Ok(Some(ClientMsg::Hello { major, role, .. })) if major == MAJOR => Some(role),
@@ -754,17 +1105,28 @@ impl Server {
             conn.close();
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("bad hello: {:?}", hello.ok().flatten())));
         };
-        let result = (|| {
+        // A bug in handling a message drops this connection alone (its UI
+        // reconnects); what follows still counts it out.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
             while let Some(msg) = reader.read::<ClientMsg>()? {
                 if conn.dead.load(Ordering::Acquire) {
                     break;
                 }
+                // Only a Tern window moves the sessions to another daemon
+                // (an executable it names).
+                if let ClientMsg::HandOff { req, exe } = &msg
+                    && (role != Role::Ui || !exe.is_absolute() || !exe.is_file())
+                {
+                    conn.send(ServerMsg::HandOffFailed { req: *req, message: format!("can't hand off to {}", exe.display()) });
+                    continue;
+                }
                 self.on_msg(&conn, msg);
             }
             Ok(())
-        })();
+        }))
+        .unwrap_or_else(|_| Err(io::Error::other("panicked handling a message")));
         conn.close();
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.locked();
         if role == Role::Ui {
             st.clients -= 1;
             st.uis.retain(|w| w.upgrade().is_some_and(|c| !Arc::ptr_eq(&c, &conn)));
@@ -810,7 +1172,7 @@ impl Server {
             ClientMsg::Hello { .. } => {},
             ClientMsg::ContextGuard { id, limit, auto_switch } => {
                 let policy = Policy { limit: limit.min(100), auto_switch };
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.locked();
                 if let Some(s) = st.sessions.get_mut(&id) {
                     s.policy = policy;
                 } else if let Some(chat) = st.chats.get(&id) {
@@ -818,15 +1180,20 @@ impl Server {
                 }
             },
             ClientMsg::Mute { id, muted } => {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.locked();
                 if let Some(s) = st.sessions.get_mut(&id) {
                     s.muted = muted;
                 } else if let Some(chat) = st.chats.get(&id) {
                     chat.set_muted(muted);
                 }
             },
+            ClientMsg::Seen { id } => {
+                if let Some(s) = self.state.locked().sessions.get(&id) {
+                    s.host.seen();
+                }
+            },
             ClientMsg::AskHandoff { id } => {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.locked();
                 if let Some(s) = st.sessions.get_mut(&id) {
                     // Waiting on the user (a permission) counts as busy: typing
                     // would answer it.
@@ -837,7 +1204,7 @@ impl Server {
                 }
             },
             ClientMsg::ResumeHandoff { id, path } => {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.locked();
                 if let Some(s) = st.sessions.get_mut(&id) {
                     type_after_turn(&s.host, s.agent.as_ref(), s.guard.resume_from(path));
                 } else if let Some(chat) = st.chats.get(&id) {
@@ -846,7 +1213,7 @@ impl Server {
             },
             ClientMsg::Watch => self.watch(conn),
             ClientMsg::Reveal { req, id } => {
-                let ui = self.state.lock().unwrap().uis.iter().rev().filter_map(Weak::upgrade).find(|c| !c.dead.load(Ordering::Acquire));
+                let ui = self.state.locked().uis.iter().rev().filter_map(Weak::upgrade).find(|c| !c.dead.load(Ordering::Acquire));
                 if let Some(ui) = &ui {
                     ui.send(ServerMsg::Reveal { id });
                 }
@@ -855,7 +1222,7 @@ impl Server {
             ClientMsg::Spawn { req, cfg, hook, seed, agent } => self.spawn(conn, req, cfg, hook, seed, agent),
             ClientMsg::Attach { req, id, size } => self.attach(conn, req, id, size),
             ClientMsg::Detach { id } => {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.locked();
                 if let Some(s) = st.sessions.get_mut(&id)
                     && s.owner.as_ref().is_some_and(|o| o.as_ptr() == Arc::as_ptr(conn))
                 {
@@ -865,7 +1232,7 @@ impl Server {
                 }
             },
             ClientMsg::Input { id, bytes } => {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.locked();
                 if let Some(s) = st.sessions.get_mut(&id) {
                     let mut go = false;
                     s.update(id, |s| go = s.typed(conn, &bytes));
@@ -875,20 +1242,20 @@ impl Server {
                 }
             },
             ClientMsg::Resize { id, size } => {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.locked();
                 if let Some(s) = st.sessions.get_mut(&id) {
                     s.update(id, |s| s.want(conn, size));
                 }
             },
             ClientMsg::Drive { id } => {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.locked();
                 if let Some(s) = st.sessions.get_mut(&id) {
                     s.update(id, |s| s.drive(conn));
                 }
             },
             ClientMsg::View { req, id } => self.view(conn, req, id),
             ClientMsg::Unview { id } => {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.locked();
                 if let Some(s) = st.sessions.get_mut(&id) {
                     s.viewers.retain(|v| v.as_ptr() != Arc::as_ptr(conn));
                     s.host.unview(&(conn.clone() as Arc<dyn Subscriber>));
@@ -903,10 +1270,10 @@ impl Server {
             },
             ClientMsg::List { req } => conn.send(ServerMsg::Sessions { req, list: self.list() }),
             ClientMsg::SpawnChat { req, spec } => self.spawn_chat(conn, req, spec),
-            ClientMsg::PaletteChanged => Self::palette_changed(&self.state.lock().unwrap()),
+            ClientMsg::PaletteChanged => Self::palette_changed(&self.state.locked()),
             ClientMsg::AskUi { req, request } => {
                 let request = self.stamp_caller(conn, request);
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.locked();
                 let Some(ui) = st.uis.iter().rev().filter_map(Weak::upgrade).find(|c| !c.dead.load(Ordering::Acquire)) else {
                     conn.send(ServerMsg::Error { req, message: "Tern isn't open: no window to ask".into() });
                     return;
@@ -917,7 +1284,7 @@ impl Server {
                 ui.send(ServerMsg::UiAsk { ask, request });
             },
             ClientMsg::UiAnswer { ask, answer } => {
-                let mut st = self.state.lock().unwrap();
+                let mut st = self.state.locked();
                 // Only the UI asked answers.
                 if st.ui_asks.get(&ask).is_some_and(|a| a.ui.as_ptr() == Arc::as_ptr(conn))
                     && let Some(a) = st.ui_asks.remove(&ask)
@@ -933,9 +1300,24 @@ impl Server {
             },
             ClientMsg::ChatInput { id, line } => {
                 if let Some(chat) = self.chat(id) {
-                    chat.write(&line);
+                    chat.write_from(&line, Arc::as_ptr(conn) as *const ());
                 }
             },
+            ClientMsg::ViewChat { req, id } => match self.chat(id) {
+                Some(chat) => {
+                    let viewer: Arc<dyn ChatSink> = conn.clone();
+                    chat.view(&viewer, |lines, exited| {
+                        conn.send(ServerMsg::ChatAttached { req, id: chat.id, pid: chat.pid, started: chat.started, lines, exited });
+                    });
+                },
+                None => conn.send(ServerMsg::NotFound { req, id }),
+            },
+            ClientMsg::UnviewChat { id } => {
+                if let Some(chat) = self.chat(id) {
+                    chat.unview(Arc::as_ptr(conn) as *const ());
+                }
+            },
+            ClientMsg::WatchNotices => conn.notices.store(true, Ordering::Release),
             ClientMsg::DetachChat { id } => {
                 if let Some(chat) = self.chat(id) {
                     chat.detach(Arc::as_ptr(conn) as *const ());
@@ -943,7 +1325,7 @@ impl Server {
             },
             ClientMsg::CloseChat { id } => {
                 let chat = {
-                    let mut st = self.state.lock().unwrap();
+                    let mut st = self.state.locked();
                     let chat = st.chats.remove(&id);
                     Self::update_idle(&mut st);
                     chat
@@ -995,8 +1377,7 @@ impl Server {
     fn list_with(&self, info: impl Fn(&Host) -> SessionInfo) -> Vec<SessionInfo> {
         let sessions: Vec<_> = self
             .state
-            .lock()
-            .unwrap()
+            .locked()
             .sessions
             .values()
             .map(|s| (s.host.clone(), s.agent.clone(), s.claude_session.clone(), s.service.clone()))
@@ -1061,7 +1442,7 @@ impl Server {
 
     /// The chats it runs, by id.
     fn chat_list(&self) -> Vec<ChatInfo> {
-        let chats: Vec<Arc<ChatHost>> = self.state.lock().unwrap().chats.values().cloned().collect();
+        let chats: Vec<Arc<ChatHost>> = self.state.locked().chats.values().cloned().collect();
         let mut list: Vec<ChatInfo> = chats
             .iter()
             .map(|c| ChatInfo {
@@ -1081,20 +1462,31 @@ impl Server {
     }
 
     fn chat(&self, id: u64) -> Option<Arc<ChatHost>> {
-        self.state.lock().unwrap().chats.get(&id).cloned()
+        self.state.locked().chats.get(&id).cloned()
     }
 
-    /// Posts a chat's notification while no UI is connected.
+    /// Posts a chat's notification while no UI is connected, and tells
+    /// those watching notices.
     fn chat_notify(self: &Arc<Self>) -> Notify {
         let server = Arc::downgrade(self);
-        Arc::new(move |title: &str, body: &str| {
-            if let Some(s) = server.upgrade()
-                && s.notifications
-                && s.state.lock().unwrap().clients == 0
-            {
+        Arc::new(move |id: u64, title: &str, body: &str, attended: bool| {
+            let Some(s) = server.upgrade() else { return };
+            s.tell_notice(id, title, body);
+            if !attended && s.notifications && s.state.locked().clients == 0 {
                 crate::notify::post(title, body);
             }
         })
+    }
+
+    /// Tell the connections watching notices that `id` calls for one.
+    fn tell_notice(&self, id: u64, title: &str, body: &str) {
+        let watching: Vec<Arc<Conn>> = {
+            let st = self.state.locked();
+            st.uis.iter().chain(st.observers.iter()).filter_map(Weak::upgrade).filter(|c| c.notices.load(Ordering::Acquire)).collect()
+        };
+        for c in watching {
+            c.send(ServerMsg::Notice { id, title: title.to_owned(), body: body.to_owned() });
+        }
     }
 
     fn spawn_chat(self: &Arc<Self>, conn: &Arc<Conn>, req: u64, mut spec: ChatSpec) {
@@ -1117,7 +1509,7 @@ impl Server {
             Ok(chat) => {
                 log::info!("chat {id}: started pid {}", chat.pid);
                 {
-                    let mut st = self.state.lock().unwrap();
+                    let mut st = self.state.locked();
                     st.chats.insert(id, chat.clone());
                     Self::update_idle(&mut st);
                 }
@@ -1140,7 +1532,7 @@ impl Server {
     }
 
     fn host(&self, id: u64) -> Option<Arc<Host>> {
-        self.state.lock().unwrap().sessions.get(&id).map(|s| s.host.clone())
+        self.state.locked().sessions.get(&id).map(|s| s.host.clone())
     }
 
     fn spawn(self: &Arc<Self>, conn: &Arc<Conn>, req: u64, cfg: SpawnConfig, hook: bool, seed: Option<Vec<u8>>, agent: Option<String>) {
@@ -1176,7 +1568,7 @@ impl Server {
     /// succeeds this connection is closed and the client asks the new
     /// daemon. False when the connection is gone.
     fn wait_handoff(&self, conn: &Arc<Conn>) -> bool {
-        while self.state.lock().unwrap().handing_off {
+        while self.state.locked().handing_off {
             if conn.dead.load(Ordering::Acquire) {
                 return false;
             }
@@ -1300,7 +1692,7 @@ impl Server {
             host.set_agent(agent.as_str());
         }
         {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.locked();
             st.sessions.insert(
                 id,
                 Session {
@@ -1337,7 +1729,7 @@ impl Server {
     /// at that size.
     fn attach_host(self: &Arc<Self>, conn: &Arc<Conn>, req: u64, id: u64, size: Option<TermSize>) {
         let (host, token, previous, hooks, size) = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.locked();
             let Some(s) = st.sessions.get_mut(&id) else { return conn.send(ServerMsg::NotFound { req, id }) };
             let previous = s.owner.replace(Arc::downgrade(conn)).and_then(|w| w.upgrade()).filter(|p| !Arc::ptr_eq(p, conn));
             if let Some(p) = &previous {
@@ -1405,7 +1797,7 @@ impl Server {
     /// Let `conn` watch session `id` beside its owner.
     fn view(self: &Arc<Self>, conn: &Arc<Conn>, req: u64, id: u64) {
         let host = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.locked();
             let Some(s) = st.sessions.get_mut(&id) else { return conn.send(ServerMsg::NotFound { req, id }) };
             if !s.viewers.iter().any(|v| v.as_ptr() == Arc::as_ptr(conn)) {
                 s.viewers.push(Arc::downgrade(conn));
@@ -1433,7 +1825,7 @@ impl Server {
 
     /// Tell `conn`, after `Attached`, who has session `id`.
     fn tell_control(&self, conn: &Arc<Conn>, id: u64) {
-        let by = self.state.lock().unwrap().sessions.get(&id).map(|s| s.controller(Arc::as_ptr(conn)));
+        let by = self.state.locked().sessions.get(&id).map(|s| s.controller(Arc::as_ptr(conn)));
         if let Some(by) = by {
             conn.send(ServerMsg::Control { id, by });
         }
@@ -1441,7 +1833,7 @@ impl Server {
 
     fn close(&self, id: u64) {
         let s = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.locked();
             let s = st.sessions.remove(&id);
             Self::update_idle(&mut st);
             s
@@ -1467,15 +1859,16 @@ impl Server {
     /// `request` (a JSON object) as the UI gets it: its `by`, the session
     /// that asks, is the one whose program the process at the other end of
     /// `conn` runs under, whatever the request says of itself (an agent's
-    /// own `TERN_SESSION_ID` could be any session's). `null` when it runs
-    /// in none.
+    /// own `TERN_SESSION_ID` could be any session's): a terminal's session,
+    /// or a chat. `null` when it runs in none.
     fn stamp_caller(&self, conn: &Conn, request: String) -> String {
         let Ok(serde_json::Value::Object(mut obj)) = serde_json::from_str::<serde_json::Value>(&request) else { return request };
         let line = paths::peer_pid(&conn.stream).map(tern_term::procs::ancestors).unwrap_or_default();
         let by = {
-            let st = self.state.lock().unwrap();
-            let live: HashMap<u32, u64> =
-                st.sessions.iter().filter(|(_, s)| s.host.exited().is_none()).map(|(id, s)| (s.host.pid(), *id)).collect();
+            let st = self.state.locked();
+            let terminals = st.sessions.iter().filter(|(_, s)| s.host.exited().is_none()).map(|(id, s)| (s.host.pid(), *id));
+            let chats = st.chats.iter().filter(|(_, c)| c.exited().is_none()).map(|(id, c)| (c.pid, *id));
+            let live: HashMap<u32, u64> = terminals.chain(chats).collect();
             line.iter().find_map(|pid| live.get(pid).copied())
         };
         obj.insert("by".into(), by.map_or(serde_json::Value::Null, serde_json::Value::from));
@@ -1487,14 +1880,14 @@ impl Server {
         if ev.event == opencode_fold::EVENT {
             return self.on_opencode_event(&ev);
         }
-        let chat = self.state.lock().unwrap().chats.values().find(|c| c.token.as_deref() == Some(ev.token.as_str())).cloned();
+        let chat = self.state.locked().chats.values().find(|c| c.token.as_deref() == Some(ev.token.as_str())).cloned();
         if let Some(chat) = chat {
             return chat.on_hook(&ev);
         }
         self.read_context(&ev);
         let body = serde_json::to_vec(&ev.raw).unwrap_or_default();
         let (host, reply) = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.locked();
             let s = st.sessions.values_mut().find(|s| s.token.as_deref() == Some(ev.token.as_str()))?;
             if let Some(id) = &ev.session_id {
                 s.claude_session = Some(id.clone());
@@ -1537,7 +1930,7 @@ impl Server {
     /// in as hooks would, and the answer is what the plugin is to do.
     fn on_opencode_event(&self, ev: &HookEvent) -> Option<serde_json::Value> {
         let hooks = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.locked();
             let s = st.sessions.values_mut().find(|s| s.token.as_deref() == Some(ev.token.as_str()))?;
             s.fold.as_mut()?.on_event(&ev.raw)
         };
@@ -1550,7 +1943,7 @@ impl Server {
             }
         }
         let (session, reply) = answer?;
-        let mut st = self.state.lock().unwrap();
+        let mut st = self.state.locked();
         let s = st.sessions.values_mut().find(|s| s.token.as_deref() == Some(ev.token.as_str()))?;
         s.fold.as_mut()?.answer(&session, &reply)
     }
@@ -1561,14 +1954,8 @@ impl Server {
         if ev.event == tern_bridge::statusline::EVENT {
             return;
         }
-        let agent = self
-            .state
-            .lock()
-            .unwrap()
-            .sessions
-            .values()
-            .find(|s| s.token.as_deref() == Some(ev.token.as_str()))
-            .and_then(|s| s.agent.clone());
+        let agent =
+            self.state.locked().sessions.values().find(|s| s.token.as_deref() == Some(ev.token.as_str())).and_then(|s| s.agent.clone());
         let path = ev.raw.get("transcript_path").and_then(serde_json::Value::as_str).map(Path::new);
         let (Some(agent), Some(path), Some(session)) = (agent, path, &ev.session_id) else { return };
         let Some(reading) = tern_chat::sessions::context_reading(agent.as_str(), path) else { return };
@@ -1581,8 +1968,13 @@ impl Server {
     /// Whether session `id` notifies the user: no UI is attached (it would)
     /// and its tab didn't mute it.
     fn unattended(&self, id: u64) -> bool {
-        let st = self.state.lock().unwrap();
+        let st = self.state.locked();
         self.notifications && st.clients == 0 && !st.sessions.get(&id).is_some_and(|s| s.muted)
+    }
+
+    /// Its tab muted its notifications.
+    fn muted(&self, id: u64) -> bool {
+        self.state.locked().sessions.get(&id).is_some_and(|s| s.muted)
     }
 
     /// The agent session `id` runs, and its task (from its title; see
@@ -1593,7 +1985,7 @@ impl Server {
         // Only agent sessions are asked: one Tern can't name is a Claude tab
         // (spawned with a hook token) between its programs.
         let registry = tern_agent::registry();
-        let own = self.state.lock().unwrap().sessions.get(&id).and_then(|s| s.agent.clone());
+        let own = self.state.locked().sessions.get(&id).and_then(|s| s.agent.clone());
         let own = own.and_then(|a| registry.get(a.as_str()));
         let agent = own
             .or_else(|| registry.detect(&programs))
@@ -1632,6 +2024,7 @@ impl Drop for Handoff<'_> {
         if self.rebind {
             match bind_over(&self.server.sock) {
                 Ok(listener) => {
+                    self.server.note_socket();
                     if let Err(e) = self.server.accept_on(listener) {
                         log::error!("can't accept again: {e}");
                     }
@@ -1639,7 +2032,7 @@ impl Drop for Handoff<'_> {
                 Err(e) => log::error!("can't listen again on {}: {e}", self.server.sock.display()),
             }
         }
-        let mut st = self.server.state.lock().unwrap();
+        let mut st = self.server.state.locked();
         st.exiting = false;
         st.handing_off = false;
         Server::update_idle(&mut st);
@@ -1654,7 +2047,7 @@ impl Server {
     /// failure nothing changed.
     fn hand_off(self: &Arc<Self>, exe: &Path) -> io::Result<()> {
         let sessions: Vec<_> = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.locked();
             if st.exiting || st.handing_off {
                 return Err(io::Error::other("the daemon is exiting"));
             }
@@ -1672,7 +2065,7 @@ impl Server {
             v.sort_by_key(|s| s.0);
             v
         };
-        let chats: Vec<Arc<ChatHost>> = self.state.lock().unwrap().chats.values().cloned().collect();
+        let chats: Vec<Arc<ChatHost>> = self.state.locked().chats.values().cloned().collect();
         log::info!("handing {} sessions and {} chats to a new daemon from {}", sessions.len(), chats.len(), exe.display());
         let mut handoff = Handoff { server: self, kill: None, paused: Vec::new(), parked: Vec::new(), rebind: false };
         let (stream, kill) = match &self.successor {
@@ -1682,7 +2075,7 @@ impl Server {
         handoff.kill = Some(kill);
         stream.set_read_timeout(Some(HANDOFF_TIMEOUT))?;
         stream.set_write_timeout(Some(HANDOFF_TIMEOUT))?;
-        let lock_fd = self.lock.lock().unwrap().as_ref().map(AsRawFd::as_raw_fd).ok_or_else(|| io::Error::other("no lock"))?;
+        let lock_fd = self.lock.locked().as_ref().map(AsRawFd::as_raw_fd).ok_or_else(|| io::Error::other("no lock"))?;
         let mut fds = vec![lock_fd];
         if let Some(h) = &self.hooks {
             fds.push(h.listener().as_raw_fd());
@@ -1784,7 +2177,7 @@ impl Server {
         log::info!("handoff committed");
         self.stopped.store(true, Ordering::Release);
         let conns: Vec<_> = {
-            let mut st = self.state.lock().unwrap();
+            let mut st = self.state.locked();
             // Its hosts aren't driven here any more.
             st.sessions.clear();
             st.chats.clear();
@@ -1795,8 +2188,8 @@ impl Server {
             c.close();
         }
         // The new daemon holds the lock too (the same open file).
-        self.lock.lock().unwrap().take();
-        if let Some(end) = self.end.lock().unwrap().take() {
+        self.lock.locked().take();
+        if let Some(end) = self.end.locked().take() {
             let _ = end.send(End::HandedOff);
         }
         Ok(())
@@ -1868,6 +2261,7 @@ pub fn adopt(dir: &Path, opts: ServeOpts, stream: UnixStream) -> io::Result<()> 
 fn adopt_sessions(dir: &Path, opts: &ServeOpts, stream: &UnixStream) -> io::Result<(Arc<Server>, UnixListener)> {
     paths::ensure_private_dir(dir)?;
     paths::build_id();
+    crate::agent_probe::keep_in(dir);
     stream.set_read_timeout(Some(HANDOFF_TIMEOUT))?;
     let mut reader = FrameReader::new(stream.try_clone()?, proto::MAX_SERVER_FRAME);
     let bad = |what: &str| io::Error::new(io::ErrorKind::InvalidData, what.to_owned());
@@ -1910,7 +2304,7 @@ fn adopt_sessions(dir: &Path, opts: &ServeOpts, stream: &UnixStream) -> io::Resu
     let server = Server::new(opts, dir, run_dir, lock, hooks);
     let mut drivers = Vec::new();
     {
-        let mut st = server.state.lock().unwrap();
+        let mut st = server.state.locked();
         for (s, fd) in handed {
             let snapshot = proto::unpack_snapshot(&s.snapshot)?;
             let observer: Arc<dyn Observer> = server.clone();
@@ -1957,9 +2351,9 @@ fn adopt_sessions(dir: &Path, opts: &ServeOpts, stream: &UnixStream) -> io::Resu
         let handed = crate::chat::Handed { meta, token: c.token, title: c.title, lines: c.lines, stderr: c.stderr, exited: c.exited, io };
         let (chat, parked) = ChatHost::adopt(c.id, c.pid, c.started, handed, server.chat_notify());
         chat_readers.extend(parked.map(|p| (chat.clone(), p)));
-        server.state.lock().unwrap().chats.insert(c.id, chat);
+        server.state.locked().chats.insert(c.id, chat);
     }
-    Server::update_idle(&mut server.state.lock().unwrap());
+    Server::update_idle(&mut server.state.locked());
     proto::write_frame(&mut &stream.try_clone()?, &HandoffMsg::Restored)?;
     match reader.read::<HandoffMsg>() {
         Ok(Some(HandoffMsg::Commit)) => {},
@@ -1982,32 +2376,39 @@ fn adopt_sessions(dir: &Path, opts: &ServeOpts, stream: &UnixStream) -> io::Resu
 
 impl Observer for Server {
     fn status(&self, id: u64, _old: ActivityStatus, new: ActivityStatus) {
-        if !self.unattended(id) {
+        if self.muted(id) {
             return;
         }
         let (agent, task) = self.agent_name(id);
         if let Some((title, body)) = tern_term::status::status_notification(new, &agent, task.as_deref()) {
-            crate::notify::post(&title, &body);
+            self.tell_notice(id, &title, &body);
+            if self.unattended(id) {
+                crate::notify::post(&title, &body);
+            }
         }
     }
 
     fn notify(&self, id: u64, title: Option<String>, body: String) {
+        if self.muted(id) {
+            return;
+        }
+        let title = title.filter(|t| !t.is_empty()).unwrap_or_else(|| {
+            let (agent, task) = self.agent_name(id);
+            task.unwrap_or(agent)
+        });
+        self.tell_notice(id, &title, &body);
         if self.unattended(id) {
-            let title = title.filter(|t| !t.is_empty()).unwrap_or_else(|| {
-                let (agent, task) = self.agent_name(id);
-                task.unwrap_or(agent)
-            });
             crate::notify::post(&title, &body);
         }
     }
 
     fn exited(&self, id: u64, code: Option<i32>) {
         log::info!("session {id}: exited ({code:?})");
-        Self::update_idle(&mut self.state.lock().unwrap());
+        Self::update_idle(&mut self.state.locked());
     }
 
     fn agent_status(&self, id: u64, status: &AgentStatus) {
-        let owner = self.state.lock().unwrap().sessions.get(&id).and_then(|s| s.owner.as_ref().and_then(Weak::upgrade));
+        let owner = self.state.locked().sessions.get(&id).and_then(|s| s.owner.as_ref().and_then(Weak::upgrade));
         if let Some(conn) = owner {
             conn.send(ServerMsg::AgentStatus { id, status: Box::new(status.clone()) });
         }
@@ -2040,6 +2441,8 @@ pub(crate) struct Conn {
     dead: AtomicBool,
     /// A `watch` thread serves it.
     watching: AtomicBool,
+    /// It sent `WatchNotices`.
+    notices: AtomicBool,
     stream: UnixStream,
 }
 
@@ -2057,9 +2460,13 @@ impl Conn {
             lagging: Mutex::new(HashSet::new()),
             dead: AtomicBool::new(false),
             watching: AtomicBool::new(false),
+            notices: AtomicBool::new(false),
             stream: stream.try_clone()?,
         });
         let weak = Arc::downgrade(&conn);
+        // A client that takes nothing for this long is gone (a hung UI, an
+        // observer stuck): dropped, rather than kept with its queue.
+        stream.set_write_timeout(Some(WRITE_STALL))?;
         std::thread::Builder::new().name("client writer".into()).spawn(move || writer(stream, rx, queued, per_session, weak))?;
         Ok(conn)
     }
@@ -2076,7 +2483,7 @@ impl Conn {
             log::warn!("client fell behind; dropping it");
             return self.close();
         }
-        if let Some(tx) = &*self.tx.lock().unwrap() {
+        if let Some(tx) = &*self.tx.locked() {
             let _ = tx.send(out);
         }
     }
@@ -2090,7 +2497,7 @@ impl Conn {
 
     /// Queue session `id`'s output, or drop it while the session lags.
     fn send_output(&self, id: u64, msg: ServerMsg) {
-        if self.lagging.lock().unwrap().contains(&id) {
+        if self.lagging.locked().contains(&id) {
             return;
         }
         let frame = match proto::encode(&msg) {
@@ -2098,12 +2505,12 @@ impl Conn {
             Err(e) => return log::error!("encode: {e}"),
         };
         {
-            let mut per = self.per_session.lock().unwrap();
+            let mut per = self.per_session.locked();
             let queued = per.entry(id).or_default();
             if *queued + frame.len() > self.max_queued_session {
                 drop(per);
                 log::warn!("session {id} fell behind; detaching it");
-                self.lagging.lock().unwrap().insert(id);
+                self.lagging.locked().insert(id);
                 return self.send(ServerMsg::Detached { id });
             }
             *queued += frame.len();
@@ -2113,12 +2520,12 @@ impl Conn {
 
     /// Session `id` attaches again (from a snapshot): send its output again.
     fn caught_up(&self, id: u64) {
-        self.lagging.lock().unwrap().remove(&id);
+        self.lagging.locked().remove(&id);
     }
 
     fn close(&self) {
         self.dead.store(true, Ordering::Release);
-        self.tx.lock().unwrap().take();
+        self.tx.locked().take();
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
 }
@@ -2130,6 +2537,10 @@ impl ChatSink for Conn {
 
     fn chat_exited(&self, id: u64, exit: &ChatExit) {
         self.send(ServerMsg::ChatExited { id, exit: exit.clone() });
+    }
+
+    fn chat_work(&self, id: u64, cwd: Option<&Path>, paths: &[PathBuf]) {
+        self.send(ServerMsg::ChatWork { id, cwd: cwd.map(Path::to_owned), paths: paths.to_vec() });
     }
 }
 
@@ -2180,7 +2591,7 @@ fn writer(
                     }
                     queued.fetch_sub(frame.len(), Ordering::AcqRel);
                     if let Some(id) = id {
-                        let mut per = per_session.lock().unwrap();
+                        let mut per = per_session.locked();
                         if let Some(n) = per.get_mut(&id) {
                             *n -= frame.len();
                             if *n == 0 {
@@ -2227,6 +2638,17 @@ fn writer(
 #[cfg(test)]
 mod tests {
     use super::{shell_quote, untyped};
+
+    #[test]
+    #[cfg(unix)]
+    fn the_open_files_limit_is_raised_within_the_hard_one() {
+        use super::{FD_LIMIT, fd_limit_target};
+        assert_eq!(fd_limit_target(256, libc::RLIM_INFINITY), Some(FD_LIMIT));
+        assert_eq!(fd_limit_target(256, 1024), Some(1024));
+        assert_eq!(fd_limit_target(1024, 1024), None);
+        // Never lowered.
+        assert_eq!(fd_limit_target(65536, libc::RLIM_INFINITY), None);
+    }
 
     #[test]
     fn focus_reports_are_not_typing() {

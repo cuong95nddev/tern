@@ -2,15 +2,18 @@
 //! the fs watcher, with git status and "edited by <agent>" badges. Files and
 //! folders are created, renamed, moved, copied and trashed the way VS Code's
 //! explorer does it: inline name editing, a context menu, multi-selection,
-//! drag and drop and the same keys.
+//! drag and drop and the same keys. Its search field leaves only the files
+//! and folders whose name matches, in their places in the tree.
 
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{self, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{ActiveTheme, Sizable, WindowExt};
@@ -27,6 +30,10 @@ use crate::template::{self, Framed, on_event};
 const CONTEXT: &str = "FileTree";
 /// The element a row is drawn as ([`style`]).
 const ROW: &str = "explorer.row";
+/// The most files a search looks at.
+const MAX_FILES: usize = 200_000;
+/// How long files come and go before a search lists them again.
+const RELIST_AFTER: Duration = Duration::from_millis(300);
 
 actions!(
     file_tree,
@@ -51,6 +58,7 @@ actions!(
         OpenEntry,
         OpenEntryPinned,
         Cancel,
+        Search,
     ]
 );
 
@@ -77,6 +85,7 @@ pub fn bind_keys(cx: &mut App) {
         bind("cmd-down", OpenEntryPinned, ctx),
         // The name field lets escape through when it has nothing to undo.
         bind("escape", Cancel, Some(CONTEXT)),
+        bind("cmd-f", Search, Some(CONTEXT)),
     ]);
 }
 
@@ -141,6 +150,16 @@ pub struct FileTreeView {
     cursor: Option<PathBuf>,
     edit: Option<Edit>,
     clip: Option<Clip>,
+    search: Entity<InputState>,
+    /// What the rows were last filtered by.
+    searched: String,
+    /// While something is searched: every file under the root, relative to it.
+    files: Option<Arc<Vec<PathBuf>>>,
+    /// Files came or went since `files` was listed.
+    stale: bool,
+    _list: Option<Task<()>>,
+    _filter: Option<Task<()>>,
+    _search: Subscription,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
     _watcher: Option<FsWatcher>,
@@ -157,7 +176,13 @@ impl Focusable for FileTreeView {
 
 impl FileTreeView {
     /// One that never reads or watches its folder (the floating workspace's).
-    pub fn inert(root: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub fn inert(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search files"));
+        let search_sub = cx.subscribe_in(&search, window, |this, _, ev: &InputEvent, _, cx| match ev {
+            InputEvent::Change => this.search_changed(cx),
+            InputEvent::PressEnter { .. } => this.open_first_hit(cx),
+            _ => {},
+        });
         Self {
             tree: FileTree::unloaded(root),
             git: HashMap::new(),
@@ -166,6 +191,13 @@ impl FileTreeView {
             cursor: None,
             edit: None,
             clip: None,
+            search,
+            searched: String::new(),
+            files: None,
+            stale: false,
+            _list: None,
+            _filter: None,
+            _search: search_sub,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             _watcher: None,
@@ -173,7 +205,7 @@ impl FileTreeView {
         }
     }
 
-    pub fn new(root: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (tx, rx) = flume::unbounded::<ChangeBatch>();
         let watcher = FsWatcher::new(&root, Duration::from_millis(40), move |b| {
             let _ = tx.send(b);
@@ -192,6 +224,7 @@ impl FileTreeView {
                 let ok = this.update(cx, |view, cx| {
                     let applied = view.tree.apply_changes(batch.paths.iter().map(PathBuf::as_path));
                     view.applied(applied, cx);
+                    view.files_changed(&batch, cx);
                     cx.emit(FileTreeEvent::Changed(batch));
                 });
                 if ok.is_err() {
@@ -200,7 +233,7 @@ impl FileTreeView {
             }
         });
 
-        let mut this = Self { _watcher: watcher, _tasks: vec![pump], ..Self::inert(root.clone(), cx) };
+        let mut this = Self { _watcher: watcher, _tasks: vec![pump], ..Self::inert(root.clone(), window, cx) };
         this.load(vec![root], |_, _| {}, cx);
         this
     }
@@ -282,8 +315,12 @@ impl FileTreeView {
         cx.notify();
     }
 
-    pub fn reveal(&mut self, path: &Path, cx: &mut Context<Self>) {
+    /// Select and show `path`, ending a search that leaves it out.
+    pub fn reveal(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         let path = path.to_path_buf();
+        if self.tree.is_filtered() && self.tree.row_of(&path).is_none() {
+            self.clear_search(window, cx);
+        }
         self.load(
             self.tree.unread_above(&path),
             move |this, cx| {
@@ -308,6 +345,147 @@ impl FileTreeView {
             },
             cx,
         );
+    }
+
+    // ----- search -----
+
+    fn search_changed(&mut self, cx: &mut Context<Self>) {
+        if self.search.read(cx).value().trim().is_empty() {
+            let was = self.tree.is_filtered();
+            (self.files, self.stale, self._list, self._filter) = (None, false, None, None);
+            self.searched.clear();
+            self.tree.set_filter(None);
+            // What was picked among the hits stays in view.
+            if let Some(path) = self.cursor.clone().filter(|_| was) {
+                self.show(path, cx);
+            }
+            cx.notify();
+        } else if self.files.is_some() {
+            self.filter(cx);
+        } else if self._list.is_none() {
+            self.list_files(Duration::ZERO, cx);
+        }
+    }
+
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        self.search_changed(cx);
+    }
+
+    /// List the files to search, `after` a while, then filter by what is
+    /// typed by then.
+    fn list_files(&mut self, after: Duration, cx: &mut Context<Self>) {
+        let root = self.root().to_path_buf();
+        self._list = Some(cx.spawn(async move |this, cx| {
+            if !after.is_zero() {
+                cx.background_executor().timer(after).await;
+            }
+            if this.update(cx, |this, _| this.stale = false).is_err() {
+                return;
+            }
+            let files = cx.background_spawn(async move { tern_fs::search::files(&root, MAX_FILES, &AtomicBool::new(false)) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.files = Some(Arc::new(files));
+                this._list = None;
+                this.filter(cx);
+                // Changed while being listed: the list may have missed it.
+                if this.stale {
+                    this.list_files(RELIST_AFTER, cx);
+                }
+            });
+        }));
+    }
+
+    /// Filter the rows by what is typed, off the main thread; a filter still
+    /// running is dropped.
+    fn filter(&mut self, cx: &mut Context<Self>) {
+        let Some(files) = self.files.clone() else { return };
+        let (root, query) = (self.root().to_path_buf(), self.search.read(cx).value().trim().to_string());
+        self._filter = Some(cx.spawn(async move |this, cx| {
+            let (filter, query) = cx.background_spawn(async move { (tern_fs::tree::filter(&root, &files, &query), query) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.tree.set_filter(Some(filter));
+                if this.searched != query {
+                    this.searched = query;
+                    this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Changes on disk: list the files again if some came or went.
+    fn files_changed(&mut self, batch: &ChangeBatch, cx: &mut Context<Self>) {
+        let Some(files) = self.files.as_ref().filter(|_| !self.stale) else {
+            // A first list being read may miss them.
+            self.stale |= self._list.is_some();
+            return;
+        };
+        let root = self.root();
+        let moved = |p: &PathBuf| p.strip_prefix(root).is_ok_and(|rel| p.exists() != listed(files, rel));
+        if batch.rescan || batch.paths.iter().any(moved) {
+            self.stale = true;
+            if self._list.is_none() {
+                self.list_files(RELIST_AFTER, cx);
+            }
+        }
+    }
+
+    /// The first file found (a folder, if only folders are).
+    fn first_hit(&self) -> Option<usize> {
+        let rows = self.tree.rows();
+        (self.tree.is_filtered() && !rows.is_empty()).then(|| rows.iter().position(|r| !r.entry.is_dir).unwrap_or(0))
+    }
+
+    fn open_first_hit(&mut self, cx: &mut Context<Self>) {
+        if let Some(ix) = self.first_hit() {
+            self.select_ix(ix, cx);
+            self.open_cursor(true, cx);
+        }
+    }
+
+    fn on_search(&mut self, _: &Search, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.set_selected_range(0..s.value().len(), cx);
+        });
+    }
+
+    fn render_search(&self, cx: &mut Context<Self>) -> AnyElement {
+        let scope =
+            template::Scope::new("explorer.search").slot("field", Input::new(&self.search).appearance(false).small().cleanable(true));
+        template::render(
+            "explorer.search",
+            scope,
+            &mut |name, _, f| match (name, f) {
+                ("search_box", Framed::Box(d)) => d
+                    .id("explorer-search")
+                    // Not the start of a panel drag.
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.search.update(cx, |s, cx| s.focus(window, cx));
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .capture_action(cx.listener(|this, _: &input::Escape, window, cx| {
+                        if !this.search.read(cx).value().is_empty() {
+                            this.clear_search(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(cx.listener(|this, _: &input::MoveDown, window, cx| {
+                        if let Some(ix) = this.first_hit() {
+                            window.focus(&this.focus, cx);
+                            this.select_ix(ix, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .into_any_element(),
+                (_, f) => f.into_any_element(),
+            },
+            cx,
+        )
     }
 
     fn root(&self) -> &Path {
@@ -461,6 +639,11 @@ impl FileTreeView {
 
     fn new_entry(&mut self, dir: bool, window: &mut Window, cx: &mut Context<Self>) {
         let parent = self.target_dir();
+        if self.tree.is_filtered() {
+            self.clear_search(window, cx);
+            // The field needs the folder's row now.
+            self.tree.reveal(&parent);
+        }
         // The field sits under the folder's row while its entries are read.
         self.expand(parent.clone(), cx);
         self.start_edit(EditKind::New { parent, dir }, "", window, cx);
@@ -527,7 +710,7 @@ impl FileTreeView {
                         EditKind::Rename(from) => self.moved(&from, &to, cx),
                         EditKind::New { dir, .. } => {
                             self.show_new(&to, cx);
-                            self.reveal(&to, cx);
+                            self.reveal(&to, window, cx);
                             if !dir {
                                 cx.emit(FileTreeEvent::OpenFile { path: to, pin: true });
                             }
@@ -582,9 +765,16 @@ impl FileTreeView {
         if self.edit.is_some() {
             return self.cancel_edit(window, cx);
         }
+        // Escape in the search field with nothing typed: back to the rows.
+        if self.search.focus_handle(cx).is_focused(window) {
+            return window.focus(&self.focus, cx);
+        }
         if self.clip.take().is_some() || self.selected.len() > 1 {
             self.selected.retain(|p| Some(p) == self.cursor.as_ref());
             return cx.notify();
+        }
+        if self.tree.is_filtered() {
+            return self.clear_search(window, cx);
         }
         cx.propagate();
     }
@@ -752,7 +942,7 @@ impl FileTreeView {
     fn on_live_server(&mut self, _: &OpenLiveServer, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.html_target() else { return };
         match tern_web::live::url_for(self.root(), &path) {
-            Ok(url) => cx.open_url(&url),
+            Ok(url) => crate::browser::open(&url, false, window, cx),
             Err(e) => window.push_notification(format!("Could not start Live Server for '{}': {e}", self.rel(&path)), cx),
         }
     }
@@ -848,7 +1038,8 @@ impl FileTreeView {
         let rel = |p: &PathBuf| self.rel(p);
         let edit = self.edit.as_ref().map(|e| format!("{:?}={:?}", e.kind, e.input.read(cx).value()));
         format!(
-            "rows={rows:?} selected={:?} cursor={:?} edit={edit:?} clip={:?}",
+            "rows={rows:?} search={:?} selected={:?} cursor={:?} edit={edit:?} clip={:?}",
+            self.search.read(cx).value(),
             self.selected.iter().map(rel).collect::<Vec<_>>(),
             self.cursor.as_ref().map(rel),
             self.clip.as_ref().map(|c| (c.cut, c.paths.iter().map(rel).collect::<Vec<_>>())),
@@ -876,7 +1067,7 @@ impl FileTreeView {
     }
 
     fn render_rows(&mut self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let focused = self.focus.contains_focused(window, cx);
+        let focused = self.focus.contains_focused(window, cx) && !self.search.focus_handle(cx).is_focused(window);
         range
             .filter_map(|ix| match self.real_ix(ix) {
                 Some(real) => self.render_row(ix, real, focused, cx),
@@ -991,12 +1182,19 @@ impl Render for FileTreeView {
         let root_name = self.tree.root().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let me = cx.entity().downgrade();
         let root = self.root().to_path_buf();
+        let tabbed = crate::dock::is_tabbed("explorer", cx);
+        let (header_search, row_search) = match self.render_search(cx) {
+            s if tabbed => (Some(s), None),
+            s => (None, Some(s)),
+        };
         let header = crate::dock::panel_header(
             "explorer",
             "explorer.header",
             root_name,
             None,
-            template::Scope::new("explorer.header.buttons").var("hide_key", crate::platform::shortcut("⌘B")),
+            template::Scope::new("explorer.header.buttons")
+                .var("hide_key", crate::platform::shortcut("⌘B"))
+                .slot_opt("search", header_search),
             &mut |name, _, f| {
                 let Framed::Button(b) = f else { return f.into_any_element() };
                 let b = match name {
@@ -1048,7 +1246,12 @@ impl Render for FileTreeView {
             .child(Scrollbar::new(&self.scroll).id("file-tree-scrollbar"))
             .map(|d| style::el("explorer.list", cx).apply(d))
             .context_menu(move |menu, window, cx| Self::context_menu(menu, &me, window, cx));
-        let scope = template::Scope::new("explorer").slot("header", header).slot("list", list);
+        let scope = template::Scope::new("explorer")
+            .var("tabbed", tabbed)
+            .var("no_match", self.tree.is_filtered() && self.tree.rows().is_empty())
+            .slot("header", header)
+            .slot_opt("search", row_search)
+            .slot("list", list);
         let focus = &self.focus;
         template::render(
             "explorer",
@@ -1077,12 +1280,18 @@ impl Render for FileTreeView {
                     .on_action(cx.listener(Self::on_open))
                     .on_action(cx.listener(Self::on_open_pinned))
                     .on_action(cx.listener(Self::on_cancel))
+                    .on_action(cx.listener(Self::on_search))
                     .into_any_element(),
                 (_, f) => f.into_any_element(),
             },
             cx,
         )
     }
+}
+
+/// Whether `files` (sorted) has `path`, or a file under it.
+fn listed(files: &[PathBuf], path: &Path) -> bool {
+    files.get(files.partition_point(|f| f.as_path() < path)).is_some_and(|f| f.starts_with(path))
 }
 
 /// `scope` saying whether an agent edited the row's file: `agent_edited`,
@@ -1101,6 +1310,21 @@ fn edited_by(agent: Option<&AgentId>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn listed_finds_files_and_the_folders_above_them() {
+        let files = ["a-b/x", "a/b/c.rs", "a/d.rs", "z"].map(PathBuf::from);
+        let mut sorted = files.to_vec();
+        sorted.sort();
+        for p in ["a", "a/b", "a/b/c.rs", "a-b", "z"] {
+            assert!(super::listed(&sorted, Path::new(p)), "{p}");
+        }
+        for p in ["a/c", "a/b/c", "b", "zz"] {
+            assert!(!super::listed(&sorted, Path::new(p)), "{p}");
+        }
+    }
+
     #[test]
     fn an_agent_edit_is_told_under_its_old_name_too() {
         let scope = super::agent_edited(crate::template::Scope::new("t"), true);

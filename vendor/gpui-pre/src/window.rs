@@ -4679,6 +4679,27 @@ impl Window {
         }
     }
 
+    /// Clears `bounds` to transparent, over everything painted before it:
+    /// a native view lying beneath the window's surface shows there, under
+    /// whatever paints after. Only in a window whose surface is transparent
+    /// (`WindowBackgroundAppearance::Transparent`). Tern patch.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_hole(&mut self, bounds: Bounds<Pixels>) {
+        self.invalidator.debug_assert_paint();
+        let quad = Quad {
+            order: 0,
+            bounds: self.snap_bounds(bounds),
+            content_mask: self.snapped_content_mask(),
+            background: Hsla::transparent_black().into(),
+            border_color: Hsla::transparent_black(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+            border_style: BorderStyle::default(),
+        };
+        self.next_frame.scene.insert_primitive(crate::Primitive::Hole(quad));
+    }
+
     /// Paint one or more quads into the scene for the next frame at the current stacking context.
     /// Quads are colored rectangular regions with an optional background, border, and corner radius.
     /// see [`fill`], [`outline`], and [`quad`] to construct this type.

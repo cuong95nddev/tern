@@ -513,6 +513,21 @@ impl Ticker {
     }
 }
 
+/// How far apart agent tabs that start together start, as herdr's do:
+/// a dozen `claude --resume` at once (every agent tab after a reboot) fight
+/// over the CPU and the network.
+const AGENT_START_GAP: Duration = Duration::from_millis(100);
+
+/// How long the agent tab starting now waits for those before it.
+fn agent_start_turn() -> Duration {
+    static NEXT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+    let now = Instant::now();
+    let mut next = NEXT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let at = next.filter(|t| *t > now).unwrap_or(now);
+    *next = Some(at + AGENT_START_GAP);
+    at - now
+}
+
 impl TerminalView {
     /// A terminal that attaches to background session `attach` when it still
     /// runs, else starts `spawn_cfg` (with a hook token when `hook`).
@@ -596,9 +611,12 @@ impl TerminalView {
             _connect: None,
             _watch: Task::ready(()),
         };
+        // An agent tab that starts afresh (resuming its conversation after a
+        // reboot, say) waits its turn behind the others.
+        let turn = if this.hook && this.attach.is_none() { agent_start_turn() } else { Duration::ZERO };
         this._watch = cx.spawn(async move |this, cx| {
             // A tab that isn't shown never lays out: start it anyway.
-            cx.background_executor().timer(Duration::from_millis(150)).await;
+            cx.background_executor().timer(Duration::from_millis(150) + turn).await;
             let _ = this.update(cx, |view, cx| view.start_once(cx));
         });
         Ticker::add(cx.entity().downgrade(), cx);
@@ -1025,6 +1043,9 @@ impl TerminalView {
             // Ended by a restart on purpose: wait for the connection to go,
             // then start again on the new daemon (`ServerLost`).
             TermEvent::Exit(_) if crate::restart::ended_by_restart(self.started, cx) => {},
+            // The system is going down: the tab stays as it was, to start
+            // again (an agent resuming) after the restart.
+            TermEvent::Exit(_) if crate::power::going_down() => {},
             TermEvent::Exit(code) => {
                 self.exited = Some(code);
                 self.hook_status = None;
@@ -1160,7 +1181,8 @@ impl TerminalView {
         use tern_term::agent_status::TurnState;
         self.reports_status = true;
         // The first after attaching tells what is, not what happened.
-        if self.hook_status.is_none() {
+        let first = self.hook_status.is_none();
+        if first {
             self.announced_turn = st.turn_completed_at;
         }
         if st.held_open()
@@ -1177,11 +1199,31 @@ impl TerminalView {
             TurnState::Done if st.session_boundary => ActivityStatus::None,
             TurnState::Done => ActivityStatus::Done,
         };
+        // Its daemon no longer says done of a turn ended before we attached:
+        // the user saw it (`Host::seen`).
+        let status = if first && status == ActivityStatus::Done && self.status == ActivityStatus::None {
+            self.seen_done = true;
+            ActivityStatus::None
+        } else {
+            status
+        };
         self.done_told = status == ActivityStatus::Done && st.turn_completed_at.is_some() && st.turn_completed_at == self.announced_turn;
+        // When its turn began or ended, as its hooks timed it: the clock
+        // keeps that across a reattach (a Tern restart) and a seen done.
+        let began = st.main_agent.as_ref().filter(|m| m.since > 0).map(|m| (m.state, m.since));
         self.hook_status = Some(st);
         // Done stays until its tab is seen.
         if !(status == ActivityStatus::None && self.status == ActivityStatus::Done) {
             self.set_status(status, cx);
+        }
+        if let Some((state, ms)) = began
+            && let Some(at) = crate::agents::instant_of_epoch_ms(ms)
+            && matches!(
+                (self.status, state),
+                (ActivityStatus::Working, TurnState::Working) | (ActivityStatus::Done | ActivityStatus::None, TurnState::Done)
+            )
+        {
+            self.status_since = at;
         }
         cx.notify();
     }
@@ -1417,6 +1459,18 @@ impl TerminalView {
         }
         find.input.update(cx, |i, cx| i.focus(window, cx));
         cx.notify();
+    }
+
+    /// Open find on `text`, if the terminal still holds it.
+    pub fn find_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find(&Find, window, cx);
+        self.search(|q| q.text = text.to_owned(), cx);
+        match &self.find {
+            Some(f) if f.matches.current_match().is_some() => {
+                f.input.clone().update(cx, |i, cx| i.set_value(text.to_owned(), window, cx));
+            },
+            _ => self.close_find(window, cx),
+        }
     }
 
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1672,7 +1726,16 @@ impl TerminalView {
             && ev.modifiers.secondary()
             && let Some(link) = self.link_at(ev.position, true)
         {
-            self.open_link(link.target, cx);
+            // With shift: a path shows in the system's file manager instead,
+            // even one a tab could open.
+            match link.target {
+                Target::Path { path, .. } if ev.modifiers.shift => {
+                    self.hover_link = None;
+                    cx.reveal_path(&path);
+                    cx.notify();
+                },
+                target => self.open_link(target, ev.modifiers.shift, window, cx),
+            }
             return;
         }
         let button = match ev.button {
@@ -1963,10 +2026,12 @@ impl TerminalView {
         Some(HoverLink { start, end, target })
     }
 
-    fn open_link(&mut self, target: Target, cx: &mut Context<Self>) {
+    /// Opens the link clicked: a web link in a browser tab (the system's
+    /// browser with `system`, Shift held), a path in a tab.
+    fn open_link(&mut self, target: Target, system: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.hover_link = None;
         match target {
-            Target::Url(url) => cx.open_url(&url),
+            Target::Url(url) => crate::browser::open(&url, system, window, cx),
             Target::Path { path, line, col } => cx.emit(TerminalEvent::OpenPath { path, line, col }),
         }
         cx.notify();

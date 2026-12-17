@@ -34,6 +34,7 @@ use serde_json::{Value, json};
 use tern_agent::AgentId;
 use tern_bridge::HookEvent;
 
+use crate::chat_view::ChatView;
 use crate::main_window;
 use crate::prompt_input::{Step, plan, run, wait_ready};
 use crate::terminal_view::{ActivityStatus, TerminalView};
@@ -320,6 +321,27 @@ impl Track {
             (None, false) => Asking::Unknown,
         });
         Report { id, agent, title, folder, state, reply, screen, asks }
+    }
+}
+
+/// Chat tab `id` as a report tells it. Nothing gives a chat tasks: it is
+/// the user's, and only told of.
+pub fn chat_report(id: u64, folder: PathBuf, chat: &ChatView) -> Report {
+    let state = match chat.status() {
+        ActivityStatus::Working => State::Working,
+        ActivityStatus::Blocked => State::Blocked,
+        _ if chat.is_draft() => State::Idle,
+        _ => State::Done,
+    };
+    Report {
+        id,
+        agent: Some(chat.agent()),
+        title: chat.title().to_owned(),
+        folder,
+        reply: if state == State::Done { chat.last_reply() } else { None },
+        screen: None,
+        asks: (state == State::Blocked).then_some(Asking::Unknown),
+        state,
     }
 }
 
@@ -745,6 +767,13 @@ fn tell_givers(cx: &mut App) {
     let tern = tern_bridge::statusline::quote(&exe.to_string_lossy());
     for (ws, report, by) in news {
         let Some(news) = report.news() else { continue };
+        if let Some(chat) = all.iter().find_map(|(_, w)| w.read(cx).chat_view(by, cx)) {
+            let line = wake_line(&report, &tern);
+            if chat.update(cx, |c, cx| c.tell(line, cx)) {
+                ws.update(cx, |ws, cx| ws.update_task(report.id, |t| t.told(news), cx));
+            }
+            continue;
+        }
         let giver = all.iter().find_map(|(_, w)| w.read(cx).session_view(by, cx));
         let Some(giver) = giver.filter(|g| g.read(cx).agent().is_some()) else {
             ws.update(cx, |ws, cx| ws.update_task(report.id, |t| t.told(news), cx));

@@ -1,7 +1,8 @@
 //! The floating workspace: one workspace for the whole app, at no folder of
-//! its own (`floating.cwd`, home by default), shown over a window's content
-//! with ⌘⌥A. One window shows it at a time; it moves to the window it is
-//! toggled in.
+//! its own (`floating.cwd`, home by default). It heads the agents panel
+//! (its + opens a tab in it); picked there, it shows in place of the folder
+//! workspace's panes. One window shows it at a time; it moves to the window
+//! it is picked in.
 //!
 //! Its views live in one window (its host) whether it is shown or not, so
 //! its terminals' events always have a window to arrive through: it moves
@@ -13,16 +14,9 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::*;
 
 use crate::AppServices;
-use crate::platform::bind;
 use crate::settings::FloatingConfig;
 use crate::window_state::SavedWorkspace;
 use crate::workspace::{Workspace, WorkspaceEvent};
-
-actions!(floating, [ToggleFloating]);
-
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([bind("cmd-alt-a", ToggleFloating, None)]);
-}
 
 #[derive(Default)]
 struct Floating {
@@ -38,6 +32,7 @@ struct Floating {
 
 impl Global for Floating {}
 
+#[cfg(debug_assertions)]
 /// What toggling does in a window.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Toggle {
@@ -49,6 +44,7 @@ pub enum Toggle {
     Move,
 }
 
+#[cfg(debug_assertions)]
 fn toggle_kind_ids(shown: Option<u64>, here: u64) -> Toggle {
     match shown {
         None => Toggle::Show,
@@ -64,11 +60,6 @@ fn state(cx: &App) -> Option<&Floating> {
 /// Keep the saved session's floating workspace, to make when a window opens.
 pub fn restore(saved: Option<SavedWorkspace>, cx: &mut App) {
     cx.default_global::<Floating>().saved = saved;
-}
-
-/// The saved session has a floating workspace not made yet.
-pub fn pending(cx: &App) -> bool {
-    state(cx).is_some_and(|f| f.ws.is_none() && f.saved.is_some())
 }
 
 /// The floating workspace, once made.
@@ -122,9 +113,14 @@ pub fn ensure(window: &mut Window, cx: &mut App) -> Entity<Workspace> {
                 crate::caffeine::settle(cx);
                 cx.defer(crate::main_window::save_session);
             },
+            // Its chats don't offer it (`ChatView::set_movable`).
+            WorkspaceEvent::Draft { .. } => {},
         }),
         // The agents panels list its agents.
-        cx.observe(&ws, |_, cx| crate::main_window::refresh_agents(cx)),
+        cx.observe(&ws, |ws, cx| {
+            ws.update(cx, |w, cx| w.rank_new(cx));
+            crate::main_window::refresh_agents(cx)
+        }),
         // No window's closing saves its scratches: quitting does.
         cx.on_app_quit(|cx| {
             if let Some(ws) = workspace(cx) {
@@ -155,6 +151,7 @@ pub fn house(window: &mut Window, cx: &mut App) {
     cx.global_mut::<Floating>().host = Some(window.window_handle());
 }
 
+#[cfg(debug_assertions)]
 /// Toggle it in `window`: show it here, hide it, or move it here.
 pub fn toggle(window: &mut Window, cx: &mut App) {
     let shown = state(cx).and_then(|f| f.shown_in).map(|h| h.window_id().as_u64());
@@ -194,6 +191,10 @@ pub fn hide(cx: &mut App) {
         return;
     }
     if let Some(was) = cx.global_mut::<Floating>().shown_in.take() {
+        // Its browser tabs' pages are native views, which stay until hidden.
+        if let Some(ws) = workspace(cx) {
+            ws.update(cx, |w, cx| w.hide_pages(cx));
+        }
         refresh(was, cx);
     }
 }

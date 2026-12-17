@@ -8,8 +8,9 @@ use std::path::PathBuf;
 
 use gpui_kit::*;
 
+use crate::settings::{AgentsConfig, ChatWidth};
 use crate::theme_picker::{OpenSettings, SelectTheme};
-use crate::{OpenFolder, Quit, ToggleMenuBarIcon, agent_monitor, main_window, restart, terminal_view, update, window_state, workspace};
+use crate::{OpenFolder, Quit, ToggleMenuBarIcon, main_window, restart, terminal_view, update, window_state, workspace};
 
 /// Open a folder from File ▸ Open Recent.
 #[derive(Clone, PartialEq, Action)]
@@ -18,9 +19,15 @@ pub struct OpenRecent(pub PathBuf);
 
 actions!(tern, [ClearRecent]);
 
+/// Set how wide chats are, from View ▸ Chat Width.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = tern, no_json)]
+pub struct SetChatWidth(pub ChatWidth);
+
 /// Handle the Open Recent items.
 pub fn init(cx: &mut App) {
     cx.on_action(|a: &OpenRecent, cx| main_window::open_folder(a.0.clone(), cx));
+    cx.on_action(|a: &SetChatWidth, cx| a.0.save(cx));
     cx.on_action(|_: &ClearRecent, cx| {
         window_state::clear_recent();
         install(cx);
@@ -30,14 +37,25 @@ pub fn init(cx: &mut App) {
 }
 
 pub fn install(cx: &mut App) {
-    cx.set_menus(menus());
+    let width = cx.try_global::<AgentsConfig>().map(|a| a.chat_width).unwrap_or_default();
+    cx.set_menus(menus(width));
 }
 
-fn menus() -> Vec<Menu> {
+/// View ▸ Chat Width: each width, the one in effect checked.
+fn chat_width(current: ChatWidth) -> MenuItem {
+    let items: Vec<MenuItem> =
+        ChatWidth::ALL.into_iter().map(|w| MenuItem::action(w.label(), SetChatWidth(w)).checked(w == current)).collect();
+    MenuItem::submenu(Menu::new("Chat Width").items(items))
+}
+
+fn menus(width: ChatWidth) -> Vec<Menu> {
     let registry = tern_agent::registry();
     let claude = registry.get(tern_agent::CLAUDE).map_or("Claude", |d| d.short_name.as_str());
-    let mut file =
-        vec![MenuItem::action("New Tab", workspace::NewDefaultTab), MenuItem::action(format!("New {claude} Tab"), workspace::NewClaudeTab)];
+    let mut file = vec![
+        MenuItem::action("New Thread", main_window::NewThread),
+        MenuItem::action("New Tab", workspace::NewDefaultTab),
+        MenuItem::action(format!("New {claude} Tab"), workspace::NewClaudeTab),
+    ];
     if registry.has(tern_agent::CLAUDE, tern_agent::Capability::Chat) {
         file.push(MenuItem::action(format!("New {claude} Chat"), workspace::NewClaudeChat));
     }
@@ -74,21 +92,22 @@ fn menus() -> Vec<Menu> {
         MenuItem::action("Go to File…", workspace::GoToFile),
         MenuItem::action("Search in Files", workspace::SearchInFiles),
         MenuItem::separator(),
-        MenuItem::action("Floating Workspace", crate::floating::ToggleFloating),
-        MenuItem::separator(),
         MenuItem::action("Explorer", workspace::ToggleExplorer),
         MenuItem::action("Changes", workspace::ToggleChanges),
         MenuItem::action("Git Log", workspace::OpenGitLog),
         MenuItem::action("Scratches", workspace::ToggleScratches),
         MenuItem::action("System", workspace::ToggleSystem),
         MenuItem::action("Usage", workspace::ToggleUsage),
+        MenuItem::action("Workspace Status", workspace::ToggleWorkspaceStatus),
         MenuItem::action("Agents", workspace::ToggleAgents),
+        MenuItem::action("Right Panel", workspace::ToggleRightPanel),
+        MenuItem::action("Thread Details", workspace::ToggleDetails),
         MenuItem::action("Edit Layout", workspace::ToggleEditLayout),
         MenuItem::action("New Panel", workspace::NewPanel),
         MenuItem::action("Reset Layout", workspace::ResetLayout),
         MenuItem::action("Focus Terminal", workspace::FocusTerminal),
-        MenuItem::action("Agent Monitor", agent_monitor::ToggleAgentMonitor),
         MenuItem::action("Word Wrap", crate::viewer::ToggleWordWrap),
+        chat_width(width),
         MenuItem::action("Go to Implementation(s)", crate::viewer::GoToImplementation),
         MenuItem::action("Go to Super Method", crate::viewer::GoToSuper),
         MenuItem::separator(),

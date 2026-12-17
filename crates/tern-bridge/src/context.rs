@@ -133,6 +133,17 @@ impl Guard {
         }
     }
 
+    /// The agent's turn is over and it idles: what to send it when only now
+    /// its window is known to be past the limit. A headless agent names the
+    /// window's size as its first turn ends, after that turn's `Stop`.
+    pub fn idle(&mut self, policy: Policy) -> Action {
+        if !matches!(self.phase, Phase::Under | Phase::Warned) || !self.over(policy) {
+            return Action::None;
+        }
+        self.phase = Phase::Asked;
+        Action::Prompt(self.handoff_request(policy))
+    }
+
     /// The user goes on from `handoff` (its path, when known) in a fresh
     /// conversation: what to send the terminal.
     pub fn resume_from(&mut self, handoff: Option<String>) -> Action {
@@ -251,6 +262,8 @@ pub struct Reading {
 pub struct Meter {
     /// The last message's input, in tokens.
     used: Option<u64>,
+    /// The conversation's first message's: how full it was born.
+    first: Option<u64>,
     model: Option<String>,
     size: Option<u64>,
 }
@@ -264,6 +277,7 @@ impl Meter {
                 let used = tokens("input_tokens") + tokens("cache_creation_input_tokens") + tokens("cache_read_input_tokens");
                 if used > 0 {
                     self.used = Some(used);
+                    self.first.get_or_insert(used);
                     self.model = line.pointer("/message/model").and_then(Value::as_str).map(str::to_owned);
                 }
             },
@@ -273,14 +287,25 @@ impl Meter {
                 let named = self.model.as_ref().and_then(|m| models.get(m)).and_then(window);
                 self.size = named.or_else(|| models.values().filter_map(window).max()).or(self.size);
             },
-            Some("conversation_reset") => self.used = None,
-            Some("system") if line.get("subtype").and_then(Value::as_str) == Some("compact_boundary") => self.used = None,
+            Some("conversation_reset") => (self.used, self.first) = (None, None),
+            Some("system") if line.get("subtype").and_then(Value::as_str) == Some("compact_boundary") => {
+                (self.used, self.first) = (None, None);
+            },
             _ => {},
         }
     }
 
     pub fn reading(&self) -> Option<Reading> {
-        let (used, size) = (self.used?, self.size?);
+        self.of(self.used?)
+    }
+
+    /// How full it was at the conversation's first message.
+    pub fn first_reading(&self) -> Option<Reading> {
+        self.of(self.first?)
+    }
+
+    fn of(&self, used: u64) -> Option<Reading> {
+        let size = self.size?;
         Some(Reading { percent: (used as f64 * 100. / size as f64).clamp(0., 100.) as f32, size })
     }
 }
@@ -376,6 +401,28 @@ mod tests {
 
     fn result(windows: Value) -> Value {
         json!({"type": "result", "modelUsage": windows})
+    }
+
+    /// A chat's first turn runs past the limit before its size is known.
+    #[test]
+    fn a_turn_found_over_the_limit_as_it_ends_hands_off() {
+        let policy = Policy { limit: 45, auto_switch: true };
+        let ev = |raw: Value| HookEvent::parse(String::new(), raw.to_string().as_bytes()).unwrap();
+        let mut g = Guard::default();
+        g.on_event(&ev(json!({"hook_event_name": "SessionStart", "source": "startup"})), policy);
+        assert_eq!(g.on_event(&ev(json!({"hook_event_name": "Stop"})), policy), (None, Action::None), "not known yet");
+        g.reading(4., policy);
+        g.reading(52., policy);
+        assert!(matches!(g.idle(policy), Action::Prompt(p) if p.contains("write a handoff")));
+        assert_eq!(g.idle(policy), Action::None, "asked once");
+        let done = json!({"hook_event_name": "Stop", "last_assistant_message": "Handoff: h.md"});
+        assert_eq!(g.on_event(&ev(done), policy).1, Action::Clear);
+        // Born past the limit, a fresh one would be as full.
+        let mut g = Guard::default();
+        g.on_event(&ev(json!({"hook_event_name": "SessionStart", "source": "startup"})), policy);
+        g.reading(50., policy);
+        g.reading(60., policy);
+        assert_eq!(g.idle(policy), Action::None);
     }
 
     #[test]

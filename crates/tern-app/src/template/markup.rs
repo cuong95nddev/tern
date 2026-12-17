@@ -1,4 +1,4 @@
-//! Templates in HTML and CSS: reads the files a theme or `settings.json` names
+//! Templates in HTML and CSS: reads the files a theme names
 //! (`html`, `css`) into the same JSON-shaped templates `templates` holds, so
 //! the one compiler in `mod.rs` checks everything. What the markup says that
 //! the template engine has no place for is a problem with its file, line and
@@ -65,6 +65,7 @@ const CSS_NAMES: &[(&str, &str)] = &[
     ("background", "background-color"),
     ("text", "color"),
     ("italic", "font-style"),
+    ("line_through", "text-decoration"),
     ("line_clamp", "-webkit-line-clamp"),
     ("shadow", "box-shadow"),
     ("background_image", "background-image"),
@@ -105,6 +106,7 @@ const SAME_NAMES: &[&str] = &[
     "line_height",
     "opacity",
     "text_transform",
+    "border_style",
 ];
 
 /// The style property a CSS property sets.
@@ -225,6 +227,11 @@ fn value(key: &str, kind: Kind, toks: &[Tok]) -> Result<Json, String> {
             "italic" | "oblique" => Ok(1.into()),
             "normal" => Ok(0.into()),
             _ => Err("font-style is normal or italic".into()),
+        },
+        (Kind::Num, [Tok::Ident(i)]) if key == "line_through" => match i.as_str() {
+            "line-through" => Ok(1.into()),
+            "none" => Ok(0.into()),
+            _ => Err("text-decoration is none or line-through".into()),
         },
         (Kind::Num, [Tok::Dim(..)]) => Err("a number without a unit is expected".into()),
         (Kind::Text, [Tok::Ident(i)]) if key == "background_image_fit" => Ok(match i.as_str() {
@@ -819,12 +826,13 @@ impl Compiler<'_> {
             "variant" if tag == "button" => set("variant", text.into()),
             "size" if tag == "button" => set("size", text.into()),
             "tooltip" if by_tag(&["button", "switch", "menu-item"]) => set("tooltip", text.into()),
+            "hint" if tag == "button" => set("hint", text.into()),
             "action" if by_tag(&["button", "menu-item"]) => set("action", text.into()),
             "menu" if tag == "button" => set("menu", text.into()),
             "label" if by_tag(&["button", "menu-item"]) => set("label", text.into()),
             "selected" | "disabled" | "loading" if by_tag(&["button", "switch", "menu-item"]) => set(a.name.as_str(), flag(&a.value)),
             "data-when" | "data-frame" | "data-element" | "data-part" | "data-kind" | "data-dock" | "data-strip" | "data-group"
-            | "data-empty" | "data-split" => set(&a.name["data-".len()..], text.into()),
+            | "data-empty" | "data-split" | "data-shimmer" => set(&a.name["data-".len()..], text.into()),
             "data-layout" => {
                 if text == "fit" {
                     set("layout", "fit".into());
@@ -837,7 +845,7 @@ impl Compiler<'_> {
             },
             "data-size" | "data-min" | "data-max" | "data-part-size" => set(&a.name["data-".len()..].replace('-', "_"), scalar(&text)),
             "data-fixed" | "data-drag" | "data-float" | "data-window" | "data-attach" => set(&a.name["data-".len()..], flag(&a.value)),
-            "data-handle" | "data-overlay" | "data-border-under" | "data-grouped" => match flag(&a.value) {
+            "data-handle" | "data-overlay" | "data-border-under" | "data-grouped" | "data-tabbed" | "data-widget" => match flag(&a.value) {
                 Json::Bool(b) => set(&a.name["data-".len()..].replace('-', "_"), b.into()),
                 _ => self.say(a.pos, format!("{} is on (no value) or true or false", a.name)),
             },
@@ -1377,8 +1385,8 @@ mod tests {
         let t = one(
             r##"<div data-dock="main" data-accepts="panel agents" data-zones="edges stack" data-strip="left" data-split="row" data-empty="keep"
                     data-size="300" data-min="2rem" data-max="400" data-fixed data-handle data-group="g" data-part="explorer" data-kind="panel"
-                    data-drag="false" data-float="locked" data-attach data-window data-overlay data-border-under data-grouped
-                    data-part-size="20" data-on-click="pop 0.3s" data-layout="fit"></div>"##,
+                    data-drag="false" data-float="locked" data-attach data-window data-overlay data-border-under data-grouped data-tabbed
+                    data-part-size="20" data-on-click="pop 0.3s" data-layout="fit" data-shimmer="busy"></div>"##,
             "",
         );
         assert_eq!(
@@ -1386,8 +1394,8 @@ mod tests {
             json(
                 r##"{"dock": "main", "accepts": ["panel", "agents"], "zones": ["edges", "stack"], "strip": "left", "split": "row", "empty": "keep",
                     "size": 300, "min": "2rem", "max": 400, "fixed": true, "handle": true, "group": "g", "part": "explorer", "kind": "panel",
-                    "drag": false, "float": "locked", "attach": true, "window": true, "overlay": true, "border_under": true, "grouped": true,
-                    "part_size": 20, "on": {"click": "pop 0.3s"}, "layout": "fit"}"##
+                    "drag": false, "float": "locked", "attach": true, "window": true, "overlay": true, "border_under": true, "grouped": true, "tabbed": true,
+                    "part_size": 20, "on": {"click": "pop 0.3s"}, "layout": "fit", "shimmer": "busy"}"##
             )
         );
     }

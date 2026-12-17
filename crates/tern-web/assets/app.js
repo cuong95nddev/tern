@@ -1,7 +1,8 @@
-// Tern in a browser: the list of Tern's terminals, and one of them in
-// xterm.js. The server sends the session's bytes as they come; this page
-// only draws them and sends back what is typed. See bridge.rs for the
-// messages.
+// Tern in a browser: the list of Tern's agents, one of them in xterm.js
+// (a terminal) or drawn as a chat (a chat tab, see chat.js). The server
+// sends a session's bytes as they come; this page only draws them and sends
+// back what is typed. See bridge.rs for the messages. Installed (from the
+// home screen) it opens as an app and gets notifications (sw.js).
 "use strict";
 
 const $ = (id) => document.getElementById(id);
@@ -41,6 +42,12 @@ let theme = null;
 // (an update replaced the server) has a newer page.
 let build = null;
 let sessions = [];
+// The chat tabs Tern runs, listed with the terminals' agents.
+let chats = [];
+// The agent to open once the lists say whether it is a terminal or a chat
+// (a link with `?s=`, a notification).
+let openWhenListed = null;
+let openTimer = null;
 // The session shown, and the one asked for whose snapshot hasn't come yet
 // (output before it belongs to the session left).
 let current = null;
@@ -67,7 +74,12 @@ async function start() {
   // A pairing link: trade its code for this device's cookie (it works once).
   const r = m && (await fetch("/pair", { method: "POST", body: m[1] }).catch(() => null));
   // A device paired already gets in whatever the link says.
-  const s = await fetch("/session").then((r) => r.json()).catch(() => false);
+  const s = await fetch("/session").then((r) => r.json()).catch(() => null);
+  // Tern can't be reached (the app opened offline): try again.
+  if (s === null) {
+    showMessage("Can't reach Tern: is the computer awake, and on Tailscale?");
+    return setTimeout(start, 3000);
+  }
   if (!s && m && (!r || !r.ok)) {
     const why = r && r.status === 429 ? "Too many wrong pairing links: wait a few minutes." : "This pairing link was used already or has expired.";
     return signOut(`${why} ${PAIR_HINT}`);
@@ -75,6 +87,7 @@ async function start() {
   if (!s) return signOut(old ? `Links like this one don't work any more: devices now pair once. ${PAIR_HINT}` : `This device isn't paired with Tern. ${PAIR_HINT}`);
   // Ids are strings: they don't fit a JavaScript number.
   connect(new URLSearchParams(location.search).get("s"));
+  setUpPush();
 }
 
 function signOut(text) {
@@ -89,8 +102,8 @@ function connect(view) {
   socket.onopen = () => {
     retry = 0;
     $("conn").className = "dot up";
-    const id = view ?? current;
-    if (id != null) openSession(id);
+    const id = view ?? current ?? ChatUI.id;
+    if (id != null) openWhenKnown(id);
   };
   socket.onmessage = (e) => (typeof e.data === "string" ? onText(JSON.parse(e.data)) : onBytes(e.data));
   socket.onclose = async () => {
@@ -131,9 +144,15 @@ function onText(m) {
       break;
     case "sessions":
       sessions = m.list;
-      noteStatuses();
-      renderList();
-      renderTabs();
+      listed();
+      break;
+    case "chats":
+      chats = m.list.map((c) => ({ ...c, chat: true }));
+      listed();
+      break;
+    case "chat":
+    case "chat-entries":
+      ChatUI.onMessage(m);
       renderHeading();
       break;
     case "view":
@@ -164,8 +183,9 @@ function onText(m) {
       setBanner(m.code == null ? "The program ended." : `The program ended (exit code ${m.code}).`);
       break;
     case "gone":
-      if (m.id === current || m.id === pending) {
+      if (m.id === current || m.id === pending || m.id === ChatUI.id) {
         current = pending = null;
+        ChatUI.leave();
         showList();
         history.replaceState(null, "", location.pathname);
       }
@@ -198,7 +218,48 @@ function onBytes(data) {
 // listed.
 
 function agents() {
-  return sessions.filter(isAgent);
+  return sessions.filter(isAgent).concat(chats);
+}
+
+// The agent shown: a terminal's session, or a chat.
+function selected() {
+  return pending ?? current ?? ChatUI.id;
+}
+
+// The lists changed.
+function listed() {
+  noteStatuses();
+  renderList();
+  renderTabs();
+  renderHeading();
+  badge();
+  const id = openWhenListed;
+  if (id == null) return;
+  if (chats.some((c) => c.id === id) || sessions.some((s) => s.id === id)) {
+    openWhenListed = null;
+    clearTimeout(openTimer);
+    openSession(id);
+  }
+}
+
+// Open `id` once the lists say what it is; a terminal if they never do
+// (the server says it's gone).
+function openWhenKnown(id) {
+  openWhenListed = id;
+  clearTimeout(openTimer);
+  openTimer = setTimeout(() => {
+    if (openWhenListed === id) {
+      openWhenListed = null;
+      openSession(id);
+    }
+  }, 2500);
+  listed();
+}
+
+// The app's badge: the agents that wait for you.
+function badge() {
+  const waiting = agents().filter((s) => s.status === "Blocked" && !s.exited).length;
+  if (navigator.setAppBadge) (waiting ? navigator.setAppBadge(waiting) : navigator.clearAppBadge()).catch(() => {});
 }
 
 // The agent a session was started for (older daemons tell only Claude).
@@ -300,7 +361,7 @@ function agoLabel(ms) {
 function noteStatuses() {
   const now = Date.now();
   const seen = new Set();
-  for (const s of sessions) {
+  for (const s of sessions.concat(chats)) {
     seen.add(s.id);
     const key = s.exited ? "exited" : s.status;
     const was = since.get(s.id);
@@ -377,7 +438,7 @@ function renderList() {
     for (const s of list) {
       const li = document.createElement("li");
       const look = statusLook(s);
-      li.className = `tab ${s.exited ? "exited" : ""} ${look.state} ${s.id === (pending ?? current) ? "on" : ""}`;
+      li.className = `tab ${s.exited ? "exited" : ""} ${look.state} ${s.id === selected() ? "on" : ""}`;
       li.title = look.text;
       li.append(logo(s));
       const title = document.createElement("span");
@@ -406,14 +467,14 @@ setInterval(() => {
 }, 1000);
 
 function renderHeading() {
-  const s = sessions.find((x) => x.id === (pending ?? current));
-  if ($("term-view").hidden || !s) {
+  const s = agents().find((x) => x.id === selected()) || sessions.find((x) => x.id === selected());
+  if (($("term-view").hidden && $("chat-view").hidden) || !s) {
     $("title").textContent = "Tern";
     const n = agents().length;
     $("subtitle").textContent = `${n} agent${n === 1 ? "" : "s"}`;
     return;
   }
-  $("title").textContent = label(s);
+  $("title").textContent = (s.chat && ChatUI.state.title) || label(s);
   const status = s.exited ? "Ended" : STATUS[s.status];
   $("subtitle").textContent = [status, s.cwd].filter(Boolean).join(" · ");
 }
@@ -421,9 +482,9 @@ function renderHeading() {
 // The agents of the shown session's folder, as Tern's tab bar (wide screens).
 function renderTabs() {
   const nav = $("tabs");
-  const id = pending ?? current;
+  const id = selected();
   const s = sessions.find((x) => x.id === id);
-  nav.hidden = !wideScreen.matches || !s;
+  nav.hidden = !wideScreen.matches || !s || $("term-view").hidden;
   if (nav.hidden) return;
   const list = agents().filter((x) => (x.cwd || "") === (s.cwd || ""));
   if (!list.includes(s)) list.push(s);
@@ -454,9 +515,10 @@ function show(which) {
   const wide = wideScreen.matches;
   document.body.classList.toggle("wide", wide);
   // Wide: the list stays, and the terminal (or a note) beside it.
-  const shown = which === "message-view" || !wide ? [which] : ["list-view", which === "term-view" ? "term-view" : "pick-view"];
-  for (const id of ["list-view", "pick-view", "term-view", "message-view"]) $(id).hidden = !shown.includes(id);
-  $("back").hidden = wide || which !== "term-view";
+  const detail = which === "term-view" || which === "chat-view";
+  const shown = which === "message-view" || !wide ? [which] : ["list-view", detail ? which : "pick-view"];
+  for (const id of ["list-view", "pick-view", "term-view", "chat-view", "message-view"]) $(id).hidden = !shown.includes(id);
+  $("back").hidden = wide || !detail;
   $("zoom").hidden = which !== "term-view";
   renderHeading();
   renderList();
@@ -477,10 +539,21 @@ function showMessage(text) {
 }
 
 function openSession(id) {
+  if (chats.some((c) => c.id === id)) return openChat(id);
+  ChatUI.leave();
   pending = id;
   send({ t: "view", id });
   ensureTerm();
   show("term-view");
+  history.replaceState(null, "", `${location.pathname}?s=${id}`);
+}
+
+function openChat(id) {
+  current = pending = null;
+  asked = null;
+  if (ChatUI.id !== id || $("chat-view").hidden) ChatUI.open(id);
+  send({ t: "chat", id });
+  show("chat-view");
   history.replaceState(null, "", `${location.pathname}?s=${id}`);
 }
 
@@ -489,6 +562,7 @@ $("back").onclick = () => {
   // The session goes back to the desktop's size.
   send({ t: "leave" });
   current = pending = null;
+  ChatUI.leave();
   asked = null;
   showList();
 };
@@ -629,6 +703,7 @@ function setRole(role) {
   mayType = role !== "view";
   document.body.classList.toggle("view-only", !mayType);
   if (!mayType) fitted = false;
+  ChatUI.setRole(mayType);
   if (term) term.options.disableStdin = !mayType;
   if (current != null) setControl(controller);
 }
@@ -904,5 +979,102 @@ function setBanner(textValue) {
   $("banner").textContent = textValue || "";
 }
 
+// ---- Notifications ------------------------------------------------------------
+// Pushed by the server (push.rs) through the browser's push service, shown
+// by sw.js. A browser gets them only over HTTPS, and an iPhone only once
+// the page is on its home screen.
+
+const BELL = {
+  on: '<path d="M10.3 21a1.9 1.9 0 0 0 3.4 0"/><path d="M3.3 15.3A1 1 0 0 0 4 17h16a1 1 0 0 0 .7-1.7C19.4 14 18 12.5 18 8A6 6 0 0 0 6 8c0 4.5-1.4 6-2.7 7.3"/>',
+  off: '<path d="M10.3 21a1.9 1.9 0 0 0 3.4 0"/><path d="M17 17H4a1 1 0 0 1-.7-1.7C4.6 14 6 12.5 6 8a6 6 0 0 1 .3-1.8"/><path d="m2 2 20 20"/><path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5"/>',
+};
+let pushOn = false;
+
+function bytes(b64) {
+  const s = atob(b64.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (b64.length % 4)) % 4));
+  return Uint8Array.from(s, (c) => c.charCodeAt(0));
+}
+
+function bell(on) {
+  pushOn = on;
+  const b = $("notify");
+  b.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${on ? BELL.on : BELL.off}</svg>`;
+  b.classList.toggle("on", on);
+  b.title = on ? "Notifications are on" : "Turn on notifications";
+}
+
+function pushHint(text) {
+  $("push-hint").hidden = !text;
+  $("push-hint").textContent = text || "";
+}
+
+async function setUpPush() {
+  const standalone = matchMedia("(display-mode: standalone)").matches || navigator.standalone === true;
+  const iOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  if (!window.isSecureContext || !("serviceWorker" in navigator)) {
+    return pushHint("To install Tern as an app and get notifications, open it over HTTPS: turn on HTTPS certificates in Tailscale's admin console (DNS page), and Tern serves it on its own.");
+  }
+  let reg;
+  try {
+    reg = await navigator.serviceWorker.register("/sw.js", { scope: "/" });
+  } catch (e) {
+    return;
+  }
+  navigator.serviceWorker.addEventListener("message", (e) => {
+    if (e.data?.t !== "open") return;
+    const id = new URL(e.data.url, location.origin).searchParams.get("s");
+    if (id) openWhenKnown(id);
+  });
+  if (!("PushManager" in window) || !("Notification" in window)) {
+    return pushHint(iOS && !standalone ? "For notifications, add Tern to the Home Screen (Share ▸ Add to Home Screen) and open it from there." : "");
+  }
+  pushHint("");
+  $("notify").hidden = false;
+  const sub = await reg.pushManager.getSubscription();
+  // Known to the server too: a new server key, or a device paired again,
+  // needs a new one.
+  const known = sub && Notification.permission === "granted" && (await post("/push/check", sub).catch(() => false));
+  bell(!!known);
+  if (sub && !known && Notification.permission === "granted") subscribe(reg, sub);
+  $("notify").onclick = () => (pushOn ? unsubscribe(reg) : subscribe(reg));
+}
+
+async function post(path, body) {
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  if (!r.ok) throw new Error(`${path}: ${r.status}`);
+  return r.json();
+}
+
+async function subscribe(reg, old) {
+  try {
+    if ((await Notification.requestPermission()) !== "granted") {
+      return pushHint("Notifications are blocked for this site: allow them in the browser's settings.");
+    }
+    const { key } = await fetch("/push/key").then((r) => r.json());
+    if (old) await old.unsubscribe().catch(() => {});
+    const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: bytes(key) });
+    await post("/push/subscribe", sub);
+    pushHint("");
+    bell(true);
+  } catch (e) {
+    pushHint(`Notifications can't be turned on: ${e.message || e}`);
+    bell(false);
+  }
+}
+
+async function unsubscribe(reg) {
+  const sub = await reg.pushManager.getSubscription();
+  if (sub) {
+    await post("/push/unsubscribe", sub).catch(() => {});
+    await sub.unsubscribe().catch(() => {});
+  }
+  bell(false);
+}
+
+// Safari has no pull to refresh on a page that doesn't scroll, nor an app
+// from the home screen a reload button.
+$("reload").onclick = () => location.reload();
+
+ChatUI.init();
 show("list-view");
 start();

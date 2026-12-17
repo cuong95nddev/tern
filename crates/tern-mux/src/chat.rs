@@ -20,6 +20,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -39,11 +40,17 @@ use crate::proto::{ChatExit, ChatSpec};
 pub(crate) trait ChatSink: Send + Sync {
     fn chat_line(&self, id: u64, line: &str);
     fn chat_exited(&self, id: u64, exit: &ChatExit);
+    /// Its agent went to folder `cwd`, or wrote `paths`.
+    fn chat_work(&self, id: u64, cwd: Option<&Path>, paths: &[PathBuf]);
 }
 
-/// Posts a notification (title, body) when no UI is connected.
-pub(crate) type Notify = Arc<dyn Fn(&str, &str) + Send + Sync>;
+/// A chat calls for a notification (title, body): posted when no UI is
+/// connected, and told to those watching notices. `true` when a UI holds
+/// the chat.
+pub(crate) type Notify = Arc<dyn Fn(u64, &str, &str, bool) + Send + Sync>;
 
+/// How many written files are kept for a UI to come.
+const MAX_UNTOLD_PATHS: usize = 32;
 /// How much of stderr is kept.
 const STDERR_TAIL: usize = 4096;
 /// How long after a hook its guard's message goes in: Claude has its answer
@@ -64,6 +71,8 @@ struct Kept {
 struct State {
     lines: Vec<Kept>,
     owner: Option<Weak<dyn ChatSink>>,
+    /// Connections that watch it beside the owner (the web server's pages).
+    viewers: Vec<Weak<dyn ChatSink>>,
     exited: Option<ChatExit>,
     /// The first message the user sent: what a notification is titled.
     title: Option<String>,
@@ -81,6 +90,45 @@ struct State {
     hookless: bool,
     guard: Guard,
     policy: Policy,
+    work: Work,
+}
+
+/// Where the agent works, as its hooks say.
+#[derive(Default)]
+struct Work {
+    /// The folder its last hook named.
+    cwd: Option<PathBuf>,
+    /// `cwd` is news for a UI.
+    moved: bool,
+    /// The files it wrote that no UI was told of, the latest last.
+    paths: Vec<PathBuf>,
+}
+
+impl Work {
+    fn take_in(&mut self, ev: &HookEvent) {
+        if ev.cwd.is_some() && self.cwd != ev.cwd {
+            self.cwd = ev.cwd.clone();
+            self.moved = true;
+            // Written before it went there: older news.
+            self.paths.clear();
+        }
+        for p in &ev.paths {
+            self.paths.retain(|have| have != p);
+            self.paths.push(p.clone());
+        }
+        let over = self.paths.len().saturating_sub(MAX_UNTOLD_PATHS);
+        self.paths.drain(..over);
+    }
+
+    /// Tell `owner` what it wasn't told of.
+    fn tell(&mut self, id: u64, owner: &dyn ChatSink) {
+        let cwd = self.cwd.as_deref().filter(|_| self.moved);
+        if cwd.is_some() || !self.paths.is_empty() {
+            owner.chat_work(id, cwd, &self.paths);
+        }
+        self.moved = false;
+        self.paths.clear();
+    }
 }
 
 /// What the daemon does with a line, besides keeping it.
@@ -98,6 +146,8 @@ struct Followed {
     streamed: bool,
     /// What a notification is titled, as the first message says.
     title: Option<String>,
+    /// A turn ended by itself: the guard looks again.
+    done: bool,
     /// What the guard has to say now, for an agent with no hooks.
     tell: Option<Action>,
 }
@@ -206,6 +256,7 @@ impl State {
                     line.tell = self.stand_in(&serde_json::json!({ "hook_event_name": "Stop", "last_assistant_message": text }));
                 },
                 Said::LastText(_) => {},
+                Said::Done => line.done = true,
             }
         }
         line
@@ -394,6 +445,23 @@ impl ChatHost {
         let mut st = self.state.lock().unwrap();
         st.owner = Some(Arc::downgrade(owner));
         send(st.lines.iter().map(|k| k.text.clone()).collect(), st.exited.clone());
+        // Where it went while no UI looked.
+        st.work.tell(self.id, &**owner);
+    }
+
+    /// Watch it beside its owner: `send` gets what to replay, as for
+    /// [`Self::attach`]; the lines that come after go to `viewer` too.
+    pub fn view(&self, viewer: &Arc<dyn ChatSink>, send: impl FnOnce(Vec<String>, Option<ChatExit>)) {
+        let mut st = self.state.lock().unwrap();
+        let ptr = Arc::as_ptr(viewer) as *const ();
+        st.viewers.retain(|v| v.strong_count() > 0 && v.as_ptr() as *const () != ptr);
+        st.viewers.push(Arc::downgrade(viewer));
+        send(st.lines.iter().map(|k| k.text.clone()).collect(), st.exited.clone());
+    }
+
+    /// `viewer` stops watching.
+    pub fn unview(&self, viewer: *const ()) {
+        self.state.lock().unwrap().viewers.retain(|v| v.strong_count() > 0 && v.as_ptr() as *const () != viewer);
     }
 
     /// `owner` lets go, if it is the one attached.
@@ -434,7 +502,14 @@ impl ChatHost {
 
     /// Hook `ev` of its program came; the answer for Claude Code, if any.
     pub fn on_hook(self: &Arc<Self>, ev: &HookEvent) -> Option<Value> {
-        let (reply, action) = self.state.lock().unwrap().on_hook(ev);
+        let (reply, action) = {
+            let mut st = self.state.lock().unwrap();
+            st.work.take_in(ev);
+            if let Some(owner) = st.owner.as_ref().and_then(Weak::upgrade) {
+                st.work.tell(self.id, &*owner);
+            }
+            st.on_hook(ev)
+        };
         self.tell(action);
         reply
     }
@@ -482,6 +557,25 @@ impl ChatHost {
         });
     }
 
+    /// A turn ended: ask for the handoff its `Stop` couldn't (see
+    /// [`Guard::idle`]), unless another turn began meanwhile, as a queued
+    /// message's: that one's `Stop` asks.
+    fn look_again(self: &Arc<Self>) {
+        let host = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(AFTER_HOOK);
+            let action = {
+                let mut st = host.state.lock().unwrap();
+                if st.busy || st.exited.is_some() {
+                    return;
+                }
+                let policy = st.policy;
+                st.guard.idle(policy)
+            };
+            host.tell(action);
+        });
+    }
+
     /// Wait for the conversation to be another than `old`.
     fn wait_for_another_session(&self, old: &str) -> bool {
         let start = std::time::Instant::now();
@@ -499,18 +593,30 @@ impl ChatHost {
         if st.owner.as_ref().is_some_and(|o| o.as_ptr() as *const () == owner) {
             st.owner = None;
         }
+        st.viewers.retain(|v| v.strong_count() > 0 && v.as_ptr() as *const () != owner);
     }
 
     /// Write `line` to the program. One that answers a request is kept for
     /// replay (Claude doesn't always echo it), and so is one its follower
     /// says comes back from nowhere else.
     pub fn write(&self, line: &str) {
+        self.write_from(line, std::ptr::null());
+    }
+
+    /// [`Self::write`] for connection `from`: a line kept for replay (an
+    /// answer) goes to the others watching too, as their replay would show
+    /// it, so a request answered on one screen is answered on all.
+    pub fn write_from(&self, line: &str, from: *const ()) {
         if let Ok(v) = serde_json::from_str::<Value>(line) {
             let form = {
                 let mut st = self.state.lock().unwrap();
                 let followed = st.wrote(&v);
                 if followed.keep {
                     st.lines.push(Kept { text: line.to_owned(), stream: false });
+                    let others = st.owner.iter().chain(st.viewers.iter()).filter_map(Weak::upgrade);
+                    for other in others.filter(|o| Arc::as_ptr(o) as *const () != from) {
+                        other.chat_line(self.id, line);
+                    }
                 }
                 followed.form
             };
@@ -705,6 +811,9 @@ impl ChatHost {
         if let Some(action) = followed.tell.take() {
             self.tell(action);
         }
+        if followed.done {
+            self.look_again();
+        }
         let notice = {
             let mut st = self.state.lock().unwrap();
             if followed.ended {
@@ -714,22 +823,21 @@ impl ChatHost {
                 st.title = followed.title;
             }
             st.lines.push(Kept { stream: followed.streamed, text: line.clone() });
-            match st.owner.as_ref().and_then(Weak::upgrade) {
-                Some(owner) => {
-                    owner.chat_line(self.id, &line);
-                    None
-                },
-                None => {
-                    let name = self.meta.agent_name();
-                    let body = v.as_ref().zip(st.follower.0.as_ref()).and_then(|(v, f)| f.notice(v, &name));
-                    body.map(|body| (st.title.clone().unwrap_or(name), body))
-                },
+            let owner = st.owner.as_ref().and_then(Weak::upgrade);
+            if let Some(owner) = &owner {
+                owner.chat_line(self.id, &line);
             }
+            for viewer in st.viewers.iter().filter_map(Weak::upgrade) {
+                viewer.chat_line(self.id, &line);
+            }
+            let name = self.meta.agent_name();
+            let body = v.as_ref().zip(st.follower.0.as_ref()).and_then(|(v, f)| f.notice(v, &name));
+            body.map(|body| (st.title.clone().unwrap_or(name), body, owner.is_some()))
         };
-        if let Some((title, body)) = notice
+        if let Some((title, body, attended)) = notice
             && !self.muted.load(Ordering::Relaxed)
         {
-            (self.notify)(&title, &body);
+            (self.notify)(self.id, &title, &body, attended);
         }
     }
 
@@ -743,6 +851,9 @@ impl ChatHost {
         st.exited = Some(exit.clone());
         if let Some(owner) = st.owner.as_ref().and_then(Weak::upgrade) {
             owner.chat_exited(self.id, &exit);
+        }
+        for viewer in st.viewers.iter().filter_map(Weak::upgrade) {
+            viewer.chat_exited(self.id, &exit);
         }
     }
 }
@@ -925,6 +1036,34 @@ mod tests {
         fn chat_exited(&self, _: u64, exit: &ChatExit) {
             *self.1.lock().unwrap() = Some(exit.clone());
         }
+        fn chat_work(&self, _: u64, cwd: Option<&Path>, paths: &[PathBuf]) {
+            self.0.lock().unwrap().push(format!("work {cwd:?} {paths:?}"));
+        }
+    }
+
+    #[test]
+    fn where_the_agent_works_is_told_once_and_kept_for_a_ui_to_come() {
+        let hook = |cwd: &str, wrote: &[&str]| {
+            let mut ev =
+                HookEvent::parse("t".into(), serde_json::json!({ "hook_event_name": "PostToolUse", "cwd": cwd }).to_string().as_bytes())
+                    .unwrap();
+            ev.paths = wrote.iter().map(PathBuf::from).collect();
+            ev
+        };
+        let sink = Lines::default();
+        let mut work = Work::default();
+        // No UI: the last folder, and what was written since.
+        work.take_in(&hook("/r", &["/r/a"]));
+        work.take_in(&hook("/r/.worktrees/x", &["/r/.worktrees/x/b"]));
+        work.tell(1, &sink);
+        // Nothing new.
+        work.take_in(&hook("/r/.worktrees/x", &[]));
+        work.tell(1, &sink);
+        // Written from the same folder.
+        work.take_in(&hook("/r/.worktrees/x", &["/r/c"]));
+        work.tell(1, &sink);
+        let said = sink.0.lock().unwrap().clone();
+        assert_eq!(said, [r#"work Some("/r/.worktrees/x") ["/r/.worktrees/x/b"]"#, r#"work None ["/r/c"]"#]);
     }
 
     fn wait(what: &str, f: impl Fn() -> bool) {
@@ -962,7 +1101,7 @@ mod tests {
 echo '{"type":"control_request","request_id":"e1","request":{"subtype":"elicitation"}}'
 read a; echo '{"type":"result","subtype":"success"}'; read b"#;
         let spec = ChatSpec { record: Some(record.clone()), ..sh(script) };
-        let host = ChatHost::spawn(4, &spec, None, Arc::new(|_: &str, _: &str| {})).unwrap();
+        let host = ChatHost::spawn(4, &spec, None, Arc::new(|_: u64, _: &str, _: &str, _: bool| {})).unwrap();
         wait("the requests", || host.state.lock().unwrap().lines.len() == 2);
         host.write(r#"{"type":"control_response","response":{"subtype":"success","request_id":"p1","response":{}}}"#);
         host.write(r#"{"type":"control_response","response":{"subtype":"success","request_id":"e1","response":{"action":"decline"}}}"#);
@@ -1000,7 +1139,7 @@ done"#;
 
     #[test]
     fn codex_chat_runs_against_a_scripted_server() {
-        let host = ChatHost::spawn(9, &codex_server(), None, Arc::new(|_: &str, _: &str| {})).unwrap();
+        let host = ChatHost::spawn(9, &codex_server(), None, Arc::new(|_: u64, _: &str, _: &str, _: bool| {})).unwrap();
         wait("the thread", || host.session() == "one");
         host.ask_handoff();
         wait("the guard's message", || !turn_starts(&host).is_empty());
@@ -1012,7 +1151,7 @@ done"#;
 
     #[test]
     fn a_codex_chat_goes_on_in_a_fresh_thread() {
-        let host = ChatHost::spawn(10, &codex_server(), None, Arc::new(|_: &str, _: &str| {})).unwrap();
+        let host = ChatHost::spawn(10, &codex_server(), None, Arc::new(|_: u64, _: &str, _: &str, _: bool| {})).unwrap();
         wait("the thread", || host.session() == "one");
         host.resume_handoff(None);
         wait("the prompt", || !turn_starts(&host).is_empty());
@@ -1041,7 +1180,7 @@ done"#;
 
     #[test]
     fn opencode_chat_runs_against_a_scripted_server() {
-        let host = ChatHost::spawn(11, &opencode_server(), None, Arc::new(|_: &str, _: &str| {})).unwrap();
+        let host = ChatHost::spawn(11, &opencode_server(), None, Arc::new(|_: u64, _: &str, _: &str, _: bool| {})).unwrap();
         wait("the session", || host.session() == "one");
         host.ask_handoff();
         wait("the guard's message", || !prompts(&host).is_empty());
@@ -1053,7 +1192,7 @@ done"#;
 
     #[test]
     fn an_opencode_chat_goes_on_in_a_fresh_session() {
-        let host = ChatHost::spawn(12, &opencode_server(), None, Arc::new(|_: &str, _: &str| {})).unwrap();
+        let host = ChatHost::spawn(12, &opencode_server(), None, Arc::new(|_: u64, _: &str, _: &str, _: bool| {})).unwrap();
         wait("the session", || host.session() == "one");
         host.resume_handoff(None);
         wait("the prompt", || !prompts(&host).is_empty());
@@ -1087,7 +1226,7 @@ done"#
     #[test]
     fn an_opencode_chat_replays_whole_after_its_turn_ended() {
         let spec = opencode_turn_server(&[OPENCODE_CHUNK, OPENCODE_END]);
-        let host = ChatHost::spawn(14, &spec, None, Arc::new(|_: &str, _: &str| {})).unwrap();
+        let host = ChatHost::spawn(14, &spec, None, Arc::new(|_: u64, _: &str, _: &str, _: bool| {})).unwrap();
         wait("the session", || host.session() == "one");
         host.write(OPENCODE_PROMPT);
         wait("the turn's end", || !host.state.lock().unwrap().busy);
@@ -1111,7 +1250,7 @@ done"#
         let usage =
             r#"{"method":"session/update","params":{"sessionId":"one","update":{"sessionUpdate":"usage_update","used":60,"size":100}}}"#;
         let spec = opencode_turn_server(&[usage, OPENCODE_CHUNK, OPENCODE_END]);
-        let host = ChatHost::spawn(15, &spec, None, Arc::new(|_: &str, _: &str| {})).unwrap();
+        let host = ChatHost::spawn(15, &spec, None, Arc::new(|_: u64, _: &str, _: &str, _: bool| {})).unwrap();
         host.set_policy(Policy { limit: 50, auto_switch: false });
         wait("the session", || host.session() == "one");
         host.write(OPENCODE_PROMPT);
@@ -1125,7 +1264,7 @@ done"#
     fn an_opencode_ask_notifies_while_no_one_is_there_and_replays() {
         let notified = Arc::new(Mutex::new(Vec::new()));
         let n = notified.clone();
-        let notify: Notify = Arc::new(move |t: &str, b: &str| n.lock().unwrap().push(format!("{t}: {b}")));
+        let notify: Notify = Arc::new(move |_: u64, t: &str, b: &str, _: bool| n.lock().unwrap().push(format!("{t}: {b}")));
         let script = r#"echo '{"id":"open","result":{"sessionId":"one"}}'
 echo '{"id":0,"method":"session/request_permission","params":{"sessionId":"one","toolCall":{"toolCallId":"c","kind":"execute","title":"ls","rawInput":{"command":"ls"}}}}'
 sleep 5"#;
@@ -1141,7 +1280,7 @@ sleep 5"#;
     fn replays_then_streams_and_drops_finished_deltas() {
         let notified = Arc::new(Mutex::new(Vec::new()));
         let n = notified.clone();
-        let notify: Notify = Arc::new(move |t: &str, b: &str| n.lock().unwrap().push(format!("{t}: {b}")));
+        let notify: Notify = Arc::new(move |_: u64, t: &str, b: &str, _: bool| n.lock().unwrap().push(format!("{t}: {b}")));
         let script = r#"echo 'shell noise'
 echo '{"type":"user","isReplay":true,"message":{"content":[{"type":"text","text":"fix the bug"}]}}'
 echo '{"type":"stream_event","event":{}}'
@@ -1159,7 +1298,8 @@ read line; echo "{\"type\":\"echo\",\"got\":$line}"; echo oops >&2; exit 3"#;
             replay = lines;
         });
         assert_eq!(replay.len(), 2, "the delta went with its turn: {replay:?}");
-        host.write(r#"{"type":"control_response","n":1}"#);
+        // The owner answers (as the server writes what a connection sent).
+        host.write_from(r#"{"type":"control_response","n":1}"#, Arc::as_ptr(&owner) as *const ());
         wait("the exit", || sink.1.lock().unwrap().is_some());
         assert_eq!(sink.0.lock().unwrap().len(), 1);
         let exit = sink.1.lock().unwrap().clone().unwrap();
@@ -1169,10 +1309,40 @@ read line; echo "{\"type\":\"echo\",\"got\":$line}"; echo oops >&2; exit 3"#;
     }
 
     #[test]
+    fn a_viewer_sees_the_lines_and_the_others_answers() {
+        let notified = Arc::new(Mutex::new(Vec::new()));
+        let n = notified.clone();
+        let notify: Notify = Arc::new(move |_: u64, t: &str, _: &str, attended: bool| n.lock().unwrap().push((t.to_owned(), attended)));
+        let script = r#"echo '{"type":"user","isReplay":true,"message":{"content":[{"type":"text","text":"go"}]}}'
+read line; echo '{"type":"result","subtype":"success"}'; sleep 5"#;
+        let host = ChatHost::spawn(21, &sh(script), None, notify).unwrap();
+        wait("the first line", || host.state.lock().unwrap().lines.len() == 1);
+        let (owner, viewer) = (Arc::new(Lines::default()), Arc::new(Lines::default()));
+        let (o, v): (Arc<dyn ChatSink>, Arc<dyn ChatSink>) = (owner.clone(), viewer.clone());
+        host.attach(&o, |_, _| {});
+        let mut replay = Vec::new();
+        host.view(&v, |lines, _| replay = lines);
+        assert_eq!(replay.len(), 1, "a viewer gets the replay");
+        assert!(host.attached(), "viewing doesn't take it from its owner");
+        // The viewer answers: the owner sees it, the viewer has it already.
+        host.write_from(r#"{"type":"control_response","n":1}"#, Arc::as_ptr(&v) as *const ());
+        wait("the result", || viewer.0.lock().unwrap().iter().any(|l| l.contains("result")));
+        assert!(owner.0.lock().unwrap().iter().any(|l| l.contains("control_response")));
+        assert!(!viewer.0.lock().unwrap().iter().any(|l| l.contains("control_response")));
+        assert!(owner.0.lock().unwrap().iter().any(|l| l.contains("result")));
+        // Told, though a UI holds it (the macOS one isn't posted then).
+        wait("the notice", || !notified.lock().unwrap().is_empty());
+        assert_eq!(notified.lock().unwrap()[0], ("go".to_owned(), true));
+        host.unview(Arc::as_ptr(&v) as *const ());
+        assert!(host.state.lock().unwrap().viewers.is_empty());
+        host.kill();
+    }
+
+    #[test]
     fn a_muted_chat_posts_nothing() {
         let notified = Arc::new(Mutex::new(Vec::new()));
         let n = notified.clone();
-        let notify: Notify = Arc::new(move |t: &str, b: &str| n.lock().unwrap().push(format!("{t}: {b}")));
+        let notify: Notify = Arc::new(move |_: u64, t: &str, b: &str, _: bool| n.lock().unwrap().push(format!("{t}: {b}")));
         let script =
             r#"read a; echo '{"type":"result","subtype":"success"}'; read b; echo '{"type":"result","subtype":"success"}'; read c"#;
         let host = ChatHost::spawn(3, &sh(script), None, notify).unwrap();
@@ -1191,7 +1361,7 @@ read line; echo "{\"type\":\"echo\",\"got\":$line}"; echo oops >&2; exit 3"#;
 
     #[test]
     fn parks_and_resumes_without_losing_a_line() {
-        let notify: Notify = Arc::new(|_: &str, _: &str| {});
+        let notify: Notify = Arc::new(|_: u64, _: &str, _: &str, _: bool| {});
         let host = ChatHost::spawn(2, &sh(r#"read a; printf '{"n":1}\n{"n":'; read b; printf '2}\n'; read c"#), None, notify).unwrap();
         let sink = Arc::new(Lines::default());
         let owner: Arc<dyn ChatSink> = sink.clone();
@@ -1202,7 +1372,7 @@ read line; echo "{\"type\":\"echo\",\"got\":$line}"; echo oops >&2; exit 3"#;
         let (stdin, parked) = host.park().unwrap().expect("running");
         assert_eq!(parked.partial, br#"{"n":"#);
         // As the new daemon would: a host on the same pipes.
-        let notify: Notify = Arc::new(|_: &str, _: &str| {});
+        let notify: Notify = Arc::new(|_: u64, _: &str, _: &str, _: bool| {});
         let handed = host.handed(Some((stdin, parked)));
         let (next, parked) = ChatHost::adopt(2, host.pid, host.started, handed, notify);
         next.attach(&owner, |lines, _| assert_eq!(lines.len(), 1));

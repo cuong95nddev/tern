@@ -23,6 +23,14 @@ fn home_or_tmp() -> PathBuf {
 
 /// Kept files: the session, window places, scratches.
 pub fn data() -> PathBuf {
+    // A debug build run with its own XDG_DATA_HOME (scripts/dev-app-macos.sh)
+    // keeps its session, recent folders and trust list apart from the
+    // installed Tern's.
+    if cfg!(all(target_os = "macos", debug_assertions))
+        && let Some(dir) = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+    {
+        return dir.join("tern");
+    }
     if cfg!(target_os = "macos") {
         home_or_tmp().join("Library/Application Support/dev.tern")
     } else if cfg!(windows) {

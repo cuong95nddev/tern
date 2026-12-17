@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::resizable::ResizablePanel;
+use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable, Icon, Selectable, Sizable, h_resizable, resizable_panel, v_resizable};
+use gpui_kit::component::{ActiveTheme as _, Disableable, Icon, Selectable, Sizable, h_resizable, resizable_panel, v_resizable};
 use gpui_kit::*;
 
 use std::ops::Range;
@@ -109,6 +110,10 @@ pub fn render_part(name: &str, scope: Scope, cx: &App) -> AnyElement {
 
 /// What clicking a menu item does.
 pub type MenuHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// A shimmering text's light: one sweep's time and its half-width (T3 Code's).
+const SHIMMER_TIME: std::time::Duration = std::time::Duration::from_millis(2200);
+const SHIMMER_HALF: Pixels = px(36.);
 
 /// Gives what a menu's `button` item does: by its name and the list entry
 /// it is in (if any). None leaves it doing nothing.
@@ -310,7 +315,20 @@ impl Drawer<'_, '_> {
             },
             What::Text(parts) => {
                 let text = super::shared::text(fill(parts, &lookup(scope, outer)).to_string(), self.cx);
-                kids.push(look.label(text).into_any_element());
+                let text = look.label(text);
+                let get = lookup(scope, outer);
+                let still = self.motion.as_ref().is_some_and(|m| m.reduce);
+                kids.push(if !still && n.shimmer.as_ref().is_some_and(|c| c.holds(&get)) {
+                    // Keyed by its place: words that change (a count, a clock) don't start the sweep again.
+                    let id = format!("{}:{}:{}:shimmer", scope.id, n.path, scope.index.unwrap_or(0));
+                    let shimmer = ShimmerText::new(text).id(ElementId::Name(id.into()));
+                    // It may get narrower than its words, which would then break
+                    // between any two letters.
+                    let shimmer = if n.wrap { shimmer } else { shimmer.whitespace_nowrap() };
+                    shimmer.duration(SHIMMER_TIME).spread(SHIMMER_HALF).highlight_color(self.cx.theme().foreground).into_any_element()
+                } else {
+                    text.into_any_element()
+                });
             },
             What::Image(path) => {
                 kids.push(img(path.clone()).size_full().object_fit(ObjectFit::Contain).into_any_element());
@@ -324,6 +342,11 @@ impl Drawer<'_, '_> {
                 let name = fill(parts, &lookup(scope, outer));
                 if name.is_empty() {
                     return None;
+                }
+                // An asset by its path (an agent's logo) keeps its own colors.
+                if name.contains('/') {
+                    let logo = look.apply(div()).flex_none().child(img(SharedString::from(name)).size_full());
+                    return Some(logo.into_any_element());
                 }
                 let mut icon = look.apply(Icon::default().path(super::icon_path(&name)));
                 // Scale and rotation move the icon itself; the box takes the rest.
@@ -366,6 +389,7 @@ impl Drawer<'_, '_> {
             kids.push(at.absolute().inset_0().into_any_element());
             let lines = std::mem::take(&mut self.lines);
             match self.dock_tree(d, scope, outer) {
+                tree if d.info.tabbed => kids.push(self.tabs_dock(d, tree, lines, scope, outer)),
                 Some(t) => kids.push(self.tree(d, &t, lines, scope, outer)),
                 // An empty dock that stays: all of it takes a dragged part.
                 None => kids.extend(self.end_zone(d, scope).map(|z| z.absolute().inset_0().into_any_element())),
@@ -447,6 +471,13 @@ impl Drawer<'_, '_> {
         if let Some(tip) = &b.tooltip {
             button = button.tooltip(super::shared::text(fill(tip, &get).to_string(), self.cx));
         }
+        if let Some(hint) = &b.hint {
+            let hint = fill(hint, &get);
+            if !hint.is_empty() {
+                // Smaller and fainter than the label, as a key beside a word.
+                button = button.child(div().text_size(rems(0.625)).font_weight(FontWeight::MEDIUM).opacity(0.7).child(hint));
+            }
+        }
         if b.selected.as_ref().is_some_and(|c| c.holds(&get)) {
             button = button.selected(true);
         }
@@ -508,10 +539,17 @@ impl Drawer<'_, '_> {
         None
     }
 
-    /// Whether panels can't be dragged now: the layout is locked, or isn't
-    /// being edited. Panes and their tabs aren't panels.
+    /// Whether panels can't be dragged now: the layout is locked. Panes and
+    /// their tabs aren't panels.
     fn no_drag(&self) -> bool {
-        self.locked() || !crate::dock::editing(self.cx)
+        self.locked()
+    }
+
+    /// Whether the layout's structure is edited now: panel groups are added
+    /// (the seams), made by dropping on a group's sides, and a whole panel
+    /// drags it. Moving panels into the groups there are needs none of it.
+    fn editing(&self) -> bool {
+        !self.locked() && crate::dock::editing(self.cx)
     }
 
     /// True when `part` shows: a panel group while it is empty or one of
@@ -582,8 +620,11 @@ impl Drawer<'_, '_> {
         let cx = self.cx;
         let body = cx.try_global::<Templates>().and_then(|ts| ts.part(name)).and_then(|p| self.draw(p, scope, outer));
         let body = body.unwrap_or_else(|| div().into_any_element());
+        if !self.editing() && cx.try_global::<Templates>().is_some_and(|ts| ts.is_widget(name)) {
+            return self.widget_chrome(name, body, scope);
+        }
         // The panes hold docks of their own: their tabs and panes drag in them.
-        if self.no_drag() || cx.try_global::<Templates>().is_none_or(|ts| !ts.docks(name).is_empty()) {
+        if !self.editing() || cx.try_global::<Templates>().is_none_or(|ts| !ts.docks(name).is_empty()) {
             return body;
         }
         // While the layout is edited, all of it drags it (a panel without a
@@ -592,6 +633,25 @@ impl Drawer<'_, '_> {
         let edit = Scope::new(format!("{}:edit:{name}", scope.id)).var("part", name.to_owned()).var("title", title);
         let edit = div().absolute().inset_0().occlude().child(render("panel.edit", edit, &mut |_, _, f| f.into_any_element(), cx));
         div().relative().size_full().flex().flex_col().child(body).child(edit).into_any_element()
+    }
+
+    /// Widget `name` in template `widget.chrome`: over its right end, while
+    /// the pointer is on it, a grip that drags it and a button that puts it away.
+    fn widget_chrome(&self, name: &str, body: AnyElement, scope: &Scope) -> AnyElement {
+        let on_change = scope.on_change.clone();
+        let part: SharedString = name.to_owned().into();
+        let chrome = Scope::new(format!("{}:widget:{name}", scope.id))
+            .var("part", name.to_owned())
+            .var("title", crate::dock::part_title(name))
+            .slot("content", body);
+        let mut frames = |frame: &str, _: Option<usize>, f: Framed| match (frame, f, on_change.clone()) {
+            ("close", Framed::Button(b), Some(on_change)) => {
+                let part = part.clone();
+                b.on_click(move |_, window, cx| on_change(Change::Hide { part: part.clone() }, window, cx)).into_any_element()
+            },
+            (_, f, _) => f.into_any_element(),
+        };
+        render("widget.chrome", chrome, &mut frames, self.cx)
     }
 
     /// Panel group `name` (template `panel_group`): its title bar, with a
@@ -636,7 +696,7 @@ impl Drawer<'_, '_> {
             .var("stack", mode == arrange::GroupMode::Stack)
             .var("border", bordered);
         let header = crate::dock::panel_header(group.clone(), "panel_group.header", "Panel", None, buttons, &mut frames, self.cx);
-        let edit = !self.no_drag();
+        let edit = self.editing();
         let scope = Scope::new(format!("{}:{name}", scope.id))
             .var("empty", empty)
             .var("edit", edit)
@@ -689,13 +749,184 @@ impl Drawer<'_, '_> {
         self.leaf(d, parts, active, e, scope)
     }
 
+    /// Tabbed dock `d`, showing `tree` of it (template `right_panel`): a row
+    /// of tabs, each closed by its button and dragged by itself, a button
+    /// that adds one of the dock's panels and one that moves the shown one to
+    /// the editor; under it that panel, or the panels to open when none is
+    /// (`right_panel.empty`).
+    fn tabs_dock(
+        &mut self,
+        d: &DockNode,
+        tree: Option<Shown>,
+        lines: Lines,
+        scope: &mut Scope,
+        outer: &[&HashMap<&'static str, Value>],
+    ) -> AnyElement {
+        let empty = tree.is_none();
+        let (parts, active) = match tree {
+            Some(Shown::Stack { parts, active, .. }) => (parts, active),
+            Some(Shown::Part(part)) => (vec![part], 0),
+            Some(Shown::Split { .. }) | None => (vec![], 0),
+        };
+        let active = active.min(parts.len().saturating_sub(1));
+        let cx = self.cx;
+        // Every panel of the dock, those put away too.
+        let all: Vec<String> = match scope.arrangement.as_ref().and_then(|a| a.docks.get(&*d.name)) {
+            Some(t) => t.iter().flat_map(|t| t.parts()).map(str::to_owned).collect(),
+            None => d.info.defaults.parts().into_iter().map(str::to_owned).collect(),
+        };
+        let entry = |p: &String| {
+            Scope::default()
+                .var("label", crate::dock::part_title(p))
+                .var("icon", crate::dock::part_icon(p))
+                .var("part", p.clone())
+                .var("on", parts.contains(p))
+        };
+        let on_change = scope.on_change.clone();
+        let show = |part: &str| {
+            let (on_change, part) = (on_change.clone(), SharedString::from(part.to_owned()));
+            move |window: &mut Window, cx: &mut App| {
+                if let Some(on_change) = &on_change {
+                    on_change(Change::Show { part: part.clone() }, window, cx);
+                }
+            }
+        };
+        let content = match parts.get(active) {
+            Some(part) => {
+                let body = self.part_body(part, scope, outer);
+                self.leaf(d, &parts, active, body, scope)
+            },
+            None => {
+                let launcher = Scope::new(format!("{}:{}:empty", scope.id, d.name))
+                    .list("parts", all.iter().map(|p| entry(p).var("key", crate::dock::part_letter(p))).collect());
+                let mut frames = |name: &str, ix: Option<usize>, f: Framed| match (name, f, ix.and_then(|i| all.get(i))) {
+                    ("open", Framed::Box(b), Some(part)) => {
+                        let show = show(part);
+                        b.id(SharedString::from(format!("right-panel-open-{part}")))
+                            .cursor_pointer()
+                            .on_click(move |_, window, cx| show(window, cx))
+                            .into_any_element()
+                    },
+                    (_, f, _) => f.into_any_element(),
+                };
+                let launcher = render("right_panel.empty", launcher, &mut frames, cx);
+                // All of it takes a dragged panel.
+                let zone = self.end_zone(d, scope).map(|z| z.absolute().inset_0());
+                let keys: Vec<(&'static str, _)> = all.iter().map(|p| (crate::dock::part_letter(p), show(p))).collect();
+                let mut d = div().relative().size_full().flex().flex_col().child(launcher).children(zone);
+                if let Some(focus) = &scope.launcher {
+                    d = d.track_focus(focus).on_key_down(move |ev, window, cx| {
+                        let key = &ev.keystroke;
+                        let hit = keys.iter().find(|(k, _)| !k.is_empty() && k.eq_ignore_ascii_case(&key.key));
+                        if let Some((_, show)) = hit.filter(|_| !key.modifiers.modified()) {
+                            cx.stop_propagation();
+                            show(window, cx);
+                        }
+                    });
+                }
+                d.into_any_element()
+            },
+        };
+        let tabs: Vec<Scope> = parts.iter().enumerate().map(|(i, p)| entry(p).var("active", i == active)).collect();
+        let drags: Vec<Option<DraggedPart>> = parts.iter().map(|p| self.part_drag(p)).collect();
+        let takes = |p: &DraggedPart, cx: &App| cx.try_global::<Templates>().is_none_or(|t| !t.is_widget(&p.part));
+        let id = scope.id.clone();
+        let moves_window = crate::main_window::title_merged(cx);
+        let mut frames = |name: &str, ix: Option<usize>, f: Framed| match (name, f, ix.filter(|i| *i < parts.len())) {
+            ("tab", Framed::Box(b), Some(i)) => {
+                let part = SharedString::from(parts[i].clone());
+                let mut b = b.id(ElementId::Name(format!("{id}:right-tab:{part}").into()));
+                let on_click = show(&part);
+                b = b.on_click(move |_, window, cx| on_click(window, cx));
+                if let Some(on_change) = on_change.clone() {
+                    let (hide, dock, names) = (on_change.clone(), d.name.clone(), parts.clone());
+                    let closed = part.clone();
+                    b = b.on_mouse_up(MouseButton::Middle, move |_, window, cx| {
+                        hide(Change::Hide { part: closed.clone() }, window, cx);
+                    });
+                    b = b.on_drop(move |p: &DraggedPart, window, cx| {
+                        if !takes(p, cx) {
+                            return;
+                        }
+                        // It takes this one's place: those between move toward where it was.
+                        let from = names.iter().position(|n| **n == *p.part);
+                        let at = part.to_string();
+                        let at = if from.is_some_and(|from| from < i) { arrange::Drop::After(at) } else { arrange::Drop::Before(at) };
+                        on_change(Change::Move { part: p.part.clone(), kind: p.kind.clone(), dock: dock.clone(), at }, window, cx);
+                    });
+                }
+                if let Some(p) = drags[i].clone() {
+                    b = b.on_drag(p, crate::dock::start_drag);
+                }
+                b.into_any_element()
+            },
+            ("close", Framed::Button(b), Some(i)) => {
+                let (on_change, part) = (on_change.clone(), SharedString::from(parts[i].clone()));
+                b.on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    if let Some(on_change) = &on_change {
+                        on_change(Change::Hide { part: part.clone() }, window, cx);
+                    }
+                })
+                .into_any_element()
+            },
+            ("add", Framed::Button(b), _) => {
+                let (all, entries): (Vec<String>, Vec<Scope>) = all.iter().map(|p| (p.clone(), entry(p))).unzip();
+                let entries = std::cell::RefCell::new(Some(entries));
+                let on_change = on_change.clone();
+                let shown = parts.clone();
+                b.dropdown_menu(move |menu, window, cx| {
+                    // The menu can open more than once between two draws.
+                    let entries = entries.borrow_mut().take().unwrap_or_else(|| {
+                        let entry = |p: &String| {
+                            Scope::default()
+                                .var("label", crate::dock::part_title(p))
+                                .var("icon", crate::dock::part_icon(p))
+                                .var("on", shown.contains(p))
+                        };
+                        all.iter().map(entry).collect()
+                    });
+                    let (all, on_change) = (all.clone(), on_change.clone());
+                    let items: MenuItems = Rc::new(move |name, entry| {
+                        let (part, on_change) = (all.get(entry.filter(|_| name == "open")?)?.clone(), on_change.clone()?);
+                        Some(Rc::new(move |_, window, cx| on_change(Change::Show { part: part.clone().into() }, window, cx)))
+                    });
+                    super::menu("menu.right_panel", Scope::new("right-panel-add").list("parts", entries), menu, items, window, cx)
+                })
+                .into_any_element()
+            },
+            ("to_editor", Framed::Button(b), _) => {
+                let (on_change, part) = (on_change.clone(), parts.get(active).cloned().map(SharedString::from));
+                b.on_click(move |_, window, cx| {
+                    if let (Some(on_change), Some(part)) = (&on_change, &part) {
+                        on_change(Change::ToEditor { part: part.clone() }, window, cx);
+                    }
+                })
+                .into_any_element()
+            },
+            // With no title bar, its empty space moves the window, as the panes' tab bar does.
+            ("end", Framed::Box(b), _) if moves_window => b
+                .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                    if ev.click_count == 2 { window.titlebar_double_click() } else { window.start_window_move() }
+                })
+                .into_any_element(),
+            (_, f, _) => f.into_any_element(),
+        };
+        let panel = Scope::new(format!("{}:{}:tabs", scope.id, d.name)).var("empty", empty).list("tabs", tabs).slot("content", content);
+        let panel = render("right_panel", panel, &mut frames, cx);
+        if empty {
+            return panel;
+        }
+        self.cell(format!("{}:dock:{}", scope.id, d.name), lines, true, panel)
+    }
+
     /// The area showing `parts[active]` (one part, or a stack) in dock `d`,
     /// with its drop zones over it while a part the dock takes is dragged:
     /// with `edges` or `stack`, the zone under the pointer; else the
     /// `before`/`after` halves.
     fn leaf(&self, d: &DockNode, parts: &[String], active: usize, body: AnyElement, scope: &Scope) -> AnyElement {
         let dragging = self.cx.try_global::<ActiveDrag>().is_some_and(|a| a.0.is_some());
-        if !dragging && !self.no_drag() {
+        if !dragging && self.editing() {
             return self.seam(d, parts.get(active).or(parts.first()), body, scope);
         }
         let Some((p, on_change)) = self.drop_for(d, scope) else { return body };
@@ -707,8 +938,12 @@ impl Drawer<'_, '_> {
             return div().relative().size_full().flex().flex_col().child(body).child(stay).into_any_element();
         };
         // A panel group takes what is dropped in its middle: the dock only
-        // has its sides.
+        // has its sides, which make a new group, so only while the layout
+        // is edited.
         if arrange::is_group(&name) {
+            if !self.editing() {
+                return body;
+            }
             let sides: &[arrange::Edge] = match (d.zones.contains(&"edges"), d.dir) {
                 (true, _) => &[arrange::Edge::Left, arrange::Edge::Right, arrange::Edge::Top, arrange::Edge::Bottom],
                 (false, arrange::Dir::Row) => &[arrange::Edge::Left, arrange::Edge::Right],
@@ -733,7 +968,9 @@ impl Drawer<'_, '_> {
         let edges = d.zones.contains(&"edges");
         let attach =
             !edges || self.cx.try_global::<Templates>().and_then(|t| t.part(&name)).is_none_or(|n| self.holds(&n.attach, scope, &[]));
-        let stack = d.zones.contains(&"stack") && attach;
+        // A widget never stacks as a tab, nor takes one onto it.
+        let widget = self.cx.try_global::<Templates>().is_some_and(|t| t.is_widget(&p.part) || t.is_widget(&name));
+        let stack = d.zones.contains(&"stack") && attach && !widget;
         if edges || stack {
             let area = format!("{}:{}:{name}", scope.id, d.name);
             let dock = d.name.clone();
@@ -992,6 +1229,16 @@ impl Drawer<'_, '_> {
                 Shown::Stack { parts, active, .. } => parts.get(*active),
                 Shown::Split { .. } => None,
             };
+            // A widget, or a group holding only widgets, is one line high.
+            let widget = match child {
+                Shown::Part(name) => {
+                    let panels = scope.arrangement.as_ref().map_or_else(|| vec![name.clone()], |a| a.panels_in(name));
+                    let widgets = templates.map(|t| t.widgets()).unwrap_or_default();
+                    let all = !panels.is_empty() && panels.iter().all(|p| widgets.contains(&p.as_str()));
+                    all.then(|| panels.first().and_then(|p| widgets.iter().find(|w| **w == p.as_str()).copied())).flatten()
+                },
+                _ => None,
+            };
             // A panel group sizes as the first panel in it.
             let part = part.and_then(|name| self.first_panel(name, scope));
             let part = part.as_ref().and_then(|name| Some((name, templates?.part(name)?)));
@@ -1002,6 +1249,14 @@ impl Drawer<'_, '_> {
                     Some((name, p)) if d.info.defaults.has(name) => {
                         let fixed = p.panel.fixed.as_ref().is_some_and(|f| f.holds(&lookup(scope, outer)));
                         (fixed, p.panel.size.map(|l| l.to_pixels(self.rem)))
+                    },
+                    // A widget is one line high: in a column it keeps its own height.
+                    Some(_)
+                        if let Some(w) = widget
+                            && *dir == arrange::Dir::Column =>
+                    {
+                        let h = style::el(w, self.cx).px("start_height");
+                        (true, Some(if h > px(0.) { h } else { px(32.) }))
                     },
                     // A part from another dock takes the dock's size for newcomers, or flexes.
                     Some(_) => match d.part_size {

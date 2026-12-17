@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Agents sidebar — compact variants + edge cases</title>
+<style>
+  :root {
+    --bg: #1e1e1e; --panel: #232323; --hover: #2e2e2e; --sel: #383838;
+    --fg: #ececec; --muted: #8b8b8b; --dim: #6a6a6a; --line: #333;
+    --blue: #5b9cf5; --claude: #d97757; --codex: #9aa4b2; --green: #4fb37a;
+    --amber: #e0a537; --red: #e5534b;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #151515; color: var(--fg);
+    font: 13px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; }
+  h1 { font-size: 18px; margin: 24px 32px 4px; }
+  p.lead { color: var(--muted); margin: 0 32px 16px; max-width: 1000px; }
+  .controls { margin: 0 32px 20px; display: flex; gap: 14px; align-items: center; color: var(--muted); }
+  .controls label { display: flex; gap: 6px; align-items: center; }
+  .variant { padding: 0 32px 34px; }
+  .variant h2 { font-size: 14px; margin: 0 0 2px; }
+  .variant .why { color: var(--muted); font-size: 12px; margin: 0 0 6px; max-width: 1000px; }
+  .variant .rules { color: var(--dim); font-size: 11.5px; margin: 0 0 10px; max-width: 1000px; }
+  .variant .rules b { color: var(--muted); font-weight: 600; }
+  .pair { display: flex; gap: 24px; align-items: flex-start; flex-wrap: wrap; }
+  .pair .cap { color: var(--dim); font-size: 11px; margin-bottom: 4px; }
+  .side { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 6px; }
+  .w-normal { width: var(--w-normal, 300px); } .w-narrow { width: var(--w-narrow, 210px); }
+
+  .ws { position: relative; display: inline-grid; place-items: center; width: 18px; height: 18px;
+    border-radius: 4px; font-size: 9px; font-weight: 700; flex: none; }
+  .ws.sm { width: 14px; height: 14px; font-size: 7.5px; border-radius: 3px; }
+  .ws .agent { position: absolute; right: -4px; bottom: -4px; width: 9px; height: 9px;
+    border-radius: 50%; border: 1.5px solid var(--panel); font-size: 0; }
+  .agent.codex { background: var(--codex); } .agent.opencode { background: #7c6cf0; }
+  .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+  .time { color: var(--dim); font-size: 11.5px; flex: none; font-variant-numeric: tabular-nums; }
+  .branch { color: var(--muted); font-size: 11.5px; flex: none; white-space: nowrap; }
+  .branch::before { content: "⑂ "; color: var(--dim); }
+  .host { color: var(--muted); font-size: 11.5px; flex: none; white-space: nowrap; }
+  .host::before { content: "⌂ "; color: var(--dim); }
+  .spin { width: 10px; height: 10px; border: 1.5px solid var(--blue); border-right-color: transparent;
+    border-radius: 50%; animation: s 0.9s linear infinite; flex: none; }
+  @keyframes s { to { transform: rotate(360deg); } }
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+  .dot.idle { background: #555; } .dot.done { background: var(--green); }
+  .dot.ask { background: var(--amber); } .dot.error { background: var(--red); }
+  .st-working { color: var(--blue); } .st-ask { color: var(--amber); } .st-error { color: var(--red); }
+  .empty { color: var(--dim); font-style: italic; }
+  .more { color: var(--dim); font-size: 11.5px; padding: 6px 10px; }
+
+  /* A */
+  .A .row { display: grid; grid-template-columns: 18px minmax(0,1fr) auto; gap: 2px 8px;
+    padding: 7px 8px; border-radius: 8px; }
+  .A .row:hover { background: var(--hover); } .A .row.sel { background: var(--sel); }
+  .A .title { font-weight: 500; }
+  .A .sub { grid-column: 2 / 4; display: flex; gap: 8px; color: var(--muted); font-size: 12px; min-width: 0; }
+  .A .sub .t { flex: 1; }
+  .A .meta { grid-column: 2 / 4; display: flex; gap: 8px; min-width: 0; }
+  .A .meta > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; }
+
+  /* B */
+  .B .group { padding: 7px 8px 2px; display: flex; align-items: center; gap: 6px; min-width: 0;
+    color: var(--muted); font-size: 11.5px; font-weight: 600; }
+  .B .group .n { margin-left: auto; color: var(--dim); font-weight: 400; flex: none; }
+  .B .row { display: flex; align-items: center; gap: 7px; padding: 5px 8px 5px 14px;
+    border-radius: 6px; min-width: 0; }
+  .B .row:hover { background: var(--hover); } .B .row.sel { background: var(--sel); }
+  .B .row .t { flex: 1 1 auto; }
+  .B .row .branch { font-size: 11px; flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; }
+
+  /* C */
+  .C .row { padding: 8px 10px; border-radius: 8px; }
+  .C .row:hover { background: var(--hover); } .C .row.sel { background: var(--sel); }
+  .C .l1 { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .C .l1 .t { flex: 1; font-weight: 500; }
+  .C .l2 { display: flex; gap: 6px; margin-top: 3px; padding-left: 21px; color: var(--muted);
+    font-size: 12px; min-width: 0; align-items: center; }
+  .C .l2 .t { flex: 1 1 40px; }
+  .C .chip { font-size: 10.5px; padding: 0 6px; border-radius: 4px; background: #2f2f2f;
+    color: var(--muted); flex: 0 1 auto; min-width: 0; max-width: 55%; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; }
+  .C .chip.working { background: #1f3352; color: #9cc3ff; flex: none; }
+  .C .chip.ask { background: #4a3a12; color: #f2c94c; flex: none; }
+  .C .chip.error { background: #4a1f1d; color: #ff9a94; flex: none; }
+
+  /* D */
+  .D .row { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 6px;
+    position: relative; min-width: 0; }
+  .D .row .t { flex: 1; }
+  .D .row:hover { background: var(--hover); } .D .row.sel { background: var(--sel); }
+  .D .detail { display: none; padding: 0 8px 6px 30px; color: var(--muted); font-size: 12px; }
+  .D .detail .t { display: block; }
+  .D .row.sel + .detail, .D .row:hover + .detail { display: block; }
+  .D .detail .meta { margin-top: 2px; color: var(--dim); font-size: 11px; }
+  .D .bar { position: absolute; left: 0; top: 7px; bottom: 7px; width: 2px; border-radius: 2px; }
+  .D .bar.working { background: var(--blue); } .D .bar.ask { background: var(--amber); }
+  .D .bar.error { background: var(--red); }
+
+  .cases { padding: 0 32px 40px; color: var(--muted); max-width: 1000px; }
+  .cases b { color: var(--fg); }
+  .cases ol { margin: 6px 0 0; padding-left: 20px; } .cases li { margin: 2px 0; }
+  code { background: #2a2a2a; padding: 0 4px; border-radius: 3px; }
+</style>
+</head>
+<body>
+<h1>Agents sidebar — compact variants, with edge cases</h1>
+<p class="lead">Each variant renders the same data: the four sessions from the screenshot
+plus the bad cases (list at the bottom), at normal width and at a narrow sidebar.
+Hover a row to see its full text in the tooltip.</p>
+<div class="controls">
+  <label>Normal width <input type="range" id="wn" min="240" max="420" value="300"><span id="wnv">300</span>px</label>
+  <label>Narrow width <input type="range" id="wr" min="160" max="260" value="210"><span id="wrv">210</span>px</label>
+  <label><input type="checkbox" id="many"> 30 sessions (overflow)</label>
+</div>
+
+<div id="variants"></div>
+
+<div class="cases">
+  <b>Edge cases in the data</b>
+  <ol>
+    <li>Branch is the repo default (<code>main</code>) → hidden.</li>
+    <li>Very long branch <code>feature/t6ir-8109-unknown-answer-after-migration-v2</code> → middle-truncated (keeps prefix and the end, where ticket ids and versions live).</li>
+    <li>Very long folder name <code>customer-portal-backend-monorepo-legacy</code> → badge stays 2 letters; group header (B) truncates.</li>
+    <li>Two folders with the same initials (<code>tern</code>, <code>tern-docs</code>) → badge colors differ by a hash of the full path.</li>
+    <li>Very long title with no break.</li>
+    <li>Long title <i>and</i> long branch <i>and</i> working, all at once.</li>
+    <li>Needs answer (blocked) and error states.</li>
+    <li>Remote host + a non-Claude agent (Codex) → host shown, agent mark on the badge.</li>
+    <li>No preview yet (new session) and no title (untitled).</li>
+    <li>Old timestamp (<code>3w</code>) and just now.</li>
+    <li>Worktree name instead of a branch (worktree with a detached HEAD).</li>
+  </ol>
+  <p><b>Truncation order</b> (what gives way first): preview → branch/host chips → title.
+  Never shrinks: workspace badge, status, time.</p>
+</div>
+
+<script>
+const LOCAL = "VNCPHAMT6L";
+const S = [
+  { ws: "talo6-ws", title: "Handoff continuation", preview: "Bạn có muốn mình soạn mô tả PR cho thay đổi này không?", time: "6h", branch: "main", def: "main", host: LOCAL, agent: "claude", st: "done" },
+  { ws: "talo6-ws", title: "Giá trị unknownAnswer sau 8109", preview: "Ảnh và chi tiết ở bước 6 của \"Luồng trả lời\"", time: "1h", branch: "t6ir-8109-fix", def: "main", host: LOCAL, agent: "claude", st: "done" },
+  { ws: "tern", title: "Email trong ô chat", preview: "Rõ, tôi bỏ nút bánh răng cùng thẻ…", tool: "Running: See the local table changes in settings.rs", time: "6m", branch: "main", def: "main", host: LOCAL, agent: "claude", st: "working" },
+  { ws: "tern", title: "Claude Chat", preview: "", time: "now", branch: "main", def: "main", host: LOCAL, agent: "claude", st: "idle", sel: true },
+  { ws: "talo6-ws", title: "Migration", preview: "Đã chạy migration xong, 3 bảng được thêm cột", time: "2h", branch: "feature/t6ir-8109-unknown-answer-after-migration-v2", def: "main", host: LOCAL, agent: "claude", st: "done" },
+  { ws: "customer-portal-backend-monorepo-legacy", title: "Fix flaky login test", preview: "Test chạy 50 lần đều pass", time: "1d", branch: "main", def: "main", host: LOCAL, agent: "claude", st: "done" },
+  { ws: "tern-docs", title: "RefactorTemplateEngineSlotResolutionAndFrameBindingForPanels", preview: "Đã tách resolve_slot ra module riêng", time: "3w", branch: "main", def: "main", host: LOCAL, agent: "claude", st: "done" },
+  { ws: "tern", title: "Sửa lỗi kéo thả panel khi cửa sổ đang ở chế độ toàn màn hình trên màn hình phụ", preview: "", tool: "Running: cargo test -p tern-app panel_drag", time: "12m", branch: "fix/panel-drag-fullscreen-secondary-display", def: "main", host: LOCAL, agent: "claude", st: "working" },
+  { ws: "talo6-ws", title: "Chọn cách migrate", preview: "Bạn muốn giữ cột cũ hay xoá luôn?", time: "4m", branch: "main", def: "main", host: LOCAL, agent: "claude", st: "ask" },
+  { ws: "tern", title: "Build Windows", preview: "error[E0425]: cannot find value `hwnd` in this scope", time: "20m", branch: "main", def: "main", host: LOCAL, agent: "claude", st: "error" },
+  { ws: "talo6-ws", title: "Deploy staging", preview: "Đang chờ health check", time: "8m", branch: "main", def: "main", host: "build-server-ubuntu-22-04-lts", agent: "codex", st: "working", tool: "Running: kubectl rollout status deploy/api" },
+  { ws: "tern", title: "", preview: "", time: "now", branch: "main", def: "main", host: LOCAL, agent: "opencode", st: "idle" },
+  { ws: "tern", title: "Review PR #412", preview: "Có 2 chỗ cần sửa", time: "3h", branch: null, worktree: "review-412", def: "main", host: LOCAL, agent: "claude", st: "done" },
+];
+const STATUS = { working: "Working", ask: "Needs answer", error: "Error", done: "", idle: "" };
+
+function hash(s) { let h = 0; for (const c of s) h = (h * 31 + c.charCodeAt(0)) >>> 0; return h; }
+function badge(ws) {
+  const parts = ws.split(/[-_ .]+/).filter(Boolean);
+  const txt = (parts.length > 1 ? parts[0][0] + parts[1][0] : ws.slice(0, 2)).toUpperCase();
+  const hue = hash(ws) % 360;
+  return { txt, bg: `hsl(${hue} 35% 26%)`, fg: `hsl(${hue} 80% 78%)` };
+}
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+function mid(s, n) { if (s.length <= n) return s; const a = Math.ceil((n - 1) * 0.45), b = n - 1 - a; return s.slice(0, a) + "…" + s.slice(-b); }
+function wsIcon(s, sm) {
+  const b = badge(s.ws);
+  const mark = s.agent !== "claude" ? `<span class="agent ${s.agent}"></span>` : "";
+  return `<span class="ws ${sm ? "sm" : ""}" style="background:${b.bg};color:${b.fg}" title="${esc(s.ws)}">${b.txt}${mark}</span>`;
+}
+const title = s => s.title || `<span class="empty">Untitled</span>`;
+const line2 = s => s.st === "working" && s.tool ? s.tool : (s.preview || "");
+function branchText(s, n) {
+  if (s.worktree) return { cls: "branch", txt: mid(s.worktree, n), full: "worktree " + s.worktree };
+  if (!s.branch || s.branch === s.def) return null;
+  return { cls: "branch", txt: mid(s.branch, n), full: s.branch };
+}
+const hostText = (s, n) => s.host === LOCAL ? null : { txt: mid(s.host, n), full: s.host };
+function statusEl(s, kind) {
+  if (s.st === "working") return `<span class="spin"></span>`;
+  if (kind === "dot") return `<span class="dot ${s.st}"></span>`;
+  if (s.st === "ask" || s.st === "error") return `<span class="dot ${s.st}"></span>`;
+  return "";
+}
+const tip = s => esc([s.title || "Untitled", s.ws, s.branch || ("worktree " + s.worktree), s.host, s.agent, STATUS[s.st]].filter(Boolean).join(" · "));
+
+const R = {
+  A(list, narrow) {
+    const n = narrow ? 16 : 24;
+    return list.map(s => {
+      const br = branchText(s, n), h = hostText(s, n), l2 = line2(s);
+      const stc = s.st === "working" ? "st-working" : s.st === "ask" ? "st-ask" : s.st === "error" ? "st-error" : "";
+      const meta = (br || h) ? `<div class="meta">${h ? `<span class="host" title="${esc(h.full)}">${esc(h.txt)}</span>` : ""}${br ? `<span class="branch" title="${esc(br.full)}">${esc(br.txt)}</span>` : ""}</div>` : "";
+      return `<div class="row ${s.sel ? "sel" : ""}" title="${tip(s)}">${wsIcon(s)}<span class="t title">${title(s)}</span>
+        <span class="time ${stc}" style="display:flex;gap:5px;align-items:center">${statusEl(s)}${s.time}</span>
+        <div class="sub"><span class="t ${stc}">${l2 ? esc(l2) : `<span class="empty">No messages yet</span>`}</span></div>${meta}</div>`;
+    }).join("");
+  },
+  B(list, narrow) {
+    const n = 18, groups = new Map();
+    list.forEach(s => { if (!groups.has(s.ws)) groups.set(s.ws, []); groups.get(s.ws).push(s); });
+    return [...groups].map(([ws, rows]) => `<div class="group" title="${esc(ws)}">${wsIcon({ ws, agent: "claude" }, true)}<span class="t">${esc(ws)}</span><span class="n">${rows.length}</span></div>` +
+      rows.map(s => {
+        const br = branchText(s, n), h = hostText(s, n);
+        return `<div class="row ${s.sel ? "sel" : ""}" title="${tip(s)}${line2(s) ? " — " + esc(line2(s)) : ""}">${statusEl(s, "dot")}<span class="t">${title(s)}</span>${h ? (narrow ? `<span class="time" title="${esc(h.full)}">⌂</span>` : `<span class="branch host">${esc(h.txt)}</span>`) : ""}${br ? (narrow ? `<span class="time" title="${esc(br.full)}">⑂</span>` : `<span class="branch">${esc(br.txt)}</span>`) : ""}<span class="time">${s.time}</span></div>`;
+      }).join("")).join("");
+  },
+  C(list, narrow) {
+    const n = narrow ? 10 : 18;
+    return list.map(s => {
+      const br = branchText(s, n), h = hostText(s, n), l2 = line2(s);
+      const stChip = STATUS[s.st] ? `<span class="chip ${s.st}">${STATUS[s.st]}</span>` : "";
+      return `<div class="row ${s.sel ? "sel" : ""}" title="${tip(s)}"><div class="l1">${wsIcon(s, true)}<span class="t">${title(s)}</span>${s.st === "working" ? `<span class="spin"></span>` : ""}<span class="time">${s.time}</span></div>
+        <div class="l2"><span class="t">${l2 ? esc(l2) : `<span class="empty">No messages yet</span>`}</span>${stChip}${h ? `<span class="chip" title="${esc(h.full)}">⌂ ${esc(h.txt)}</span>` : ""}${br ? `<span class="chip" title="${esc(br.full)}">⑂ ${esc(br.txt)}</span>` : ""}</div></div>`;
+    }).join("");
+  },
+  D(list, narrow) {
+    const n = narrow ? 22 : 34;
+    return list.map(s => {
+      const br = branchText(s, n), h = hostText(s, n), l2 = line2(s);
+      const meta = [h && "⌂ " + h.txt, br && "⑂ " + br.txt, s.agent !== "claude" && s.agent].filter(Boolean).join(" · ");
+      return `<div class="row ${s.sel ? "sel" : ""}" title="${tip(s)}">${["working", "ask", "error"].includes(s.st) ? `<span class="bar ${s.st}"></span>` : ""}${wsIcon(s, true)}<span class="t">${title(s)}</span>${statusEl(s)}<span class="time">${s.time}</span></div>
+        <div class="detail"><span class="t ${s.st === "working" ? "st-working" : ""}">${l2 ? esc(l2) : `<span class="empty">No messages yet</span>`}</span>${meta ? `<div class="meta t">${esc(meta)}</div>` : ""}</div>`;
+    }).join("");
+  },
+};
+const INFO = {
+  A: ["A · Two lines (+ meta line only when needed)", "Workspace badge leads, status + time right. Line 2 is the preview, or the tool line while working. A third line appears only for a non-default branch or a remote host.",
+      "<b>Long branch:</b> middle-truncated on its own line, never squeezes the preview. <b>Long title:</b> ellipsis, time never moves. <b>Cost:</b> rows have 2 or 3 lines, so heights vary."],
+  B: ["B · Grouped by workspace, one line", "Workspace is a header once; each session is one line: status dot, title, branch (non-default), time. Preview only in the tooltip.",
+      "<b>Long branch:</b> capped at 45% of the row and middle-truncated, title keeps the rest. <b>Long folder:</b> header truncates, count stays. <b>Narrow:</b> branch and host collapse to a ⑂ / ⌂ icon (full name in the tooltip), so the title keeps its room."],
+  C: ["C · Card, meta as chips", "Two fixed lines: title + time, then preview with chips for status, host and branch on the right.",
+      "<b>Long branch:</b> chip capped at 55% and middle-truncated; preview shrinks first. <b>Long title + branch + working:</b> preview may vanish to a few chars at narrow width — the chips win. Fixed height for every row."],
+  D: ["D · Dense, expand on focus", "One line per session; the selected or hovered row unfolds its preview and meta. A colored edge marks working / needs answer / error.",
+      "<b>Long branch:</b> only in the unfolded meta, so it never fights the title. <b>Cost:</b> hover makes the list jump; a popover beside the sidebar would avoid that."],
+};
+
+function render() {
+  const many = document.getElementById("many").checked;
+  let list = S;
+  if (many) { list = []; for (let i = 0; i < 30; i++) list.push({ ...S[i % S.length], sel: i === 3 }); }
+  document.getElementById("variants").innerHTML = Object.keys(R).map(k => `
+    <div class="variant ${k}"><h2>${INFO[k][0]}</h2><p class="why">${INFO[k][1]}</p><p class="rules">${INFO[k][2]}</p>
+      <div class="pair">
+        <div><div class="cap">normal</div><div class="side w-normal">${R[k](list, false)}</div></div>
+        <div><div class="cap">narrow</div><div class="side w-narrow">${R[k](list, true)}</div></div>
+      </div></div>`).join("");
+}
+for (const [id, v, out] of [["wn", "--w-normal", "wnv"], ["wr", "--w-narrow", "wrv"]]) {
+  document.getElementById(id).addEventListener("input", e => {
+    document.documentElement.style.setProperty(v, e.target.value + "px");
+    document.getElementById(out).textContent = e.target.value;
+  });
+}
+document.getElementById("many").addEventListener("change", render);
+render();
+</script>
+</body>
+</html>

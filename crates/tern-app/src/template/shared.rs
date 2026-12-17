@@ -64,7 +64,6 @@ pub fn publish(parts: impl IntoIterator<Item = (&'static str, Value)>, ws: Optio
         ("caffeine_on", caffeine_on.into()),
         ("settings_key", shortcut("⌘,").into()),
         ("open_key", shortcut("⌘O").into()),
-        ("monitor", crate::agent_monitor::window(cx).is_some().into()),
         ("title_bar_border", window_state::title_bar_border().into()),
     ]);
     if let Some((release, installing)) = crate::update::offered(cx) {
@@ -151,7 +150,7 @@ pub(super) fn button(name: &str, b: Button, cx: &App) -> Result<AnyElement, Butt
     let ws = || cx.try_global::<Shared>().and_then(|s| s.ws.clone());
     Ok(match name {
         "new_tab_menu" => match ws() {
-            Some(ws) => Workspace::new_tab_menu(b, ws).into_any_element(),
+            Some(ws) => crate::new_tab::NewTabButton::new(b, ws, None).into_any_element(),
             None => b.into_any_element(),
         },
         "pane_layout_menu" => match ws() {
@@ -163,7 +162,6 @@ pub(super) fn button(name: &str, b: Button, cx: &App) -> Result<AnyElement, Butt
         "window_close" => window_control(b, WindowControlArea::Close, |w| w.remove_window()),
         "caffeine" => b.dropdown_menu(crate::caffeine::menu).into_any_element(),
         "settings" => b.on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx)).into_any_element(),
-        "agent_monitor" => b.on_click(|_, _, cx| crate::agent_monitor::toggle(cx)).into_any_element(),
         "edit_done" => b.on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleEditLayout), cx)).into_any_element(),
         "title_bar_border" => b
             .on_click(|_, _, cx| {

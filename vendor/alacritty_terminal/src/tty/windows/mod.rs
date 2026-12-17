@@ -15,6 +15,7 @@ mod conpty;
 
 use blocking::{UnblockedReader, UnblockedWriter};
 use conpty::Conpty as Backend;
+pub use conpty::use_conpty_dll;
 use miow::pipe::{AnonRead, AnonWrite};
 use polling::{Event, Poller};
 

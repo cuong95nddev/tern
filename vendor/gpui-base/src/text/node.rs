@@ -2216,11 +2216,14 @@ impl CodeBlock {
                     .child(lang)
             });
 
+        // A block the caller keeps unwrapped holds each line whole and
+        // scrolls sideways; a row lets the text take its full width.
+        let nowrap = node_cx.code_block_wrap.as_ref().is_some_and(|wraps| !wraps(self, cx));
         let block = div()
             .w_full()
             .min_w_0()
             .px_4()
-            .pt(if lang_label.is_some() {
+            .pt(if lang_label.is_some() || node_cx.code_block_actions.is_some() {
                 px(28.)
             } else {
                 px(14.)
@@ -2233,8 +2236,8 @@ impl CodeBlock {
             .text_size(cx.theme().tokens.typography.mono_md.size)
             .line_height(relative(1.6))
             .relative()
-            .refine_style(&style.code_block())
-            .child(
+            .refine_style(&style.code_block());
+        let inline =
                 Inline::new(
                     self.state.clone(),
                     vec![],
@@ -2252,8 +2255,26 @@ impl CodeBlock {
                     node_cx.link_click_handler.clone(),
                 )
                 .range_backgrounds(node_cx.range_backgrounds(leaf_key).to_vec())
-                .reveal(node_cx.reveal_at(leaf_key, 0, self.code().len())),
-            );
+                .reveal(node_cx.reveal_at(leaf_key, 0, self.code().len()));
+        // Only sideways wheel input scrolls it; vertical input goes on to
+        // the scroller around the text.
+        let block = if nowrap {
+            let scroll_handle = window
+                .use_keyed_state(
+                    block_element_id("codeblock-hscroll", self.span, options.ix),
+                    cx,
+                    |_, _| ScrollHandle::default(),
+                )
+                .read(cx)
+                .clone();
+            let mut row = StyleRefinement::default();
+            row.display = Some(gpui::Display::Flex);
+            block
+                .whitespace_nowrap()
+                .child(horizontal_scroll_area("hscroll", &scroll_handle, &row, inline))
+        } else {
+            block.child(inline)
+        };
         let actions = node_cx.code_block_actions.clone().map(|actions| {
             div()
                 .id("actions")
@@ -2326,6 +2347,7 @@ pub(crate) struct NodeContext {
     pub(crate) link_refs: HashMap<SharedString, LinkMark>,
     pub(crate) style: Arc<TextViewStyle>,
     pub(crate) code_block_actions: Option<Arc<CodeBlockActionsFn>>,
+    pub(crate) code_block_wrap: Option<Arc<super::text_view::CodeBlockWrapFn>>,
     pub(crate) code_block_highlighter: Option<Arc<CodeBlockHighlighterFn>>,
     pub(crate) table_actions: Option<Arc<TableActionsFn>>,
     pub(crate) image_source: Option<Arc<super::text_view::ImageSourceFn>>,
@@ -2940,17 +2962,20 @@ struct TableColumn {
 }
 
 /// Horizontal padding of a table cell: `px_3` unless `style.table_cell`
-/// sets it.
-fn table_cell_padding_x(style: &TextViewStyle, rem_size: Pixels) -> f32 {
+/// sets it. Each side is rounded up to device pixels: layout rounds it too,
+/// and up takes the fraction of a pixel the text was measured to need.
+fn table_cell_padding_x(style: &TextViewStyle, rem_size: Pixels, scale_factor: f32) -> f32 {
     let padding = &style.table_cell().padding;
     let side = |length: Option<DefiniteLength>| match length {
         Some(DefiniteLength::Absolute(length)) => f32::from(length.to_pixels(rem_size)),
-        _ => CELL_PAD_PX / 2.,
+        // `px_3` is in rems: 12px only where 1rem is 16px.
+        _ => f32::from(rems(0.75).to_pixels(rem_size)),
     };
-    side(padding.left) + side(padding.right)
+    let device_ceil = |width: f32| (width * scale_factor).ceil() / scale_factor;
+    device_ceil(side(padding.left)) + device_ceil(side(padding.right))
 }
 
-const CELL_PAD_PX: f32 = 24.0; // px_3 horizontal padding
+const CELL_PAD_PX: f32 = 24.0; // px_3 horizontal padding, at 1rem = 16px
 const CELL_MIN_PX: f32 = 48.0;
 const CELL_BORDER_PX: f32 = 1.0; // border_r_1 drawn by every column but the last
 
@@ -3566,7 +3591,7 @@ impl BlockNode {
         let rem_size = window.rem_size();
         let wrap_min_px = f32::from(rems(4.).to_pixels(rem_size));
         // Widths were measured with the default cell padding.
-        let padding_delta = table_cell_padding_x(style, rem_size) - CELL_PAD_PX;
+        let padding_delta = table_cell_padding_x(style, rem_size, window.scale_factor()) - CELL_PAD_PX;
         // Lengths are rounded to device pixels for layout. Round the content
         // widths up, or a column can lose the fraction of a pixel that keeps
         // its text on one line.
@@ -4533,6 +4558,15 @@ mod tests {
     /// Table columns are sized from shaped text, so a column of inline code
     /// has to be measured in the code family. Measured in the body font, the
     /// wide-mono test font makes `col_w` come out at half the rendered width.
+    #[test]
+    fn table_cell_padding_goes_with_the_rem_as_the_cell_draws_it() {
+        let style = TextViewStyle::default();
+        assert_eq!(table_cell_padding_x(&style, px(16.), 2.), CELL_PAD_PX);
+        assert_eq!(table_cell_padding_x(&style, px(24.), 2.), 36.);
+        // 12.75 a side, which layout draws as 13.
+        assert_eq!(table_cell_padding_x(&style, px(17.), 2.), 26.);
+    }
+
     #[test]
     fn table_column_of_inline_code_cells_fits_the_mono_width() {
         use crate::text::inline::test_fonts::{MONO, WideMonoTextSystem};

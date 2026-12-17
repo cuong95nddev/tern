@@ -4,15 +4,19 @@ use std::ffi::OsStr;
 use std::io::{Error, Result};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::IntoRawHandle;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::{mem, ptr};
 
 use windows_sys::Win32::Foundation::{HANDLE, S_OK};
 use windows_sys::Win32::System::Console::{
     COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows_sys::core::{HRESULT, PWSTR};
-use windows_sys::{s, w};
+use windows_sys::s;
 
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT,
@@ -28,51 +32,61 @@ use crate::tty::windows::{Pty, cmdline, win32_string};
 
 const PIPE_CAPACITY: usize = crate::event_loop::READ_BUFFER_SIZE;
 
-/// Load the pseudoconsole API from conpty.dll if possible, otherwise use the
-/// standard Windows API.
+/// The conpty.dll from the Windows Terminal project starts the
+/// OpenConsole.exe beside it (in an `x64`/`arm64` folder), which offers many
+/// improvements and bugfixes over the conhost that ships with Windows.
 ///
-/// The conpty.dll from the Windows Terminal project
-/// supports loading OpenConsole.exe, which offers many improvements and
-/// bugfixes compared to the standard conpty that ships with Windows.
-///
-/// The conpty.dll and OpenConsole.exe files will be searched in PATH and in
-/// the directory where Alacritty's executable is located.
+/// It is loaded only from the path given to [`use_conpty_dll`] (its
+/// imports from System32), never by name: a bare `conpty.dll` would be looked
+/// for in every folder on PATH. Without one, Windows' own API is used.
 type CreatePseudoConsoleFn =
     unsafe extern "system" fn(COORD, HANDLE, HANDLE, u32, *mut HPCON) -> HRESULT;
 type ResizePseudoConsoleFn = unsafe extern "system" fn(HPCON, COORD) -> HRESULT;
 type ClosePseudoConsoleFn = unsafe extern "system" fn(HPCON);
 
+#[derive(Clone, Copy)]
 struct ConptyApi {
     create: CreatePseudoConsoleFn,
     resize: ResizePseudoConsoleFn,
     close: ClosePseudoConsoleFn,
 }
 
+/// The conpty.dll to load, set before the first terminal starts.
+static CONPTY_DLL: OnceLock<PathBuf> = OnceLock::new();
+
+/// Load the pseudoconsole API from `dll` (a full path) for every terminal
+/// started from now on. Only the first call counts.
+pub fn use_conpty_dll(dll: PathBuf) {
+    let _ = CONPTY_DLL.set(dll);
+}
+
 impl ConptyApi {
     fn new() -> Self {
-        match Self::load_conpty() {
+        static API: OnceLock<ConptyApi> = OnceLock::new();
+        *API.get_or_init(|| match CONPTY_DLL.get().and_then(|dll| Self::load_conpty(dll)) {
             Some(conpty) => {
-                info!("Using conpty.dll for pseudoconsole");
+                info!("Using {} for pseudoconsole", CONPTY_DLL.get().map_or_else(String::new, |p| p.display().to_string()));
                 conpty
             },
             None => {
-                // Cannot load conpty.dll - use the standard Windows API.
                 info!("Using Windows API for pseudoconsole");
-                Self {
-                    create: CreatePseudoConsole,
-                    resize: ResizePseudoConsole,
-                    close: ClosePseudoConsole,
-                }
+                Self { create: CreatePseudoConsole, resize: ResizePseudoConsole, close: ClosePseudoConsole }
             },
-        }
+        })
     }
 
-    /// Try loading ConptyApi from conpty.dll library.
-    fn load_conpty() -> Option<Self> {
+    /// Try loading ConptyApi from `dll`.
+    fn load_conpty(dll: &Path) -> Option<Self> {
         type LoadedFn = unsafe extern "system" fn() -> isize;
+        let path: Vec<u16> = dll.as_os_str().encode_wide().chain(Some(0)).collect();
         unsafe {
-            let hmodule = LoadLibraryW(w!("conpty.dll"));
+            let hmodule = LoadLibraryExW(
+                path.as_ptr(),
+                ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
             if hmodule.is_null() {
+                warn!("can't load {}: {}", dll.display(), Error::last_os_error());
                 return None;
             }
             let create_fn = GetProcAddress(hmodule, s!("CreatePseudoConsole"))?;

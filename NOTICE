@@ -1,0 +1,14 @@
+Tern
+Licensed under the MIT License.
+
+Third-party code:
+
+crates/tern-app/src/browser/ (page.rs, stacking.rs, parking.rs, popup.rs,
+page_keys.rs, and parts of build.rs) is adapted from the browser tabs of
+Sheprd (formerly Herdr UI, herdr-gpui), Copyright 2026 Fabien Penso,
+licensed under the Apache License, Version 2.0
+(https://www.apache.org/licenses/LICENSE-2.0), at revision
+3b9800ff7cff98141f835fa57bd84b8ae579e156. Changes: fitted to Tern's
+tabs and keymap, error and logging types, popups reported per tab, the
+page shown through a hole the window paints (a patch of the vendored
+GPUI, see vendor/README.md) rather than backgrounds painted around it.

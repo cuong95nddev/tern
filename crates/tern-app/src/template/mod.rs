@@ -1,12 +1,12 @@
-//! Templates: the window's parts as trees of boxes, so a theme or
-//! `settings.json` can rearrange them (`templates`), not just restyle them.
+//! Templates: the window's parts as trees of boxes, so a theme can
+//! rearrange them (`templates`), not just restyle them.
 //!
 //! A template is a node; a node is a box with children, a piece the code
 //! provides (`slot`: a terminal, the explorer, a tab bar), text with values
 //! put in (`"{title}"`), a list the code provides drawn once per entry
 //! (`each` + `item`), or another template (`use`). Boxes take an element's
 //! properties (`element`) and their own (`style`, the same values as
-//! `elements` in `settings.json`), lay out their children (`layout`, `align`,
+//! `elements` in a theme), lay out their children (`layout`, `align`,
 //! `justify`, `grow`, `fill`), sit over their parent (`position`, `z`,
 //! `overlay`), show only when a condition holds (`when`), change while one
 //! does (`states`), or split into panels the user resizes (`split`).
@@ -16,7 +16,7 @@
 //! slots; what a template doesn't use is simply not drawn.
 //!
 //! The built-in templates (`templates.json`) draw Tern as it looks out of the
-//! box; one given in a theme or `settings.json` replaces the one of that name.
+//! box; one given in a theme replaces the one of that name.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -106,8 +106,8 @@ pub struct Spec {
     /// it with `width` and `height`.
     pub ring: Option<String>,
     /// A button; the code attaches what it does by this name, as for `frame`.
-    /// It takes `icon`, `label`, `tooltip`, `variant`, `size`, `selected`,
-    /// `disabled` and `loading`.
+    /// It takes `icon`, `label`, `tooltip`, `hint`, `variant`, `size`,
+    /// `selected`, `disabled` and `loading`.
     pub button: Option<String>,
     /// A switch; the code attaches what turning it does by this name, as
     /// for `button`. It takes `selected` (on), `disabled` and `tooltip`.
@@ -126,6 +126,9 @@ pub struct Spec {
     pub separator: bool,
     /// What a button says under the pointer; `{name}` puts in a value.
     pub tooltip: Option<String>,
+    /// A button's key, drawn small and faint after its label (`"↵"`,
+    /// `"Esc"`); `{name}` puts in a value, and an empty one draws nothing.
+    pub hint: Option<String>,
     /// A button's look: `ghost` (the default), `primary`, `secondary`,
     /// `danger`, `outline` or `text`.
     pub variant: Option<String>,
@@ -184,6 +187,9 @@ pub struct Spec {
     pub when: Option<String>,
     /// One line, cut with an ellipsis when it doesn't fit.
     pub truncate: bool,
+    /// Its `text` has a light sweeping over it while this holds (a
+    /// condition as `when` takes): something is running.
+    pub shimmer: Option<String>,
     /// One line that is never cut: its text spills over (or widens a list
     /// that scrolls sideways) rather than wraps.
     pub nowrap: bool,
@@ -216,6 +222,9 @@ pub struct Spec {
     pub part: Option<String>,
     /// What a dock matches a part on (default `panel`).
     pub kind: Option<String>,
+    /// As a part: a widget, a small part (one line high) the widget manager
+    /// lists, put away and placed in any panel group; it never stacks as a tab.
+    pub widget: bool,
     /// This box holds parts, named so a layout can refer to it; its children
     /// are its default parts, and only parts. It needs a `split` and a `strip`.
     /// The dock named `center` holds the panes instead: it draws the code's
@@ -253,6 +262,9 @@ pub struct Spec {
     /// A dock whose panels are always in panel groups: each the template
     /// places in it, or the user drops in it, gets a group of its own.
     pub grouped: bool,
+    /// A dock whose panels are one row of tabs (templates `right_panel` and,
+    /// without one, `right_panel.empty`).
+    pub tabbed: bool,
     /// The size a part gets when it arrives in this dock from elsewhere.
     #[schemars(with = "Option<serde_json::Value>")]
     pub part_size: Option<serde_json::Value>,
@@ -396,6 +408,8 @@ pub struct Scope {
     /// default parts without it.
     arrangement: Option<Arc<Arrangement>>,
     on_change: Option<OnChange>,
+    /// What has the keys in a tabbed dock without a tab (its list of panels).
+    launcher: Option<FocusHandle>,
 }
 
 impl Scope {
@@ -406,6 +420,11 @@ impl Scope {
     pub fn var(mut self, name: &'static str, v: impl Into<Value>) -> Self {
         self.vars.insert(name, v.into());
         self
+    }
+
+    /// A copy of its values, without its slots and lists.
+    pub fn values(&self, id: impl Into<SharedString>) -> Self {
+        Scope { id: id.into(), vars: self.vars.clone(), ..Default::default() }
     }
 
     /// Value `name` as text, when it was given.
@@ -423,6 +442,17 @@ impl Scope {
             Some(e) => self.slot(name, e),
             None => self,
         }
+    }
+
+    /// Take slot `name` out, for another template.
+    pub fn take_slot(&mut self, name: &str) -> Option<AnyElement> {
+        self.slots.remove(name)
+    }
+
+    /// Where the keys of a tabbed dock's list of panels go.
+    pub fn launcher(mut self, focus: FocusHandle) -> Self {
+        self.launcher = Some(focus);
+        self
     }
 
     /// The arrangement the docks draw, and where their changes go.
@@ -445,6 +475,12 @@ impl Scope {
     pub fn numbered(mut self, name: &'static str, items: Vec<Scope>) -> Self {
         self.lists.insert(name, items);
         self
+    }
+
+    /// Value `var` of each entry of list `name`, as text.
+    #[cfg(test)]
+    pub fn list_texts(&self, name: &str, var: &str) -> Vec<String> {
+        self.lists.get(name).map(|l| l.iter().filter_map(|s| s.text_var(var)).map(|t| t.to_string()).collect()).unwrap_or_default()
     }
 
     /// List `name`'s entries, for `each`.
@@ -478,6 +514,17 @@ impl Templates {
     /// Every part's name and kind.
     pub fn parts(&self) -> Vec<(&'static str, String)> {
         self.parts.iter().map(|(n, (k, _))| (*n, k.clone())).collect()
+    }
+
+    /// True when part `name` is a widget.
+    pub fn is_widget(&self, name: &str) -> bool {
+        self.parts.get(name).is_some_and(|(_, n)| n.widget || WIDGETS.contains(&name))
+    }
+
+    /// The widgets, by name: the built-in ones first, in their order.
+    pub fn widgets(&self) -> Vec<&'static str> {
+        let flagged = self.parts.iter().filter(|(n, (_, node))| node.widget && !WIDGETS.contains(n)).map(|(n, _)| *n);
+        WIDGETS.iter().copied().filter(|w| self.parts.contains_key(w)).chain(flagged).collect()
     }
 
     /// The node a part is drawn with.
@@ -633,6 +680,7 @@ struct ButtonNode {
     icon: Option<Vec<Part>>,
     label: Option<Vec<Part>>,
     tooltip: Option<Vec<Part>>,
+    hint: Option<Vec<Part>>,
     variant: Variant,
     size: ButtonSize,
     selected: Option<Cond>,
@@ -837,6 +885,7 @@ pub struct Node {
     overlay: bool,
     when: Option<Cond>,
     truncate: bool,
+    shimmer: Option<Cond>,
     nowrap: bool,
     wrap: bool,
     clip: bool,
@@ -848,6 +897,8 @@ pub struct Node {
     frame: Option<SharedString>,
     /// As a part: what a dock matches it on (`panel` when unset).
     kind: Option<String>,
+    /// As a part: a widget (see [`Spec::widget`]).
+    widget: bool,
     dock: Option<Arc<DockNode>>,
     /// As the pane dock: what it allows.
     pane_dock: Option<PaneDock>,
@@ -871,6 +922,18 @@ pub struct Node {
 /// The slots every template may name. The code fills those it has; a slot
 /// it leaves empty draws nothing.
 const SLOTS: &[&str] = &[
+    "details",
+    "side",
+    "address",
+    "page",
+    "widgets",
+    "footer",
+    "model_picker",
+    "context_card",
+    "agent_icon",
+    "queue_editor",
+    "mcp_callback",
+    "find_input",
     "welcome",
     "workspace",
     "floating_workspace",
@@ -895,6 +958,7 @@ const SLOTS: &[&str] = &[
     "extra",
     "qr",
     "field",
+    "search",
     "grid",
     "diff",
     "list",
@@ -906,6 +970,7 @@ const SLOTS: &[&str] = &[
     "picture",
     "scene",
     "input",
+    "suggestion",
     "thumb",
     "prompt",
     "part",
@@ -913,10 +978,19 @@ const SLOTS: &[&str] = &[
     "files",
     "panes",
     "markdown",
+    "worktree",
+    "reply",
+    "answer",
+    "plan",
+    "output",
 ];
 
 /// The parts a template may name.
-const PARTS: &[&str] = &["agents", "explorer", "scratches", "changes", "shells", "services", "system", "usage", "panes"];
+/// The parts that are widgets, whatever template places them (see [`Spec::widget`]).
+const WIDGETS: &[&str] = &["usage", "system", "workspace_status"];
+
+const PARTS: &[&str] =
+    &["agents", "explorer", "scratches", "changes", "shells", "services", "system", "usage", "workspace_status", "panes"];
 
 /// The zones a dock may take a drop in.
 const ZONES: &[&str] = &["before", "after", "edges", "stack"];
@@ -991,7 +1065,21 @@ pub fn compile_with(specs: &BTreeMap<String, Spec>, defs: &Defs, props: &Props, 
             c.done.insert(name.clone(), Arc::new(root));
         }
     }
-    let docks = c
+    // The workspace's widgets are its parts whatever its template places:
+    // one a theme leaves out is put away, and can be shown or dragged in.
+    let mut left_out = vec![];
+    if c.done.contains_key("workspace") {
+        for w in WIDGETS {
+            if parts.contains_key(w) {
+                continue;
+            }
+            left_out.push(*w);
+            let Ok(spec) = serde_json::from_value::<Spec>(serde_json::json!({ "part": w })) else { continue };
+            let node = c.node(&spec, &format!("widgets.{w}"));
+            parts.insert(w, ("panel".to_owned(), node));
+        }
+    }
+    let mut docks: HashMap<String, Vec<DockInfo>> = c
         .done
         .iter()
         .map(|(name, node)| {
@@ -1001,6 +1089,21 @@ pub fn compile_with(specs: &BTreeMap<String, Spec>, defs: &Defs, props: &Props, 
             (name.clone(), docks)
         })
         .collect();
+    // Those left out go where the theme put its other widgets, by default.
+    if let Some(ds) = docks.get_mut("workspace")
+        && let Some(d) = ds.iter_mut().find(|d| WIDGETS.iter().any(|w| !left_out.contains(w) && d.defaults.has(w)))
+    {
+        for w in &left_out {
+            let leaf = (crate::arrange::Tree::Part((*w).to_owned()), crate::arrange::Size::Auto);
+            d.defaults = match std::mem::replace(&mut d.defaults, crate::arrange::Tree::Split(d.dir, vec![])) {
+                crate::arrange::Tree::Split(dir, mut kids) if dir == d.dir => {
+                    kids.push(leaf);
+                    crate::arrange::Tree::Split(dir, kids)
+                },
+                other => crate::arrange::Tree::Split(d.dir, vec![(other, crate::arrange::Size::Auto), leaf]),
+            };
+        }
+    }
     // A template used with an `element` is read once for each use: say each problem once.
     let nodes = c.done;
     let mut said = BTreeSet::new();
@@ -1266,6 +1369,7 @@ impl Compiler<'_, '_> {
             icon: s.icon.as_deref().map(|i| self.icon(i, &format!("{at}.icon"))),
             label: s.label.as_deref().map(parts),
             tooltip: s.tooltip.as_deref().map(parts),
+            hint: s.hint.as_deref().map(parts),
             variant,
             size,
             selected: self.flag(&s.selected, &format!("{at}.selected")),
@@ -1323,6 +1427,7 @@ impl Compiler<'_, '_> {
                 node.moving_below = true;
             }
             node.kind = s.kind.clone().or(node.kind);
+            node.widget |= s.widget;
             node.handle |= s.handle;
             if s.drag.is_some() {
                 node.drag = self.flag(&s.drag, &format!("{at}.drag"));
@@ -1411,6 +1516,7 @@ impl Compiler<'_, '_> {
             for (field, set) in [
                 ("icon", s.icon.is_some()),
                 ("label", s.label.is_some()),
+                ("hint", s.hint.is_some()),
                 ("variant", s.variant.is_some()),
                 ("loading", s.loading.is_some()),
             ] {
@@ -1427,6 +1533,7 @@ impl Compiler<'_, '_> {
         if !button {
             for (field, set) in [
                 ("tooltip", s.tooltip.is_some()),
+                ("hint", s.hint.is_some()),
                 ("variant", s.variant.is_some()),
                 ("selected", s.selected.is_some()),
                 ("disabled", s.disabled.is_some()),
@@ -1521,6 +1628,10 @@ impl Compiler<'_, '_> {
             .map(|i| [Justify::Start, Justify::Center, Justify::End, Justify::Between, Justify::Around][i]);
         let split = pick(&s.split, "split", self.problems, &["row", "column"]).map(|i| [Axis::Horizontal, Axis::Vertical][i]);
         let when = s.when.as_deref().and_then(|w| self.cond(w, &format!("{at}.when")));
+        let shimmer = s.shimmer.as_deref().and_then(|c| self.cond(c, &format!("{at}.shimmer")));
+        if shimmer.is_some() && s.text.is_none() {
+            self.problems.push(format!("{at}.shimmer: only a text shimmers"));
+        }
         let mut children: Vec<Node> = s.children.iter().enumerate().map(|(i, c)| self.node(c, &format!("{at}.children.{i}"))).collect();
         // Later children paint over earlier ones; `z` reorders them.
         children.sort_by_key(|c| c.z);
@@ -1554,6 +1665,7 @@ impl Compiler<'_, '_> {
             overlay: s.overlay,
             when,
             truncate: s.truncate,
+            shimmer,
             nowrap: s.nowrap,
             wrap: s.wrap,
             clip: s.clip,
@@ -1570,6 +1682,7 @@ impl Compiler<'_, '_> {
             window: self.flag(&s.window, &format!("{at}.window")),
             attach: self.flag(&s.attach, &format!("{at}.attach")),
             kind: s.kind.clone(),
+            widget: s.widget,
             motion,
             moving_below,
             children,
@@ -1642,7 +1755,7 @@ impl Compiler<'_, '_> {
             self.problems.push(format!("{}: a dock holds only parts, and splits of parts", c.path));
         }
         let defaults = dock_defaults(dir, children);
-        let info = DockInfo { name: name.clone(), dir, accepts: s.accepts.clone(), defaults, grouped: s.grouped };
+        let info = DockInfo { name: name.clone(), dir, accepts: s.accepts.clone(), defaults, grouped: s.grouped, tabbed: s.tabbed };
         Some(Arc::new(DockNode {
             name: name.clone().into(),
             dir,
@@ -1704,7 +1817,7 @@ fn defaults_in(dir: Dir, children: &[Node], names: &mut BTreeSet<&'static str>) 
 }
 
 /// Where the bundled icon `name` is.
-fn icon_path(name: &str) -> SharedString {
+pub(crate) fn icon_path(name: &str) -> SharedString {
     format!("icons/{name}.svg").into()
 }
 
@@ -1822,16 +1935,15 @@ mod tests {
         let docks = t.docks("workspace");
         let names: Vec<&str> = docks.iter().map(|d| d.name.as_str()).collect();
         // The agents panel on the left, as T3 Code's sidebar; the panes in the middle, usage and system in a row
-        // under them; every other panel on the right.
+        // under them; every other panel a tab on the right.
         assert_eq!(names, ["start", "main", "right"]);
         let a = crate::arrange::Arrangement::defaults("workspace/main+right+start", &docks);
-        // Each panel in a group of its own.
+        // Each panel but those on the right in a group of its own.
         assert_eq!(
             a.encode(),
-            "group-1=agents;group-2=panes;group-3=usage;group-4=system;group-5=explorer;group-6=changes;group-7=scratches;\
-             group-8=shells;group-9=services;main=[c group-2@- [r group-3@- group-4@-]@32px];\
-             right=[c group-5@- group-6@260px group-7@220px group-8@180px group-9@160px];start=group-1;g:group-1=grid;g:group-2=grid;\
-             g:group-3=grid;g:group-4=grid;g:group-5=grid;g:group-6=grid;g:group-7=grid;g:group-8=grid;g:group-9=grid"
+            "group-1=agents;group-2=panes;group-3=usage;group-4=system;group-5=workspace_status;\
+             main=[c group-2@- [r group-3@- group-4@- group-5@-]@32px];right=[s *explorer changes scratches shells services];start=group-1;\
+             g:group-1=grid;g:group-2=grid;g:group-3=grid;g:group-4=grid;g:group-5=grid"
         );
         assert_eq!(crate::arrange::Arrangement::decode(&a.key, &a.encode()), Some(a));
         assert_eq!(t.dock_strip("workspace", "right").as_deref(), Some("right"));
@@ -1847,7 +1959,7 @@ mod tests {
             let n = &t.nodes[name];
             assert!(t.is_handle(name), "{name}");
             assert_eq!(n.element, name);
-            assert!(n.children[0].style.contains_key("gap"), "{name}");
+            assert!(n.children[1].style.contains_key("gap"), "{name}");
         }
     }
 
@@ -2165,6 +2277,40 @@ mod tests {
         let n = t.part("scratches").unwrap();
         assert!(n.panel.fixed.is_some() && n.panel.size.is_some() && n.panel.min.is_some());
         assert_eq!(t.parts(), [("scratches", "tool".to_string())]);
+    }
+
+    #[test]
+    fn widgets_are_parts_even_when_a_theme_leaves_them_out() {
+        // A theme's own workspace, without the flag and without some widgets.
+        let (t, problems) = compiled(
+            r#"{"workspace": {"dock": "d", "split": "column", "strip": "right", "accepts": ["panel"],
+                "children": [{"part": "usage"}, {"part": "changes"}]}}"#,
+        );
+        assert_eq!(problems, Vec::<String>::new());
+        assert!(t.is_widget("usage") && t.is_widget("system") && t.is_widget("workspace_status"));
+        assert!(!t.is_widget("changes"));
+        assert_eq!(t.widgets(), vec!["usage", "system", "workspace_status"]);
+        assert_eq!(t.kind_of("workspace_status"), Some("panel"));
+        assert!(t.part("system").is_some());
+        // They default to the dock that holds the theme's other widgets.
+        let d = t.docks("workspace").into_iter().find(|d| d.name == "d").unwrap();
+        assert!(d.defaults.has("system") && d.defaults.has("workspace_status"));
+        // Only the workspace's: other templates get no parts they don't place.
+        let (t, _) = compiled(r#"{"w": {"children": [{"part": "changes"}]}}"#);
+        assert!(t.part("system").is_none());
+    }
+
+    #[test]
+    fn widget_flag_marks_parts() {
+        let (t, problems) = compiled(
+            r#"{"w": {"children": [{"use": "u", "widget": true}, {"part": "changes"}]},
+                "u": {"part": "usage"}}"#,
+        );
+        assert_eq!(problems, Vec::<String>::new());
+        assert!(t.is_widget("usage"));
+        assert!(!t.is_widget("changes"));
+        assert!(!t.is_widget("nothing"));
+        assert_eq!(t.widgets(), vec!["usage"]);
     }
 
     #[test]

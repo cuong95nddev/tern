@@ -18,6 +18,33 @@ pub fn transcript_path(agent: &str, config: &Path, cwd: &Path, session: &str) ->
     }
 }
 
+/// A conversation an agent saved, as a list of them shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Saved {
+    pub id: String,
+    /// What it is called (see the agent's own reading), else its first prompt.
+    pub title: String,
+    /// When it last changed.
+    pub modified: std::time::SystemTime,
+}
+
+/// The most conversations [`saved`] reads, newest first.
+pub const SAVED_MAX: usize = 200;
+
+/// The conversations `agent` saved under its config folder `config` that
+/// were started in `cwd`, newest first; none for an agent Tern can't list.
+pub fn saved(agent: &str, config: &Path, cwd: &Path) -> Vec<Saved> {
+    match agent {
+        tern_agent::CLAUDE => crate::claude::launch::saved_sessions(config, cwd),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether [`saved`] can list `agent`'s conversations.
+pub fn lists_saved(agent: &str) -> bool {
+    agent == tern_agent::CLAUDE
+}
+
 /// What `agent`'s conversation saved at `path` is doing now (see
 /// [`crate::recent`]); nothing for an agent Tern can't read yet.
 pub fn read_recent(agent: &str, path: &Path, cwd: Option<&Path>) -> io::Result<Recent> {
@@ -64,6 +91,32 @@ mod tests {
         let cwd = Path::new("/a/b");
         assert_eq!(transcript_path("claude", dir.path(), cwd, "x"), crate::claude::launch::transcript_path(dir.path(), cwd, "x"));
         assert_eq!(transcript_path("claude", dir.path(), cwd, "x"), Some(folder.join("x.jsonl")));
+    }
+
+    #[test]
+    fn claudes_saved_conversations_newest_first_with_their_titles() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("projects").join("-a-b");
+        std::fs::create_dir_all(&folder).unwrap();
+        let user = |text: &str| format!(r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"text","text":"{text}"}}]}}}}"#);
+        let old = [
+            r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"meta"}}"#.to_owned(),
+            user("<command-name>/clear</command-name>"),
+            user("Fix the build"),
+        ];
+        std::fs::write(folder.join("old.jsonl"), old.join("\n")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let titled = [
+            user("Add a test"),
+            r#"{"type":"ai-title","aiTitle":"Testing"}"#.to_owned(),
+            r#"{"type":"custom-title","customTitle":"Mine"}"#.to_owned(),
+        ];
+        std::fs::write(folder.join("new.jsonl"), titled.join("\n")).unwrap();
+        // Nothing the user said: not listed.
+        std::fs::write(folder.join("empty.jsonl"), r#"{"type":"mode","mode":"default"}"#).unwrap();
+        let got: Vec<(String, String)> = saved("claude", dir.path(), Path::new("/a/b")).into_iter().map(|s| (s.id, s.title)).collect();
+        assert_eq!(got, [("new".to_owned(), "Mine".to_owned()), ("old".to_owned(), "Fix the build".to_owned())]);
+        assert!(saved("gemini", dir.path(), Path::new("/a/b")).is_empty());
     }
 
     #[test]

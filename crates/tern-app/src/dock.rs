@@ -35,6 +35,12 @@ pub enum Change {
     CloseGroup { group: SharedString },
     /// A new, empty panel group at `at` in `dock`.
     AddGroup { dock: SharedString, at: arrange::Drop },
+    /// `part` is put away (hidden; it keeps its place).
+    Hide { part: SharedString },
+    /// `part` shows in its dock's tabs.
+    Show { part: SharedString },
+    /// `part` moves from its dock to a tab among the editor's.
+    ToEditor { part: SharedString },
 }
 
 /// Called with each change.
@@ -317,6 +323,45 @@ pub fn on_zones<T: 'static>(
         })
 }
 
+/// A part's icon, by name.
+pub fn part_icon(part: &str) -> &'static str {
+    match part {
+        "explorer" => "folder",
+        "scratches" => "sticky-note",
+        "changes" => "git-branch",
+        "shells" => "square-terminal",
+        "services" => "server",
+        "system" => "cpu",
+        "usage" => "chart-pie",
+        "workspace_status" => "activity",
+        "agents" => "bot",
+        _ => "panel-right",
+    }
+}
+
+/// The letter that opens part `part` from the right panel's list; empty without one.
+pub fn part_letter(part: &str) -> &'static str {
+    match part {
+        "explorer" => "E",
+        "changes" => "C",
+        "scratches" => "S",
+        "shells" => "H",
+        "services" => "V",
+        _ => "",
+    }
+}
+
+/// The parts whose name a tab says: their title bars show only their buttons.
+#[derive(Default)]
+pub struct TabbedParts(pub BTreeSet<String>);
+
+impl Global for TabbedParts {}
+
+/// Whether a tab says `part`'s name.
+pub fn is_tabbed(part: &str, cx: &App) -> bool {
+    cx.try_global::<TabbedParts>().is_some_and(|t| t.0.contains(part))
+}
+
 /// A part's title where it has none of its own: its name, capitalized.
 pub fn part_title(part: &str) -> SharedString {
     if arrange::is_group(part) {
@@ -355,23 +400,32 @@ impl Global for PinnedParts {}
 /// A side panel's title bar, drawn with the template named after its element
 /// (`explorer.header`, …): its title (or the element's `title`), a count
 /// when it has one, and its buttons (template `<element>.buttons`, drawn
-/// with `buttons` and `frames`). Dragging it drags `part`.
+/// with `buttons` and `frames`). A `search` slot given with the buttons goes
+/// where the title would be in a tabbed one. Dragging it drags `part`.
 pub fn panel_header(
     part: impl Into<SharedString>,
     element: &'static str,
     title: impl Into<SharedString>,
     count: Option<usize>,
-    buttons: template::Scope,
+    mut buttons: template::Scope,
     frames: &mut template::Frames,
     cx: &App,
 ) -> AnyElement {
+    let search = buttons.take_slot("search");
     let e = style::el(element, cx);
     let own = e.text("title");
     let title = e.label(if own.is_empty() { title.into() } else { own });
-    let buttons = template::render(&format!("{element}.buttons"), buttons, frames, cx);
+    let part = part.into();
+    let tabbed = is_tabbed(&part, cx);
+    let buttons = template::render(&format!("{element}.buttons"), buttons.var("tabbed", tabbed), frames, cx);
     // A press on a button is the button's, not the start of a panel drag.
     let buttons = div().flex().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(buttons);
-    let mut scope = template::Scope::new(element).var("part", part.into()).var("title", title).slot("buttons", buttons);
+    let mut scope = template::Scope::new(element)
+        .var("part", part)
+        .var("tabbed", tabbed)
+        .var("title", title)
+        .slot("buttons", buttons)
+        .slot_opt("search", search);
     if let Some(n) = count {
         scope = scope.var("count", n);
     }

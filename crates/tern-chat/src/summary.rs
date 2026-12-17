@@ -283,6 +283,205 @@ pub fn group(tools: &[&Tool]) -> String {
     c.next().map_or_else(String::new, |f| f.to_uppercase().collect::<String>() + c.as_str())
 }
 
+/// What a tool does, as a chat's work runs count it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Category {
+    Read,
+    Search,
+    List,
+    Shell,
+    Edit,
+    Web,
+    Mcp,
+    Agent,
+    Plan,
+    Other,
+}
+
+pub fn category(name: &str) -> Category {
+    if name.starts_with("mcp__") {
+        return Category::Mcp;
+    }
+    match name {
+        "Read" | "NotebookRead" => Category::Read,
+        "Grep" | "Glob" | "LSP" | "ToolSearch" => Category::Search,
+        "LS" => Category::List,
+        "Bash" | "BashOutput" | "KillShell" | "Monitor" => Category::Shell,
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => Category::Edit,
+        "WebFetch" | "WebSearch" => Category::Web,
+        "Task" | "Agent" => Category::Agent,
+        "TodoWrite" => Category::Plan,
+        _ => Category::Other,
+    }
+}
+
+/// A category's icon (a Lucide name).
+pub fn category_icon(c: Category) -> &'static str {
+    match c {
+        Category::Read => "eye",
+        Category::Search => "search",
+        Category::List => "folder",
+        Category::Shell => "square-terminal",
+        Category::Edit => "pencil",
+        Category::Web => "globe",
+        Category::Mcp => "plug",
+        Category::Agent => "bot",
+        Category::Plan => "list-checks",
+        Category::Other => "wrench",
+    }
+}
+
+/// A run's icon: its calls' category when they share one, else a wrench.
+pub fn run_icon(tools: &[&Tool]) -> &'static str {
+    let mut cats = tools.iter().map(|t| category(&t.name));
+    match cats.next() {
+        Some(first) if cats.all(|c| c == first) => category_icon(first),
+        _ => "wrench",
+    }
+}
+
+/// `s` on one line (runs of white space as one space), cut to `max` characters.
+fn one_line(s: &str, max: usize) -> String {
+    let line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() > max { line.chars().take(max - 1).collect::<String>() + "…" } else { line }
+}
+
+/// A run of calls in a sentence: "Read 2 files and ran 1 command", "Edited
+/// 1 file, ran 2 commands, and searched 3 times" (counted in the order the
+/// kinds first ran); "Reading 2 files" while it runs. A finished run of a
+/// single command is the command itself.
+pub fn run_sentence(tools: &[&Tool], live: bool) -> String {
+    if let [t] = tools
+        && !live
+        && category(&t.name) == Category::Shell
+    {
+        let command = str_of(&t.input, "command");
+        if !command.trim().is_empty() {
+            return one_line(command, 80);
+        }
+    }
+    let mut counts: Vec<(Category, usize)> = Vec::new();
+    let mut edited: Vec<&str> = Vec::new();
+    for t in tools {
+        let c = category(&t.name);
+        if c == Category::Edit {
+            let p =
+                [str_of(&t.input, "file_path"), str_of(&t.input, "notebook_path")].into_iter().find(|p| !p.is_empty()).unwrap_or_default();
+            if edited.contains(&p) {
+                continue;
+            }
+            edited.push(p);
+        }
+        match counts.iter_mut().find(|(k, _)| *k == c) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((c, 1)),
+        }
+    }
+    let n_of = |n: usize, one: &str, many: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {many}") };
+    let clauses: Vec<String> = counts
+        .iter()
+        .map(|&(c, n)| {
+            let verb = |now: &str, then: &str| if live { now.to_owned() } else { then.to_owned() };
+            match c {
+                Category::Read => format!("{} {}", verb("Reading", "Read"), n_of(n, "file", "files")),
+                Category::Search => format!("{} {}", verb("Searching", "Searched"), n_of(n, "time", "times")),
+                Category::List => format!("{} {}", verb("Listing", "Listed"), n_of(n, "directory", "directories")),
+                Category::Shell => format!("{} {}", verb("Running", "Ran"), n_of(n, "command", "commands")),
+                Category::Edit => format!("{} {}", verb("Editing", "Edited"), n_of(n, "file", "files")),
+                Category::Web => format!("{} {}", verb("Searching the web", "Searched the web"), n_of(n, "time", "times")),
+                Category::Mcp => format!("{} {}", verb("Using", "Used"), n_of(n, "integration", "integrations")),
+                Category::Agent => format!("{} {}", verb("Running", "Ran"), n_of(n, "agent", "agents")),
+                Category::Plan if n == 1 => verb("Updating the plan", "Updated the plan"),
+                Category::Plan => format!("{} ({n} times)", verb("Updating the plan", "Updated the plan")),
+                Category::Other => format!("{} {}", verb("Using", "Used"), n_of(n, "tool", "tools")),
+            }
+        })
+        .collect();
+    let lower = |s: &String| {
+        let mut c = s.chars();
+        c.next().map_or_else(String::new, |f| f.to_lowercase().collect::<String>() + c.as_str())
+    };
+    match clauses.as_slice() {
+        [] => n_of(tools.len(), "tool call", "tool calls"),
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {}", lower(b)),
+        [first, rest @ .., last] => {
+            let mid: Vec<String> = rest.iter().map(lower).collect();
+            let mid = if mid.is_empty() { String::new() } else { format!(", {}", mid.join(", ")) };
+            format!("{first}{mid}, and {}", lower(last))
+        },
+    }
+}
+
+/// One call's line, as its verb and its target: ("Read", "main.rs"),
+/// ("", "cargo test") for a command (the command says it all),
+/// ("Tried to edit", "lib.rs") for one that failed.
+pub fn line(tool: &Tool, cwd: Option<&Path>) -> (String, String) {
+    let i = &tool.input;
+    let verb = |now: &str, then: &str, tried: &str| {
+        if !tool.done() {
+            now.to_owned()
+        } else if tool.error {
+            tried.to_owned()
+        } else {
+            then.to_owned()
+        }
+    };
+    let base = |p: &str| Path::new(p).file_name().map_or_else(|| p.to_owned(), |n| n.to_string_lossy().into_owned());
+    let path =
+        || [str_of(i, "file_path"), str_of(i, "notebook_path"), str_of(i, "path")].into_iter().find(|p| !p.is_empty()).unwrap_or_default();
+    match category(&tool.name) {
+        Category::Shell if !str_of(i, "command").trim().is_empty() => (String::new(), one_line(str_of(i, "command"), 80)),
+        Category::Read => (verb("Reading", "Read", "Tried to read"), base(path())),
+        Category::Edit => (verb("Editing", "Edited", "Tried to edit"), base(path())),
+        Category::Search => {
+            let what = [str_of(i, "pattern"), str_of(i, "query")].into_iter().find(|p| !p.is_empty()).unwrap_or_default();
+            (verb("Searching", "Searched", "Tried to search"), one_line(what, 80))
+        },
+        Category::List => (verb("Listing", "Listed", "Tried to list"), short_path(path(), cwd)),
+        Category::Web if tool.name == "WebFetch" => {
+            let url = str_of(i, "url");
+            let url = url.split_once("://").map_or(url, |(_, rest)| rest);
+            (verb("Fetching", "Fetched", "Tried to fetch"), one_line(url, 80))
+        },
+        Category::Web => (verb("Searching the web", "Searched the web", "Tried to search the web"), one_line(str_of(i, "query"), 80)),
+        Category::Agent => ("Subagent".to_owned(), one_line(str_of(i, "description"), 80)),
+        Category::Plan => {
+            let todos = i.get("todos").and_then(Value::as_array);
+            let step = todos
+                .and_then(|t| t.iter().find(|t| str_of(t, "status") == "in_progress"))
+                .map(|t| Some(str_of(t, "activeForm")).filter(|a| !a.is_empty()).unwrap_or_else(|| str_of(t, "content")))
+                .unwrap_or_default();
+            (verb("Updating the plan", "Updated the plan", "Tried to update the plan"), one_line(step, 80))
+        },
+        Category::Mcp => {
+            let (server, name) = tool.name.strip_prefix("mcp__").and_then(|r| r.split_once("__")).unwrap_or(("", &tool.name));
+            (format!("{server} / {}", name.replace('_', " ")), primary_arg(i))
+        },
+        Category::Shell | Category::Other => (tool.name.clone(), primary_arg(i)),
+    }
+}
+
+/// The argument a call of an unknown tool is best told by.
+fn primary_arg(input: &Value) -> String {
+    let arg = ["query", "pattern", "directory", "command", "cmd", "url", "description"]
+        .into_iter()
+        .map(|k| str_of(input, k))
+        .find(|v| !v.trim().is_empty())
+        .unwrap_or_default();
+    one_line(arg, 80)
+}
+
+/// The lines a patch adds and removes.
+pub fn patch_counts(patch: &str) -> (usize, usize) {
+    let body = patch.lines().skip_while(|l| !l.starts_with("@@"));
+    body.fold((0, 0), |(a, r), l| match l.as_bytes().first() {
+        Some(b'+') => (a + 1, r),
+        Some(b'-') => (a, r + 1),
+        _ => (a, r),
+    })
+}
+
 /// A length of time as a turn shows it: "820ms", "4.2s", "42s", "3m 5s", "1h 2m 3s".
 pub fn duration(ms: u64) -> String {
     match ms {
@@ -345,6 +544,43 @@ mod tests {
         assert_eq!(group(&[&a, &a]), "Read 2 files");
         assert_eq!(group(&[&a, &b, &c, &d]), "Ran 1 command, edited 1 file and 1 other action");
         assert_eq!(group(&[&a, &b, &c, &e]), "Ran 1 command, edited 1 file and 2 other actions");
+    }
+
+    #[test]
+    fn run_sentences() {
+        let read = tool("Read", json!({"file_path":"/w/a.rs"}), Some(""));
+        let ran = tool("Bash", json!({"command":"cargo  test\n --all"}), Some(""));
+        let edit = tool("Edit", json!({"file_path":"/w/a.rs"}), Some(""));
+        let grep = tool("Grep", json!({"pattern":"x"}), Some(""));
+        assert_eq!(run_sentence(&[&ran], false), "cargo test --all");
+        assert_eq!(run_sentence(&[&ran], true), "Running 1 command");
+        assert_eq!(run_sentence(&[&read, &read], false), "Read 2 files");
+        assert_eq!(run_sentence(&[&read, &ran], false), "Read 1 file and ran 1 command");
+        assert_eq!(run_sentence(&[&edit, &edit, &ran, &grep], false), "Edited 1 file, ran 1 command, and searched 1 time");
+        assert_eq!(run_icon(&[&read, &read]), "eye");
+        assert_eq!(run_icon(&[&read, &ran]), "wrench");
+    }
+
+    #[test]
+    fn lines() {
+        let cwd = Path::new("/w");
+        let s = |v: &str, t: &str| (v.to_owned(), t.to_owned());
+        assert_eq!(line(&tool("Read", json!({"file_path":"/w/src/a.rs"}), Some("x")), Some(cwd)), s("Read", "a.rs"));
+        assert_eq!(line(&tool("Edit", json!({"file_path":"/w/a.rs"}), None), Some(cwd)), s("Editing", "a.rs"));
+        assert_eq!(line(&tool("Bash", json!({"command":"ls -la"}), Some("")), None), s("", "ls -la"));
+        assert_eq!(line(&tool("WebFetch", json!({"url":"https://x.dev/a"}), Some("")), None), s("Fetched", "x.dev/a"));
+        assert_eq!(
+            line(&tool("mcp__tern__run_service", json!({"command":"npm run dev"}), Some("")), None),
+            s("tern / run service", "npm run dev")
+        );
+        let mut failed = tool("Read", json!({"file_path":"/w/b.rs"}), Some("no"));
+        failed.error = true;
+        assert_eq!(line(&failed, Some(cwd)), s("Tried to read", "b.rs"));
+    }
+
+    #[test]
+    fn patch_line_counts() {
+        assert_eq!(patch_counts("--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n a\n-b\n+B\n+C\n"), (2, 1));
     }
 
     #[test]

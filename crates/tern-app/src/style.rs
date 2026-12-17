@@ -2,7 +2,7 @@
 //! row, a bar) has its own properties: sizes, paddings, colors, a
 //! background image. Out of the box most of them point at a shared token
 //! (`$row_height`, `$bar_background`) or a theme color (`$muted.foreground`),
-//! so the window is consistent; `settings.json` can give any one element its
+//! so the window is consistent; a theme can give any one element its
 //! own value, or point several at a token of the user's own to keep them
 //! alike ([`crate::settings`] reads `tokens` and `elements`).
 //!
@@ -88,7 +88,8 @@ impl Element {
 /// one the code can give: `"{used}"`). `text_transform`
 /// (`uppercase`, `lowercase`, `capitalize`, `none`) applies to the labels
 /// Tern writes (titles, tab names). `line_clamp` wraps text and cuts it
-/// with an ellipsis after that many lines.
+/// with an ellipsis after that many lines. `border_style` is `solid` or
+/// `dashed`.
 pub const BOX: &[Prop] = &[
     ("visible", Num, ""),
     ("grow", Num, ""),
@@ -124,12 +125,14 @@ pub const BOX: &[Prop] = &[
     ("border_bottom_width", Len, ""),
     ("border_left_width", Len, ""),
     ("border", Color, ""),
+    ("border_style", Text, ""),
     ("background", Color, ""),
     ("text", Color, ""),
     ("font_family", Text, ""),
     ("font_size", Len, ""),
     ("font_weight", Num, ""),
     ("italic", Num, ""),
+    ("line_through", Num, ""),
     ("line_height", Len, ""),
     ("opacity", Num, ""),
     ("shadow", Text, ""),
@@ -179,6 +182,33 @@ const ROW: &[Prop] = &[
     ("chevron_color", Color, "$text_muted"),
 ];
 
+/// A row of a side panel (explorer, changes, scratches, shells,
+/// services), as the model picker's: rounded, a light hover.
+const PANEL_ROW: &[Prop] = &[
+    ("height", Len, "$row_height"),
+    ("indent", Len, "$indent"),
+    ("padding_left", Len, "8"),
+    ("padding_right", Len, "8"),
+    ("gap", Len, "8"),
+    ("radius", Len, "6"),
+    ("font_size", Len, "$text_sm"),
+    ("detail_font_size", Len, "$text_xs"),
+    ("text", Color, "$foreground"),
+    ("detail_text", Color, "$muted.foreground"),
+    ("hover_background", Color, "$foreground/9"),
+    ("selected_background", Color, "$foreground/12"),
+    ("selected_text", Color, ""),
+    ("icon_size", Len, "16"),
+    ("chevron_size", Len, "12"),
+    ("chevron_color", Color, "$muted.foreground"),
+];
+
+/// A button in a side panel's title bar or on its row.
+const HEADER_BUTTON: &[Prop] = &[("text", Color, "$muted.foreground"), ("hover_background", Color, "$foreground/10")];
+
+/// A side panel's list of rows.
+const PANEL_LIST: &[Prop] = &[("padding_x", Len, "8"), ("padding_top", Len, "6")];
+
 /// A panel title bar (EXPLORER, CHANGES, …). `title` replaces its text.
 const HEADER: &[Prop] = &[
     ("height", Len, "$bar_height"),
@@ -192,6 +222,8 @@ const HEADER: &[Prop] = &[
     ("count_text", Color, ""),
     ("title", Text, ""),
     ("text_transform", Text, "uppercase"),
+    ("tabbed_margin", Len, "12"),
+    ("tabbed_border", Color, "$foreground/10"),
 ];
 
 /// What a panel shows with nothing in it.
@@ -234,7 +266,7 @@ macro_rules! simple {
 
 /// Elements drawn over other content, not in the window's flow: in a
 /// see-through window they keep a background the color of the window's.
-const OVER_CONTENT: &[&str] = &["floating", "floating_workspace", "drag_chip", "settings.switch.knob", "terminal.find", "terminal.remote"];
+const OVER_CONTENT: &[&str] = &["floating", "drag_chip", "settings.switch.knob", "terminal.find", "terminal.remote"];
 
 /// Properties only the GUI front end draws; others ignore them.
 pub const GUI_ONLY: &[&str] = &[
@@ -268,13 +300,252 @@ pub const ELEMENTS: &[Element] = &[
     Element { name: "agents.header", about: "The agents panel's title bar", groups: &[HEADER] },
     simple!("agents.header.button", "A button in the agents panel's title bar"),
     Element {
+        name: "agents.search.row",
+        about: "The agents panel's search row: Search, Projects, New thread (T3 Code's)",
+        groups: &[&[("padding_x", Len, "8"), ("padding_y", Len, "8"), ("gap", Len, "4")]],
+    },
+    Element {
+        name: "agents.search",
+        about: "The agents panel's Search pill",
+        groups: &[&[
+            ("height", Len, "32"),
+            ("padding_x", Len, "8"),
+            ("gap", Len, "0"),
+            ("radius", Len, "6"),
+            ("font_size", Len, "$text_sm"),
+            ("font_weight", Num, "500"),
+            ("text", Color, "$text_muted"),
+            ("hover_background", Color, "$list.hover.background"),
+        ]],
+    },
+    Element {
+        name: "agents.footer",
+        about: "The agents panel's foot: Settings, Keep Awake, the CPU and memory, and an update when there is one over them",
+        groups: &[&[("padding_x", Len, "8"), ("padding_top", Len, "4"), ("padding_bottom", Len, "8"), ("gap", Len, "2")]],
+    },
+    simple!("agents.footer.button", "A button in the agents panel's foot"),
+    Element {
+        name: "agents.system",
+        about: "The CPU and memory in the agents panel's foot, in words. A click opens the Resources card",
+        groups: &[&[
+            ("height", Len, "$row_height"),
+            ("padding_x", Len, "6"),
+            ("gap", Len, "10"),
+            ("label_gap", Len, "4"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$text_muted"),
+        ]],
+    },
+    Element {
+        name: "agents.system.number",
+        about: "A percent there; `critical` is its color from 95%",
+        groups: &[&[("critical", Color, "$danger.background")]],
+    },
+    Element { name: "agents.footer.update", about: "The agents panel's update pill", groups: &[&[("radius", Len, "9999")]] },
+    Element {
+        name: "details",
+        about: "The details card (⌘⇧B, T3 Code's): the worktree, its repositories, services and scripts; `top` and `right` are its place in the pane",
+        groups: &[&[
+            ("width", Len, "13.75rem"),
+            ("top", Len, "4"),
+            ("right", Len, "12"),
+            ("radius", Len, "13"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$foreground/10"),
+            ("background", Color, "$popover.background"),
+            ("text", Color, "$foreground/80"),
+        ]],
+    },
+    Element { name: "details.section", about: "A part of the details card", groups: &[&[("padding", Len, "0.3125rem")]] },
+    Element {
+        name: "details.line",
+        about: "The line between its parts",
+        groups: &[&[("height", Len, "1"), ("background", Color, "$foreground/8")]],
+    },
+    Element {
+        name: "details.row",
+        about: "A line of the details card: hover_background under the pointer",
+        groups: &[&[
+            ("min_height", Len, "1.75rem"),
+            ("line_height", Len, "1.125rem"),
+            ("padding_y", Len, "0.3125rem"),
+            ("padding_left", Len, "0.375rem"),
+            ("padding_right", Len, "0.25rem"),
+            ("gap", Len, "0.5rem"),
+            ("radius", Len, "8"),
+            ("font_size", Len, "0.8125rem"),
+            ("font_weight", Num, "500"),
+            ("hover_background", Color, "$foreground/8"),
+        ]],
+    },
+    Element { name: "details.split", about: "A line with a menu behind its chevron", groups: &[&[("radius", Len, "8")]] },
+    Element {
+        name: "details.seam",
+        about: "The line before that chevron: hover_background under the pointer",
+        groups: &[&[
+            ("width", Len, "1"),
+            ("height", Len, "1rem"),
+            ("margin_top", Len, "0.375rem"),
+            ("hover_background", Color, "$foreground/14"),
+        ]],
+    },
+    Element {
+        name: "details.more",
+        about: "Where that chevron is clicked",
+        groups: &[&[
+            ("width", Len, "1.375rem"),
+            ("height", Len, "1.75rem"),
+            ("radius", Len, "8"),
+            ("hover_background", Color, "$foreground/5"),
+        ]],
+    },
+    Element {
+        name: "details.chevron",
+        about: "That chevron",
+        groups: &[&[("width", Len, "0.875rem"), ("height", Len, "0.875rem"), ("text", Color, "$text_muted")]],
+    },
+    Element {
+        name: "details.icon",
+        about: "A line's mark; drop puts it at the middle of the name's line",
+        groups: &[&[
+            ("drop", Len, "0.09375rem"),
+            ("width", Len, "0.9375rem"),
+            ("height", Len, "0.9375rem"),
+            ("text", Color, "$text_muted"),
+        ]],
+    },
+    Element {
+        name: "details.numbers",
+        about: "The numbers under a branch or a repository: commits to push, lines added and removed",
+        groups: &[&[("gap", Len, "0.5rem"), ("line_height", Len, "1.0625rem")]],
+    },
+    Element {
+        name: "details.muted",
+        about: "A line's dim words: a worktree, another branch, commits to push, a port",
+        groups: &[&[
+            ("font_size", Len, "0.75rem"),
+            ("font_weight", Num, "400"),
+            ("line_height", Len, "1.0625rem"),
+            ("text", Color, "$text_muted"),
+        ]],
+    },
+    Element {
+        name: "details.added",
+        about: "Lines added since HEAD",
+        groups: &[&[("font_size", Len, "0.75rem"), ("font_weight", Num, "400"), ("text", Color, "$success.background")]],
+    },
+    Element {
+        name: "details.removed",
+        about: "Lines removed since HEAD",
+        groups: &[&[("font_size", Len, "0.75rem"), ("font_weight", Num, "400"), ("text", Color, "$danger.background")]],
+    },
+    Element {
+        name: "details.dot",
+        about: "A running service's dot",
+        groups: &[&[("width", Len, "7"), ("height", Len, "7"), ("radius", Len, "4"), ("background", Color, "$success.background")]],
+    },
+    simple!("details.button", "A small button in a line of the details card"),
+    Element {
+        name: "details.menu",
+        about: "A menu of the details card: `wide_width` for branches and scripts, `label_width` is the most a name takes there",
+        groups: &[&[
+            ("width", Len, "13rem"),
+            ("wide_width", Len, "20rem"),
+            ("label_width", Len, "16rem"),
+            ("radius", Len, "10"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$foreground/14"),
+            ("background", Color, "$popover.background"),
+            ("text", Color, "$foreground/90"),
+            ("shadow", Text, "xl"),
+        ]],
+    },
+    Element {
+        name: "details.menu.search",
+        about: "Its search, a line under it",
+        groups: &[&[
+            ("height", Len, "2.125rem"),
+            ("padding_left", Len, "0.75rem"),
+            ("border_bottom_width", Len, "1"),
+            ("border", Color, "$foreground/10"),
+        ]],
+    },
+    Element {
+        name: "details.menu.list",
+        about: "Its lines, scrolling past max_height",
+        groups: &[&[("padding", Len, "0.25rem"), ("max_height", Len, "20rem")]],
+    },
+    Element {
+        name: "details.menu.row",
+        about: "A line of it",
+        groups: &[&[
+            ("height", Len, "1.75rem"),
+            ("padding_left", Len, "0.5rem"),
+            ("padding_right", Len, "0.375rem"),
+            ("gap", Len, "0.5rem"),
+            ("radius", Len, "6"),
+            ("font_size", Len, "0.8125rem"),
+        ]],
+    },
+    Element {
+        name: "details.menu.detail",
+        about: "What a script runs, a number, at a line's end",
+        groups: &[&[("font_size", Len, "0.75rem"), ("text", Color, "$text_muted")]],
+    },
+    Element {
+        name: "details.menu.line",
+        about: "A line between its parts",
+        groups: &[&[("height", Len, "1"), ("margin_y", Len, "4"), ("background", Color, "$foreground/10")]],
+    },
+    Element {
+        name: "details.menu.note",
+        about: "Nothing to list",
+        groups: &[&[("padding", Len, "0.75rem"), ("font_size", Len, "0.8125rem"), ("text", Color, "$text_muted")]],
+    },
+    Element {
+        name: "script.problem",
+        about: "What is wrong in the script dialog",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$danger.background")]],
+    },
+    Element {
+        name: "pane_header",
+        about: "A pane's header in the Title Only tab layout (T3 Code's): its project, its tab's title, its buttons",
+        groups: &[&[("height", Len, "52"), ("padding_left", Len, "16"), ("padding_right", Len, "12"), ("gap", Len, "8")]],
+    },
+    Element {
+        name: "pane_header.project",
+        about: "The project in a pane's header: its mark and name; click starts a new tab in it",
+        groups: &[&[("gap", Len, "6"), ("font_size", Len, "$text_sm"), ("font_weight", Num, "500"), ("text", Color, "$text_muted")]],
+    },
+    Element {
+        name: "pane_header.slash",
+        about: "The slash between a pane header's project and title",
+        groups: &[&[("font_size", Len, "$text_sm"), ("text", Color, "$text_muted"), ("opacity", Num, "0.6")]],
+    },
+    Element {
+        name: "pane_header.title",
+        about: "A pane header's title: the shown tab's, a menu of the pane's tabs",
+        groups: &[&[("font_size", Len, "$text_sm"), ("font_weight", Num, "500")]],
+    },
+    Element { name: "agents.search.icon", about: "The Search pill's mark", groups: &[&[("size", Len, "16")]] },
+    Element {
         name: "agents.list",
         about: "The agents panel's list of workspaces and agents",
-        groups: &[&[("padding_x", Len, "8"), ("padding_y", Len, "6"), ("gap", Len, "2")]],
+        groups: &[&[("padding_x", Len, "8"), ("padding_y", Len, "6"), ("gap", Len, "0")]],
+    },
+    Element {
+        name: "agents.card",
+        about: "A workspace's group in the agents panel: `space` above it, `pad` inside",
+        groups: &[&[("space", Len, "8"), ("pad", Len, "4")]],
+    },
+    Element {
+        name: "agents.folder.mark",
+        about: "A workspace's name heading its group in the agents panel",
+        groups: &[&[("height", Len, "22"), ("font_size", Len, "$text_sm"), ("font_weight", Num, "600"), ("text", Color, "$text")]],
     },
     Element {
         name: "agents.folder",
-        about: "A workspace in the agents panel and the agent monitor: its folder, the state of its agents that most wants you (`dot_size`), its new tab and close buttons",
+        about: "A workspace in the agents panel: its folder, the state of its agents that most wants you (`dot_size`), its new tab and close buttons",
         groups: &[&[
             ("height", Len, "$bar_height"),
             ("padding_left", Len, "8"),
@@ -286,23 +557,416 @@ pub const ELEMENTS: &[Element] = &[
             ("text", Color, "$text"),
             ("icon_text", Color, "$text_muted"),
             ("dot_size", Len, "0.375rem"),
+            ("caption_height", Len, "28"),
+            ("caption_margin_top", Len, "0"),
             ("hover_background", Color, "$row_hover"),
             ("active_background", Color, ""),
             ("active_text", Color, ""),
+            ("removing_opacity", Num, "0.55"),
         ]],
     },
     Element {
-        name: "agents.tab.worktree",
-        about: "The worktree an agent works in, beside its name in the agents panel (its repository too, when the folder \
-holds several)",
+        name: "agents.folder.caption",
+        about: "A workspace's name in the agents panel, heading its card",
+        groups: &[&[
+            ("font_size", Len, "$text_sm"),
+            ("font_weight", Num, "600"),
+            ("text", Color, "$text"),
+            ("text_transform", Text, "none"),
+        ]],
+    },
+    Element {
+        name: "agents.folder.removing",
+        about: "The line \"Removing…\" under a worktree's name on its card in the agents panel while it is removed",
+        groups: &[&[
+            ("font_size", Len, "$text_xs"),
+            ("font_weight", Num, "400"),
+            ("text", Color, "$text_muted"),
+            ("gap", Len, "6"),
+            ("padding_x", Len, "4"),
+            ("height", Len, "24"),
+        ]],
+    },
+    Element {
+        name: "agents.error",
+        about: "Why removing a worktree failed, under its name on its card in the agents panel",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$danger"), ("padding_x", Len, "6"), ("height", Len, "22")]],
+    },
+    Element {
+        name: "agents.folder.worktree",
+        about: "A worktree's tag, beside its folder's name heading its card in the agents panel (its repository too, when \
+the folder holds several)",
         groups: &[&[
             ("font_size", Len, "$text_xs"),
             ("font_weight", Num, "400"),
             ("text", Color, "$text_muted"),
             ("gap", Len, "3"),
-            ("margin_left", Len, "2"),
-            ("icon_size", Len, "11"),
+            ("padding_x", Len, "5"),
+            ("radius", Len, "4"),
+            ("background", Color, "$foreground/6"),
+            ("icon_size", Len, "10"),
+            ("max_width", Len, "160"),
         ]],
+    },
+    Element {
+        name: "agents.thread",
+        about: "An agent's card in the agents panel's threads view: its title and state, its latest words, its folder, worktree and agent",
+        groups: &[&[
+            ("padding_x", Len, "8"),
+            ("padding_y", Len, "6"),
+            ("gap", Len, "2"),
+            ("radius", Len, "$radius"),
+            ("margin_bottom", Len, "1"),
+            ("settled_opacity", Num, "0.6"),
+        ]],
+    },
+    Element {
+        name: "agents.thread.raised",
+        about: "An agent's card while it is dragged, under the pointer",
+        groups: &[&[
+            ("background", Color, "$agents.background"),
+            ("text", Color, "$text"),
+            ("radius", Len, "$radius"),
+            ("shadow", Text, "lg"),
+        ]],
+    },
+    Element {
+        name: "agents.thread.drop",
+        about: "What letting a dragged card go does to its thread, on the card: Pin, Unpin, Settle, Back to Active, Wake",
+        groups: &[&[
+            ("height", Len, "20"),
+            ("padding_x", Len, "6"),
+            ("radius", Len, "4"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$primary.background/40"),
+            ("background", Color, "$primary.background/10"),
+            ("font_size", Len, "$text_xs"),
+            ("font_weight", Num, "500"),
+            ("text", Color, "$primary.background"),
+        ]],
+    },
+    Element {
+        name: "agents.section",
+        about: "A section's header in the agents panel's threads view (Pinned, Active, Snoozed, Settled): click folds it",
+        groups: &[&[
+            ("height", Len, "32"),
+            ("padding_x", Len, "8"),
+            ("gap", Len, "6"),
+            ("font_size", Len, "$text_xs"),
+            ("font_weight", Num, "500"),
+            ("text", Color, "$text_muted"),
+            ("hover_text", Color, "$text"),
+        ]],
+    },
+    Element {
+        name: "agents.no_match",
+        about: "What the threads list says when Search finds none",
+        groups: &[&[("padding_x", Len, "8"), ("padding_y", Len, "12"), ("font_size", Len, "$text_sm"), ("text", Color, "$text_muted")]],
+    },
+    Element {
+        name: "agents.thread.working",
+        about: "\"Working\" on a thread's card",
+        groups: &[&[("font_weight", Num, "500"), ("text", Color, "$info.background")]],
+    },
+    Element {
+        name: "agents.thread.wakes",
+        about: "When a snoozed thread wakes, on its card, and its clock",
+        groups: &[&[("text", Color, "$info.background"), ("gap", Len, "4"), ("icon_size", Len, "12")]],
+    },
+    Element {
+        name: "agents.thread.woke",
+        about: "\"Woke\" on the card of a thread back from a snooze",
+        groups: &[&[("font_weight", Num, "500"), ("text", Color, "$warning"), ("gap", Len, "4")]],
+    },
+    Element {
+        name: "agents.thread.needs",
+        about: "\"Approval\" on a thread's card",
+        groups: &[&[("font_weight", Num, "500"), ("text", Color, "$warning.background")]],
+    },
+    Element {
+        name: "agents.thread.done",
+        about: "\"Done\" on a thread's card",
+        groups: &[&[("font_weight", Num, "500"), ("text", Color, "$success.background")]],
+    },
+    Element {
+        name: "agents.thread.line",
+        about: "A thread card's line under its title: the agent's latest words (its tool call while it works)",
+        groups: &[&[("gap", Len, "6"), ("min_height", Len, "16")]],
+    },
+    Element {
+        name: "agents.thread.found_user",
+        about: "\"You:\" before the message Search found in a thread, on its card",
+        groups: &[&[("margin_right", Len, "4"), ("text", Color, "$info.background")]],
+    },
+    Element {
+        name: "agents.thread.found_agent",
+        about: "\"Agent:\" before the message Search found in a thread, on its card",
+        groups: &[&[("margin_right", Len, "4"), ("text", Color, "$success.background")]],
+    },
+    Element {
+        name: "agents.thread.found_hit",
+        about: "The words Search found in a thread's message, on its card",
+        groups: &[&[("font_weight", Num, "600"), ("text", Color, "$text")]],
+    },
+    Element { name: "agents.section.count", about: "How many threads a section holds", groups: &[&[("opacity", Num, "0.7")]] },
+    Element { name: "agents.section.chevron", about: "A section's fold mark", groups: &[&[("size", Len, "12")]] },
+    Element {
+        name: "agents.thread.mark",
+        about: "A thread card's project mark (T3 Code's monogram): two letters on its project's color, in a circle",
+        groups: &[&[
+            ("width", Len, "18"),
+            ("height", Len, "18"),
+            ("radius", Len, "9"),
+            ("font_size", Len, "7.5"),
+            ("font_weight", Num, "700"),
+        ]],
+    },
+    Element {
+        name: "agents.thread.meta",
+        about: "A thread card's last line: its folder's mark and name, its worktree or branch (none on the default branch), the agent's icon",
+        groups: &[&[
+            ("gap", Len, "6"),
+            ("min_height", Len, "16"),
+            ("margin_top", Len, "2"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$text_muted"),
+        ]],
+    },
+    Element {
+        name: "agents.thread.meta.icon",
+        about: "The branch mark on a thread card's last line",
+        groups: &[&[("size", Len, "14"), ("text", Color, "$text_muted")]],
+    },
+    Element { name: "agents.thread.agent", about: "The agent's icon at a thread card's right", groups: &[&[("opacity", Num, "0.6")]] },
+    Element {
+        name: "agents.thread.project",
+        about: "A thread card's folder name: whole up to `max_width`, then cut; the branch after it gives way first",
+        groups: &[&[("line_height", Len, "16"), ("font_size", Len, "$text_xs"), ("text", Color, "$text_muted"), ("max_width", Len, "140")]],
+    },
+    Element {
+        name: "agents.thread.branch",
+        about: "A thread card's worktree branch, beside its folder's tag",
+        groups: &[&[("gap", Len, "3"), ("font_size", Len, "$text_xs"), ("text", Color, "$text_muted"), ("icon_size", Len, "11")]],
+    },
+    Element {
+        name: "agents.thread.title",
+        about: "A thread card's title, on its first line",
+        groups: &[&[("font_size", Len, "$text_sm"), ("font_weight", Num, "500")]],
+    },
+    Element {
+        name: "new_session",
+        about: "The new chat dialog: its fields, one under another",
+        groups: &[&[("gap", Len, "16"), ("padding_top", Len, "8")]],
+    },
+    Element { name: "new_session.dialog", about: "How wide the new chat dialog is", groups: &[&[("width", Len, "512")]] },
+    Element {
+        name: "new_session.option",
+        about: "A project (or a worktree) in the new chat dialog's lists: its mark, its name, its path and its branch",
+        groups: &[&[
+            ("gap", Len, "8"),
+            ("font_size", Len, "$text_sm"),
+            ("icon_size", Len, "14"),
+            ("name_max_width", Len, "200"),
+            ("branch_max_width", Len, "150"),
+        ]],
+    },
+    Element { name: "new_session.section", about: "A field with its label", groups: &[&[("gap", Len, "6")]] },
+    Element {
+        name: "new_session.label",
+        about: "A field's name",
+        groups: &[&[
+            ("height", Len, "20"),
+            ("gap", Len, "6"),
+            ("font_size", Len, "$text_xs"),
+            ("font_weight", Num, "500"),
+            ("text", Color, "$muted.foreground"),
+        ]],
+    },
+    Element { name: "new_session.label.button", about: "The button at a label's end", groups: &[&[("text", Color, "$muted.foreground")]] },
+    Element {
+        name: "new_session.optional",
+        about: "The word that a field may stay empty",
+        groups: &[&[("font_weight", Num, "400"), ("opacity", Num, "0.7")]],
+    },
+    Element {
+        name: "new_session.hint",
+        about: "What is to know of what will be made",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$text_muted")]],
+    },
+    Element {
+        name: "new_session.detail",
+        about: "A project's path",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$text_muted")]],
+    },
+    Element {
+        name: "new_session.repos",
+        about: "The repositories of a folder of several that go in the new worktree",
+        groups: &[&[("radius", Len, "8"), ("border_width", Len, "1"), ("border", Color, "$border")]],
+    },
+    Element {
+        name: "new_session.repos.header",
+        about: "Its line, which folds it",
+        groups: &[&[("height", Len, "32"), ("padding_x", Len, "10"), ("gap", Len, "8"), ("font_size", Len, "$text_sm")]],
+    },
+    Element { name: "new_session.repos.icon", about: "Its icons", groups: &[&[("size", Len, "14"), ("text", Color, "$muted.foreground")]] },
+    Element {
+        name: "new_session.repos.count",
+        about: "How many are taken",
+        groups: &[&[
+            ("padding_x", Len, "8"),
+            ("height", Len, "20"),
+            ("radius", Len, "10"),
+            ("font_size", Len, "$text_xs"),
+            ("background", Color, "$foreground/8"),
+        ]],
+    },
+    Element {
+        name: "new_session.repos.list",
+        about: "The repositories",
+        groups: &[&[("gap", Len, "2"), ("padding_x", Len, "6"), ("padding_bottom", Len, "6"), ("font_size", Len, "$text_sm")]],
+    },
+    Element {
+        name: "new_session.agent",
+        about: "The agent field: a click opens the model picker",
+        groups: &[&[
+            ("height", Len, "36"),
+            ("padding_x", Len, "10"),
+            ("radius", Len, "8"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$border"),
+            ("background", Color, "$foreground/4"),
+            ("hover_background", Color, "$foreground/8"),
+        ]],
+    },
+    Element {
+        name: "new_session.account",
+        about: "A Claude account to run as: its name and usage; the one picked is `on`",
+        groups: &[&[
+            ("padding_x", Len, "10"),
+            ("padding_y", Len, "8"),
+            ("gap", Len, "10"),
+            ("radius", Len, "8"),
+            ("font_size", Len, "$text_sm"),
+            ("font_weight", Num, "500"),
+            ("hover_background", Color, "$row_hover"),
+            ("on_background", Color, "$row_selected"),
+        ]],
+    },
+    Element {
+        name: "new_session.agent.field",
+        about: "What is in it: the agent, its model and level, and where it opens",
+        groups: &[&[("gap", Len, "8"), ("font_size", Len, "$text_sm"), ("font_weight", Num, "500")]],
+    },
+    Element {
+        name: "new_session.agent.detail",
+        about: "The model and the level",
+        groups: &[&[("font_weight", Num, "400"), ("text", Color, "$muted.foreground")]],
+    },
+    Element { name: "new_session.agent.icon", about: "Its icons", groups: &[&[("size", Len, "14"), ("text", Color, "$muted.foreground")]] },
+    Element { name: "dialog.snooze.body", about: "The Snooze dialog's fields, one under another", groups: &[&[("gap", Len, "16")]] },
+    Element {
+        name: "dialog.snooze.option",
+        about: "A choice in it: the one picked is `on`",
+        groups: &[&[
+            ("height", Len, "28"),
+            ("radius", Len, "$radius"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$border"),
+            ("font_size", Len, "$text_sm"),
+            ("hover_background", Color, "$row_hover"),
+            ("on_border", Color, "$primary.background"),
+            ("on_background", Color, "$primary.background/12"),
+        ]],
+    },
+    Element {
+        name: "agents.folder.hidden",
+        about: "\"hidden\" beside a folder's name in the agents panel: hidden by its workspace picker, shown since it is active or an agent waits",
+        groups: &[&[
+            ("font_size", Len, "$text_xs"),
+            ("font_weight", Num, "400"),
+            ("text", Color, "$text_muted"),
+            ("padding_x", Len, "5"),
+            ("margin_left", Len, "6"),
+            ("radius", Len, "4"),
+            ("border", Color, "$border"),
+            ("border_width", Len, "1"),
+        ]],
+    },
+    Element {
+        name: "agents.pick",
+        about: "The agents panel's Projects menu: which projects' threads it lists",
+        groups: &[&[("width", Len, "280"), ("gap", Len, "0")]],
+    },
+    Element {
+        name: "agents.pick.marks",
+        about: "The marks of the projects the agents panel is filtered to, on its Projects button: stacked like avatars, +N for the rest",
+        // What the last mark runs on past its slot: mark width less slot width.
+        groups: &[&[("padding_right", Len, "8")]],
+    },
+    Element {
+        name: "agents.pick.slot",
+        about: "The room a mark takes in that stack: narrower than the mark, which runs on under the next one",
+        groups: &[&[("width", Len, "14")]],
+    },
+    Element {
+        name: "agents.pick.mark",
+        about: "A project's mark in that stack (or +N, how many more), over the one before it, ringed in the panel's color",
+        groups: &[&[
+            // A fixed square, so a wide monogram (WH) keeps it round.
+            ("width", Len, "22"),
+            ("height", Len, "22"),
+            ("radius", Len, "11"),
+            ("border_width", Len, "2"),
+            ("font_size", Len, "7.5"),
+            ("font_weight", Num, "700"),
+        ]],
+    },
+    Element {
+        name: "agents.pick.search",
+        about: "The Projects menu's search field, a line under it",
+        groups: &[&[
+            ("height", Len, "36"),
+            ("margin_x", Len, "8"),
+            ("margin_bottom", Len, "4"),
+            ("border_bottom_width", Len, "1"),
+            ("border", Color, "$info.background"),
+        ]],
+    },
+    Element { name: "agents.pick.list", about: "The Projects menu's projects", groups: &[&[("max_height", Len, "360")]] },
+    Element {
+        name: "agents.pick.row",
+        about: "A row of the Projects menu: a project's mark and name, Add project, All projects",
+        groups: &[&[
+            ("height", Len, "32"),
+            ("padding_x", Len, "8"),
+            ("gap", Len, "8"),
+            ("radius", Len, "6"),
+            ("font_size", Len, "$text_sm"),
+            ("text", Color, "$text"),
+            ("hover_background", Color, "$row_hover"),
+        ]],
+    },
+    Element {
+        name: "agents.pick.check",
+        about: "The tick on the mark of what the Projects menu shows",
+        groups: &[&[
+            ("width", Len, "12"),
+            ("height", Len, "12"),
+            ("radius", Len, "6"),
+            ("background", Color, "$info.background"),
+            ("text", Color, "#ffffff"),
+            ("icon_size", Len, "9"),
+        ]],
+    },
+    Element {
+        name: "agents.pick.note",
+        about: "Small muted text in the Projects menu",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$text_muted"), ("padding_x", Len, "8"), ("padding_y", Len, "4")]],
+    },
+    Element {
+        name: "agents.pick.alert",
+        about: "The dot on the agents panel's settings button: an agent of a hidden folder waits for the user",
+        groups: &[&[("width", Len, "6"), ("height", Len, "6"), ("radius", Len, "3"), ("background", Color, "$danger")]],
     },
     Element {
         name: "agents.guide",
@@ -316,7 +980,7 @@ holds several)",
     },
     Element {
         name: "agents.tab",
-        about: "A terminal running an agent, under its workspace. `hidden_text` colors one its pane doesn't show",
+        about: "A terminal running an agent, under its workspace, tinted by its state (`working_background`, `needs_background`, `done_background`). `hidden_text` colors one its pane doesn't show",
         groups: &[&[
             ("height", Len, "$bar_height"),
             ("padding_left", Len, "8"),
@@ -326,7 +990,9 @@ holds several)",
             ("font_size", Len, "$text_sm"),
             ("text", Color, "$text"),
             ("hidden_text", Color, "$text_muted"),
-            ("working_opacity", Num, "0.7"),
+            ("working_background", Color, ""),
+            ("needs_background", Color, ""),
+            ("done_background", Color, ""),
             ("done_weight", Num, "600"),
             ("hover_background", Color, "$row_hover"),
             ("selected_background", Color, "$row_selected"),
@@ -336,9 +1002,9 @@ holds several)",
     },
     Element {
         name: "agents.recent",
-        about: "Under an agent's name: the last line of its latest reply, so you can follow it without opening its tab. `padding_left` lines it up with the name. The row grows to fit it (`agents.tab`'s `height` is then its least, `recent_padding_y` its padding)",
+        about: "Under an agent's name: the last line of its latest reply, so you can follow it without opening its tab. `padding_left` indents it (0: flush with the icon). The row grows to fit it (`agents.tab`'s `height` is then its least, `recent_padding_y` its padding)",
         groups: &[&[
-            ("padding_left", Len, "20"),
+            ("padding_left", Len, "0"),
             ("font_size", Len, "$text_xs"),
             ("font_weight", Num, "400"),
             ("text", Color, "$text_muted"),
@@ -348,7 +1014,7 @@ holds several)",
         name: "agents.recent.tool",
         about: "Under an agent's latest reply line: the tool it called after it (\"Running cargo test\")",
         groups: &[&[
-            ("padding_left", Len, "20"),
+            ("padding_left", Len, "0"),
             ("font_size", Len, "$text_xs"),
             ("font_weight", Num, "400"),
             ("text", Color, "$text_muted"),
@@ -392,39 +1058,6 @@ holds several)",
         groups: &[&[("size", Len, "5"), ("background", Color, "$muted.foreground")]],
     },
     simple!("agents.button", "The buttons on a workspace or agent row (new tab, close)"),
-    Element {
-        name: "floating_workspace",
-        about: "The floating workspace (⌘⌥A) over the window's content: `inset` is its distance from the content's edges",
-        groups: &[&[
-            ("inset", Len, "40"),
-            ("radius", Len, "$radius_lg"),
-            ("background", Color, "$background"),
-            ("border", Color, "$border"),
-            ("border_width", Len, "1"),
-            ("shadow", Text, "lg"),
-        ]],
-    },
-    Element {
-        name: "floating_workspace.backdrop",
-        about: "What dims the window behind the floating workspace; a click on it hides the floating workspace",
-        groups: &[&[("background", Color, "$overlay")]],
-    },
-    Element {
-        name: "floating_workspace.header",
-        about: "The floating workspace's bar: its folder and its close button",
-        groups: &[&[
-            ("height", Len, "$bar_height"),
-            ("padding_left", Len, "12"),
-            ("padding_right", Len, "4"),
-            ("gap", Len, "6"),
-            ("font_size", Len, "$text_xs"),
-            ("text", Color, "$text_muted"),
-            ("icon_text", Color, "$text_muted"),
-            ("border", Color, "$border"),
-            ("border_bottom_width", Len, "1"),
-        ]],
-    },
-    simple!("floating_workspace.button", "The floating workspace's close button"),
     Element { name: "workspace", about: "One workspace: its panels and tabs", groups: &[&[("background", Color, "$background")], IMAGE] },
     Element {
         name: "title_bar",
@@ -442,9 +1075,63 @@ holds several)",
             ("status_gap", Len, "16"),
             ("buttons_gap", Len, "2"),
             ("buttons_padding", Len, "6"),
+            // macOS: no bar of its own (`merged: 0` brings it back); the traffic
+            // lights sit over the window's top left, which keeps `traffic_inset`
+            // free, and its buttons are in the agents panel's foot and the view menu.
+            ("merged", Num, "1"),
+            ("traffic_inset", Len, "76"),
+            // Where the first of them starts, as a window opens.
+            ("traffic_left", Len, "14"),
+            // The space over the panes' top tab bars, with nothing above them.
+            ("top_gap", Len, "6"),
         ]],
     },
     simple!("title_bar.button", "A button in the title bar: a panel's, or Settings"),
+    Element {
+        name: "window_menu",
+        about: "A list of switches in a popover (the Widgets list)",
+        groups: &[&[("width", Len, "264"), ("padding", Len, "2"), ("gap", Len, "1")]],
+    },
+    Element {
+        name: "window_menu.caption",
+        about: "Its name, over it",
+        groups: &[&[
+            ("padding_x", Len, "8"),
+            ("padding_top", Len, "6"),
+            ("padding_bottom", Len, "4"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$text_muted"),
+        ]],
+    },
+    Element {
+        name: "window_menu.item",
+        about: "A row of it: an icon, its name, and a switch at its end",
+        groups: &[&[
+            ("height", Len, "32"),
+            ("padding_x", Len, "8"),
+            ("gap", Len, "10"),
+            ("radius", Len, "$radius"),
+            ("font_size", Len, "$text_sm"),
+            ("text", Color, "$text"),
+            ("hover_background", Color, "$row_hover"),
+            ("icon_size", Len, "16"),
+            ("icon_text", Color, "$text_muted"),
+        ]],
+    },
+    Element {
+        name: "window_menu.switch",
+        about: "A row's switch: on (`on_background`) while what it names shows",
+        groups: &[&[
+            ("width", Len, "28"),
+            ("height", Len, "16"),
+            ("radius", Len, "9999"),
+            ("padding", Len, "2"),
+            ("background", Color, "$muted.foreground/30"),
+            ("on_background", Color, "$primary.background"),
+            ("knob", Color, "$background"),
+            ("knob_size", Len, "12"),
+        ]],
+    },
     Element {
         name: "caffeine.mode",
         about: "A mode in the title bar cup's menu (keep the computer awake): its name over what it does",
@@ -503,49 +1190,133 @@ holds several)",
     },
     simple!("tool_strip.button", "A button in a tool strip"),
     Element { name: "explorer", about: "The file explorer panel", groups: &[PANEL, &[("start_width", Len, "250")], IMAGE] },
+    Element {
+        name: "right_panel",
+        about: "The panel on the right: a row of tabs over the one shown (T3 Code's)",
+        groups: &[&[("background", Color, "$background")]],
+    },
+    Element {
+        name: "right_panel.bar",
+        about: "Its row of tabs, in line with the panes' tab bar",
+        groups: &[&[("height", Len, "44"), ("padding_left", Len, "8"), ("padding_right", Len, "4"), ("gap", Len, "4")]],
+    },
+    Element {
+        name: "right_panel.tab",
+        about: "A tab in it: a panel's icon and name; the one shown is `active`",
+        groups: &[&[
+            ("height", Len, "28"),
+            ("padding_left", Len, "8"),
+            ("padding_right", Len, "6"),
+            ("gap", Len, "6"),
+            ("radius", Len, "8"),
+            ("border_width", Len, "1"),
+            ("border", Color, "transparent"),
+            ("font_size", Len, "$text_sm"),
+            ("text", Color, "$text_muted"),
+            ("icon_size", Len, "14"),
+            ("active_background", Color, "$muted"),
+            ("active_border", Color, "$border"),
+            ("active_text", Color, "$foreground"),
+            ("hover_background", Color, "$row_hover"),
+        ]],
+    },
+    Element {
+        name: "right_panel.empty",
+        about: "The panels to open, in the right panel while it has no tab",
+        groups: &[&[("width", Len, "220"), ("gap", Len, "2")]],
+    },
+    Element {
+        name: "right_panel.empty.title",
+        about: "The line over them",
+        groups: &[&[("padding_x", Len, "10"), ("padding_bottom", Len, "8"), ("font_size", Len, "$text_sm"), ("font_weight", Num, "500")]],
+    },
+    Element {
+        name: "right_panel.empty.key",
+        about: "The letter that opens it",
+        groups: &[&[
+            ("width", Len, "20"),
+            ("height", Len, "20"),
+            ("radius", Len, "4"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$muted.foreground"),
+            ("background", Color, "$muted"),
+        ]],
+    },
+    Element {
+        name: "right_panel.empty.row",
+        about: "One of them",
+        groups: &[&[
+            ("height", Len, "32"),
+            ("padding_x", Len, "10"),
+            ("gap", Len, "10"),
+            ("radius", Len, "8"),
+            ("font_size", Len, "$text_sm"),
+            ("hover_background", Color, "$row_hover"),
+        ]],
+    },
+    Element {
+        name: "menu.row",
+        about: "A row with an icon in a menu (the + of the right panel)",
+        groups: &[&[("width", Len, "200"), ("gap", Len, "10"), ("icon_size", Len, "15"), ("icon_text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "menu.row.key",
+        about: "The keys at such a row's end",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$muted.foreground")]],
+    },
     Element { name: "explorer.header", about: "The explorer's title bar (its title is the folder's name)", groups: &[HEADER] },
-    simple!("explorer.header.button", "A button in the explorer's title bar"),
-    Element { name: "explorer.list", about: "The explorer's list of rows", groups: &[LIST] },
-    Element { name: "explorer.row", about: "A file or folder in the explorer", groups: &[ROW, &[("focus_border", Color, "$ring")]] },
+    Element { name: "explorer.header.button", about: "A button in the explorer's title bar", groups: &[HEADER_BUTTON] },
+    Element {
+        name: "explorer.search",
+        about: "The explorer's search field: in its title bar under a tab, else on a row of its own",
+        groups: &[&[
+            ("height", Len, "26"),
+            ("padding_x", Len, "6"),
+            ("radius", Len, "6"),
+            ("font_size", Len, "$text_sm"),
+            ("text", Color, "$foreground"),
+            ("icon_size", Len, "14"),
+            ("icon_color", Color, "$text_muted"),
+            ("hover_background", Color, "$row_hover"),
+        ]],
+    },
+    Element {
+        name: "explorer.search.row",
+        about: "The row under the explorer's title bar its search field is on, unless a tab holds the explorer",
+        groups: &[&[("padding_x", Len, "8"), ("padding_bottom", Len, "4")]],
+    },
+    Element {
+        name: "explorer.no_match",
+        about: "What the explorer says when its search finds no file",
+        groups: &[&[("padding_x", Len, "18"), ("padding_y", Len, "8"), ("font_size", Len, "$text_sm"), ("text", Color, "$text_muted")]],
+    },
+    Element { name: "explorer.list", about: "The explorer's list of rows", groups: &[PANEL_LIST] },
+    Element { name: "explorer.row", about: "A file or folder in the explorer", groups: &[PANEL_ROW, &[("focus_border", Color, "$ring")]] },
     Element {
         name: "changes",
         about: "The git changes panel",
         groups: &[PANEL, &[("start_width", Len, "300"), ("start_height", Len, "260")], IMAGE],
     },
     Element { name: "changes.header", about: "The changes panel's title bar", groups: &[HEADER] },
-    simple!("changes.header.button", "A button in the changes panel's title bar"),
-    Element { name: "changes.list", about: "The changes panel's list of rows", groups: &[LIST] },
-    Element { name: "changes.row", about: "A repository or changed file", groups: &[ROW] },
+    Element { name: "changes.header.button", about: "A button in the changes panel's title bar", groups: &[HEADER_BUTTON] },
+    Element { name: "changes.list", about: "The changes panel's list of rows", groups: &[PANEL_LIST] },
+    Element { name: "changes.row", about: "A repository or changed file", groups: &[PANEL_ROW] },
     Element { name: "changes.empty", about: "What the changes panel shows without repositories", groups: &[EMPTY] },
     simple!("changes.check", "A file's or repository's checkbox in the changes panel: the checked files are committed"),
     Element {
         name: "changes.commit",
-        about: "The changes panel's commit box, under its list: the message, Amend, the Commit button",
+        about: "The changes panel's commit box, a footer under its list: the message, Amend, the Commit button",
         groups: &[&[
-            ("padding", Len, "8"),
-            ("gap", Len, "6"),
-            ("border", Color, "$border"),
+            ("padding_x", Len, "12"),
+            ("padding_y", Len, "10"),
+            ("gap", Len, "8"),
+            ("border", Color, "$foreground/10"),
             ("border_top_width", Len, "1"),
+            ("background", Color, "$muted/40"),
             ("font_size", Len, "$text_sm"),
         ]],
     },
-    simple!("changes.commit.button", "The commit box's Amend switch"),
-    Element {
-        name: "changes_review",
-        about: "The Review Changes dialog's body: the changes list and commit box beside the selected file's diff",
-        groups: &[&[("border", Color, "$border"), ("border_width", Len, "1"), ("radius", Len, "$radius")]],
-    },
-    Element {
-        name: "changes_review.side",
-        about: "The Review Changes dialog's side: the changes list and the commit box",
-        groups: &[&[
-            ("start_width", Len, "340"),
-            ("background", Color, "$panel_background"),
-            ("border", Color, "$border"),
-            ("border_right_width", Len, "1"),
-        ]],
-    },
-    Element { name: "changes_review.empty", about: "What the Review Changes dialog shows with no file selected", groups: &[EMPTY] },
+    Element { name: "changes.commit.button", about: "The commit box's Amend switch", groups: &[HEADER_BUTTON] },
     Element {
         name: "changes.commit.count",
         about: "How many files the commit box will commit",
@@ -561,6 +1332,26 @@ holds several)",
         about: "The commit the commit box last made",
         groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$text_muted")]],
     },
+    Element {
+        name: "browser",
+        about: "A browser tab: a web page with its bar",
+        groups: &[&[("background", Color, "$background"), ("font_size", Len, "$text_sm")]],
+    },
+    Element {
+        name: "browser.toolbar",
+        about: "A browser tab's bar: back, forward, reload, the address field",
+        groups: &[&[
+            ("height", Len, "$bar_height"),
+            ("padding_x", Len, "6"),
+            ("gap", Len, "4"),
+            ("background", Color, "$tab_bar_background"),
+            ("border", Color, "$border"),
+            ("border_bottom_width", Len, "1"),
+        ]],
+    },
+    simple!("browser.address", "A browser tab's address field"),
+    simple!("browser.button", "A button in a browser tab's bar"),
+    Element { name: "browser.message", about: "What a browser tab shows without its page (an error)", groups: &[EMPTY] },
     Element {
         name: "git_log",
         about: "The Git Log tab: the history of the workspace's repositories, with its graph",
@@ -700,9 +1491,9 @@ holds several)",
     Element { name: "git_log.file", about: "A file of the selected commit: clicking it shows its diff", groups: &[ROW] },
     Element { name: "scratches", about: "The scratch files panel", groups: &[PANEL, &[("start_height", Len, "220")], IMAGE] },
     Element { name: "scratches.header", about: "The scratches panel's title bar", groups: &[HEADER] },
-    simple!("scratches.header.button", "A button in the scratches panel's title bar"),
-    Element { name: "scratches.list", about: "The scratches panel's list of rows", groups: &[LIST] },
-    Element { name: "scratches.row", about: "A scratch file", groups: &[ROW] },
+    Element { name: "scratches.header.button", about: "A button in the scratches panel's title bar", groups: &[HEADER_BUTTON] },
+    Element { name: "scratches.list", about: "The scratches panel's list of rows", groups: &[PANEL_LIST] },
+    Element { name: "scratches.row", about: "A scratch file", groups: &[PANEL_ROW] },
     Element { name: "scratches.empty", about: "What the scratches panel shows without files", groups: &[EMPTY] },
     Element {
         name: "shells",
@@ -710,9 +1501,9 @@ holds several)",
         groups: &[PANEL, &[("start_height", Len, "180")], IMAGE],
     },
     Element { name: "shells.header", about: "The shells panel's title bar", groups: &[HEADER] },
-    simple!("shells.header.button", "A button in the shells panel's title bar"),
-    Element { name: "shells.list", about: "The shells panel's list of rows", groups: &[LIST] },
-    Element { name: "shells.row", about: "A shell: the command it runs and how long it has run", groups: &[ROW] },
+    Element { name: "shells.header.button", about: "A button in the shells panel's title bar", groups: &[HEADER_BUTTON] },
+    Element { name: "shells.list", about: "The shells panel's list of rows", groups: &[PANEL_LIST] },
+    Element { name: "shells.row", about: "A shell: the command it runs and how long it has run", groups: &[PANEL_ROW] },
     Element { name: "shells.empty", about: "What the shells panel shows without shells", groups: &[EMPTY] },
     Element {
         name: "services",
@@ -720,56 +1511,238 @@ holds several)",
         groups: &[PANEL, &[("start_height", Len, "160")], IMAGE],
     },
     Element { name: "services.header", about: "The services panel's title bar", groups: &[HEADER] },
-    simple!("services.header.button", "A button in the services panel's title bar"),
-    Element { name: "services.list", about: "The services panel's list of rows", groups: &[LIST] },
-    Element { name: "services.row", about: "A service: its name, command, ports and state, with Restart and Stop", groups: &[ROW] },
-    simple!("services.row.button", "A button on a service's row: open its port, restart, stop"),
+    Element { name: "services.header.button", about: "A button in the services panel's title bar", groups: &[HEADER_BUTTON] },
+    Element { name: "services.list", about: "The services panel's list of rows", groups: &[PANEL_LIST] },
+    Element { name: "services.row", about: "A service: its name, command, ports and state, with Restart and Stop", groups: &[PANEL_ROW] },
+    Element {
+        name: "services.row.button",
+        about: "A button on a service's row: restart, stop (shown under the pointer)",
+        groups: &[HEADER_BUTTON],
+    },
+    Element {
+        name: "services.row.port",
+        about: "A service's ports: opens the first",
+        groups: &[&[
+            ("height", Len, "20"),
+            ("padding_x", Len, "6"),
+            ("radius", Len, "4"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$muted.foreground"),
+            ("background", Color, "$muted"),
+            ("hover_background", Color, "$foreground/12"),
+        ]],
+    },
     Element { name: "services.empty", about: "What the services panel shows without services", groups: &[EMPTY] },
     Element {
         name: "chat",
         about: "A Claude chat tab: its timeline over the message box",
         groups: &[&[("background", Color, "$background")], IMAGE],
     },
-    Element { name: "chat.timeline", about: "The chat's conversation, which scrolls", groups: &[&[("padding_top", Len, "16")]] },
+    Element { name: "chat.timeline", about: "The chat's conversation, which scrolls", groups: &[&[("padding_top", Len, "0")]] },
     Element {
-        name: "chat.empty",
-        about: "What a chat shows before its first message",
-        groups: &[&[("gap", Len, "8"), ("font_size", Len, "$text_sm"), ("text", Color, "$text_muted")]],
+        name: "chat.fade",
+        about: "Where the conversation fades out as it scrolls under the tab bar, into `color`",
+        groups: &[&[("height", Len, "24"), ("color", Color, "$background")]],
     },
-    Element {
-        name: "chat.empty.icon",
-        about: "The empty chat's icon",
-        groups: &[&[("width", Len, "28"), ("height", Len, "28"), ("text", Color, "$text_muted")]],
-    },
-    Element { name: "chat.empty.note", about: "The empty chat's second line", groups: &[&[("font_size", Len, "$text_xs")]] },
     Element {
         name: "chat.lane",
         about: "The column a chat's rows and message box sit in, centered",
-        groups: &[&[("max_width", Len, "760"), ("padding_x", Len, "20")]],
+        groups: &[&[("max_width", Len, "784"), ("padding_x", Len, "24")]],
     },
-    Element { name: "chat.row", about: "A line of the chat: a message, a notice, a request", groups: &[&[("padding_bottom", Len, "16")]] },
+    Element {
+        name: "chat.row",
+        about: "A line of the chat: a message, a notice, a request; the space under it is the chat's",
+        groups: &[&[("padding_bottom", Len, "16")]],
+    },
     Element {
         name: "chat.reply",
         about: "Claude's reply (Markdown)",
-        groups: &[&[("padding_top", Len, "8"), ("padding_bottom", Len, "12"), ("font_size", Len, "$text_sm")]],
-    },
-    Element {
-        name: "chat.work",
-        about: "A line of Claude's work: a tool call, a run of them, its thinking",
-        groups: &[&[("padding_bottom", Len, "2")]],
+        groups: &[&[("font_size", Len, "$text_sm"), ("text", Color, "$foreground/90")]],
     },
     Element {
         name: "chat.user",
-        about: "The user's message, in a bubble",
+        about: "The user's message, in a bubble on the right",
         groups: &[&[
-            ("max_width", Len, "600"),
-            ("padding_x", Len, "14"),
+            ("max_width", Len, "588"),
+            ("padding_x", Len, "12"),
+            ("padding_y", Len, "12"),
+            ("radius", Len, "16"),
+            ("border_width", Len, "0"),
+            ("border", Color, "$foreground/6"),
+            ("background", Color, "$foreground/7"),
+            ("text", Color, "$foreground"),
+            ("font_size", Len, "$text_sm"),
+            ("found_border", Color, "$warning.background"),
+        ]],
+    },
+    Element {
+        name: "chat.diffs",
+        about: "The files a finished turn changed, under its last reply: a card of rows",
+        groups: &[&[
+            ("padding", Len, "8"),
+            ("gap", Len, "2"),
+            ("radius", Len, "8"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$foreground/9"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$muted.foreground"),
+        ]],
+    },
+    Element {
+        name: "chat.diffs.header",
+        about: "A turn diff's N changed files and its counts",
+        groups: &[&[("gap", Len, "6"), ("padding_x", Len, "4"), ("padding_bottom", Len, "4")]],
+    },
+    Element { name: "chat.diffs.row", about: "A changed file's line: the file, and its diff toggle", groups: &[&[("gap", Len, "2")]] },
+    Element {
+        name: "chat.diffs.file",
+        about: "A changed file: its icon, name, folder and counts; it opens the file",
+        groups: &[&[
+            ("gap", Len, "6"),
+            ("min_width", Len, "0"),
+            ("height", Len, "1.5rem"),
+            ("padding_x", Len, "4"),
+            ("radius", Len, "6"),
+            ("hover_background", Color, "$foreground/5"),
+        ]],
+    },
+    Element { name: "chat.diffs.name", about: "A changed file's name", groups: &[&[("text", Color, "$foreground")]] },
+    Element { name: "chat.diffs.dir", about: "A changed file's folder, dim", groups: &[&[("text", Color, "$muted.foreground")]] },
+    Element { name: "chat.diffs.patches", about: "A changed file's edits, opened: a diff each", groups: &[&[("padding_left", Len, "8")]] },
+    Element {
+        name: "chat.find",
+        about: "Find in chat (⌘F): the bar over the chat's top right corner, and the matches it marks in replies",
+        groups: &[&[
+            ("top", Len, "8"),
+            ("right", Len, "16"),
+            ("width", Len, "340"),
+            ("padding_x", Len, "8"),
+            ("padding_y", Len, "4"),
+            ("gap", Len, "4"),
+            ("radius", Len, "8"),
+            ("background", Color, "$popover/95"),
+            ("border", Color, "$border"),
+            ("border_width", Len, "1"),
+            ("shadow", Text, "md"),
+            ("icon_size", Len, "14"),
+            ("icon_color", Color, "$muted.foreground"),
+            ("match_background", Color, "$warning.background/35"),
+            ("current_background", Color, "$warning.background/80"),
+        ]],
+    },
+    Element {
+        name: "chat.find.count",
+        about: "The find bar's 3/12, or No results",
+        groups: &[&[("padding_x", Len, "4"), ("font_size", Len, "$text_xs"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "chat.find.divider",
+        about: "A hairline between the find bar's parts",
+        groups: &[&[("width", Len, "1"), ("height", Len, "16"), ("margin_x", Len, "2"), ("background", Color, "$border")]],
+    },
+    simple!("chat.find.button", "The find bar's previous, next and close buttons"),
+    Element {
+        name: "chat.queued",
+        about: "A message waiting for the running turn to end, at the end of the conversation: a dashed bubble, not filled, as it isn't sent yet",
+        groups: &[&[
+            ("max_width", Len, "588"),
+            ("padding_x", Len, "12"),
             ("padding_y", Len, "10"),
             ("radius", Len, "16"),
-            ("background", Color, "$muted"),
-            ("text", Color, "$text"),
+            ("border_width", Len, "1"),
+            ("border_style", Text, "dashed"),
+            ("border", Color, "$muted.foreground/45"),
+            ("text", Color, "$foreground/80"),
             ("font_size", Len, "$text_sm"),
         ]],
+    },
+    Element {
+        name: "chat.queued.label",
+        about: "Over the waiting messages: Queued, sends after this turn (or Paused, not sent)",
+        groups: &[&[
+            ("height", Len, "1.25rem"),
+            ("gap", Len, "6"),
+            ("margin_bottom", Len, "6"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$muted.foreground"),
+        ]],
+    },
+    Element { name: "chat.queued.label.icon", about: "That line's icon", groups: &[&[("size", Len, "0.75rem")]] },
+    Element {
+        name: "chat.queued.controls",
+        about: "Under a waiting message: Steer (or Send), Edit and Remove",
+        groups: &[&[("height", Len, "1.5rem"), ("gap", Len, "2"), ("margin_top", Len, "2")]],
+    },
+    Element {
+        name: "chat.queued.editor",
+        about: "A waiting message being edited in place: its box, then Cancel and Save",
+        groups: &[&[("max_width", Len, "588"), ("gap", Len, "6")]],
+    },
+    Element {
+        name: "chat.queued.editor.box",
+        about: "The box a waiting message is edited in",
+        groups: &[&[
+            ("padding_x", Len, "12"),
+            ("padding_y", Len, "8"),
+            ("radius", Len, "16"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$ring"),
+            ("background", Color, "$background"),
+            ("font_size", Len, "$text_sm"),
+            ("text", Color, "$foreground"),
+        ]],
+    },
+    Element { name: "chat.queued.editor.buttons", about: "Under that box: what it is, Cancel and Save", groups: &[&[("gap", Len, "4")]] },
+    Element {
+        name: "chat.queued.editor.title",
+        about: "Editing queued message",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "chat.user.meta",
+        about: "The buttons under the user's message, shown under the pointer",
+        groups: &[&[("height", Len, "1.5rem"), ("gap", Len, "4"), ("margin_top", Len, "2")]],
+    },
+    Element {
+        name: "chat.controls",
+        about: "The buttons under a turn's last reply (copy): always shown on the latest, under the pointer on others",
+        groups: &[&[("height", Len, "1.25rem"), ("gap", Len, "4"), ("margin_top", Len, "8"), ("margin_left", Len, "-5")]],
+    },
+    Element { name: "chat.control", about: "A button under a message or a reply", groups: &[&[("text", Color, "$muted.foreground/80")]] },
+    Element {
+        name: "chat.time",
+        about: "A message's time beside its buttons (its whole date as a tooltip)",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$muted.foreground/80"), ("margin_left", Len, "4")]],
+    },
+    Element {
+        name: "chat.control.copied",
+        about: "A copy button just after it copied: a check",
+        groups: &[&[("text", Color, "$success")]],
+    },
+    Element {
+        name: "chat.control.on",
+        about: "A code block button that is on (Wrap lines)",
+        groups: &[&[("background", Color, "$accent"), ("text", Color, "$accent.foreground")]],
+    },
+    Element {
+        name: "chat.mention.icon",
+        about: "A file's mark in the @ mention list",
+        groups: &[&[("size", Len, "0.875rem"), ("margin_right", Len, "8"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "chat.mention.name",
+        about: "A file's name in the @ mention list (its folder follows, dim)",
+        groups: &[&[("margin_right", Len, "8"), ("font_size", Len, "$text_sm")]],
+    },
+    Element {
+        name: "chat.code.actions",
+        about: "In a code block's corner: its language and Copy",
+        groups: &[&[("gap", Len, "4"), ("padding_left", Len, "8")]],
+    },
+    Element {
+        name: "chat.code.lang",
+        about: "A code block's language",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$muted.foreground")]],
     },
     Element {
         name: "chat.meta",
@@ -777,9 +1750,138 @@ holds several)",
         groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$text_muted")]],
     },
     Element {
+        name: "chat.bar",
+        about: "A turn's bar under its message: \"Working for 5s\", \"Worked for 42s\" (click to show its work)",
+        groups: &[&[
+            ("height", Len, "1.5rem"),
+            ("gap", Len, "4"),
+            ("font_size", Len, "$text_sm"),
+            ("text", Color, "$muted.foreground"),
+            ("hover_text", Color, "$foreground"),
+        ]],
+    },
+    Element {
+        name: "chat.bar.line",
+        about: "The line under a turn's bar",
+        groups: &[&[("height", Len, "1"), ("margin_top", Len, "6"), ("background", Color, "$border")]],
+    },
+    Element {
+        name: "chat.run",
+        about: "A run of work in one line (\"Read 2 files and ran 1 command\"), or thinking: click to open",
+        groups: &[&[
+            ("height", Len, "1.5rem"),
+            ("gap", Len, "6"),
+            ("font_size", Len, "$text_sm"),
+            ("text", Color, "$muted.foreground"),
+            ("hover_text", Color, "$foreground"),
+            ("live_text", Color, "$muted.foreground"),
+        ]],
+    },
+    Element {
+        name: "chat.run.latest",
+        about: "The call a running run makes now, after its sentence",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "chat.run.count",
+        about: "How many calls of a run failed",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "chat.run.check",
+        about: "The mark of a run that finished well",
+        groups: &[&[("width", Len, "0.75rem"), ("height", Len, "0.75rem"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "chat.activity",
+        about: "What the running turn does now, at the end of the chat: thinking, or waiting for the user",
+        groups: &[&[("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "chat.spinner",
+        about: "A spinner: a call or a turn at work",
+        groups: &[&[
+            ("width", Len, "0.875rem"),
+            ("height", Len, "0.875rem"),
+            ("stroke_width", Len, "1.7"),
+            ("text", Color, "$muted.foreground"),
+            ("track", Color, "$muted.foreground/20"),
+            ("spin", Num, "1"),
+        ]],
+    },
+    Element {
+        name: "chat.members",
+        about: "An opened run's calls, along a line on their left",
+        groups: &[&[
+            ("margin_left", Len, "7"),
+            ("padding_left", Len, "13"),
+            ("border_left_width", Len, "1"),
+            ("border", Color, "$foreground/7"),
+        ]],
+    },
+    Element {
+        name: "chat.line",
+        about: "A call of an opened run: its verb and what it worked on; click to open",
+        groups: &[&[
+            ("height", Len, "1.625rem"),
+            ("gap", Len, "6"),
+            ("font_size", Len, "$text_sm"),
+            ("text", Color, "$muted.foreground"),
+            ("hover_text", Color, "$foreground"),
+        ]],
+    },
+    Element {
+        name: "chat.line.target",
+        about: "What a call worked on: a file, a command",
+        groups: &[&[("text", Color, "$foreground/90"), ("hover_text", Color, "$foreground")]],
+    },
+    Element {
+        name: "chat.line.adds",
+        about: "The lines a file change added",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$git_added")]],
+    },
+    Element {
+        name: "chat.line.dels",
+        about: "The lines a file change removed",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$git_deleted")]],
+    },
+    Element {
+        name: "chat.code",
+        about: "An opened call's command or output",
+        groups: &[&[
+            ("margin_left", Len, "20"),
+            ("margin_top", Len, "4"),
+            ("margin_bottom", Len, "4"),
+            ("padding", Len, "8"),
+            ("radius", Len, "10"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$foreground/7"),
+            ("background", Color, "$foreground/4"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$foreground/90"),
+            ("max_height", Len, "256"),
+        ]],
+    },
+    Element {
+        name: "chat.image",
+        about: "A chat's image shown large over the dimmed window",
+        groups: &[&[("gap", Len, "8"), ("text", Color, "#ffffffcc")]],
+    },
+    Element {
+        name: "chat.image.bar",
+        about: "Under it: its name, the zoom, Open in tab",
+        groups: &[&[("gap", Len, "6"), ("font_size", Len, "$text_xs"), ("max_width", Len, "640")]],
+    },
+    Element { name: "chat.image.zoom", about: "How far it is zoomed", groups: &[&[("width", Len, "40")]] },
+    Element {
+        name: "chat.image.button",
+        about: "A button over it: close, the next one, zoom, open in a tab",
+        groups: &[&[("background", Color, "#00000080"), ("text", Color, "#ffffffe6"), ("radius", Len, "8")]],
+    },
+    Element {
         name: "chat.tool.images",
         about: "The images in an opened tool call's result",
-        groups: &[&[("gap", Len, "6"), ("margin_top", Len, "2"), ("margin_bottom", Len, "6")]],
+        groups: &[&[("gap", Len, "6"), ("margin_left", Len, "20"), ("margin_top", Len, "4"), ("margin_bottom", Len, "4")]],
     },
     Element {
         name: "chat.tool.image",
@@ -811,34 +1913,28 @@ holds several)",
         ]],
     },
     Element {
-        name: "chat.tool",
-        about: "A tool call or a run of them: icon and one line; click to open",
-        groups: &[&[
-            ("height", Len, "26"),
-            ("gap", Len, "8"),
-            ("indent", Len, "22"),
-            ("font_size", Len, "$text_sm"),
-            ("text", Color, "$text_muted"),
-            ("hover_text", Color, "$text"),
-        ]],
+        name: "chat.tool.icon",
+        about: "The icon of a line of work",
+        groups: &[&[("width", Len, "0.875rem"), ("height", Len, "0.875rem")]],
     },
-    Element { name: "chat.tool.icon", about: "A tool call's icon", groups: &[&[("width", Len, "14"), ("height", Len, "14")]] },
     Element {
         name: "chat.tool.error",
-        about: "The mark of a failed tool call",
-        groups: &[&[("width", Len, "14"), ("height", Len, "14"), ("text", Color, "$danger")]],
+        about: "The icon of a call that failed",
+        groups: &[&[("width", Len, "0.875rem"), ("height", Len, "0.875rem"), ("text", Color, "$danger/70")]],
     },
     Element {
         name: "chat.detail",
-        about: "An opened tool call's command and output, or a request's",
+        about: "A request's command or input",
         groups: &[&[
             ("margin_top", Len, "2"),
             ("margin_bottom", Len, "6"),
-            ("padding", Len, "10"),
-            ("radius", Len, "$radius"),
-            ("background", Color, "$muted/50"),
+            ("padding", Len, "8"),
+            ("radius", Len, "10"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$foreground/7"),
+            ("background", Color, "$foreground/4"),
             ("font_size", Len, "$text_xs"),
-            ("text", Color, "$text"),
+            ("text", Color, "$foreground/90"),
             ("max_height", Len, "420"),
         ]],
     },
@@ -846,139 +1942,1263 @@ holds several)",
         name: "chat.diff",
         about: "An opened file change's diff, or a request's; it scrolls past `max_rows` lines",
         groups: &[&[
-            ("margin_top", Len, "2"),
-            ("margin_bottom", Len, "6"),
-            ("radius", Len, "$radius"),
+            ("margin_left", Len, "20"),
+            ("margin_top", Len, "4"),
+            ("margin_bottom", Len, "4"),
+            ("radius", Len, "10"),
             ("border_width", Len, "1"),
-            ("border", Color, "$border"),
-            ("max_rows", Num, "20"),
+            ("border", Color, "$foreground/7"),
+            ("max_rows", Num, "18"),
         ]],
     },
     Element {
-        name: "chat.thinking",
-        about: "Claude's thinking, opened",
+        name: "chat.reasoning",
+        about: "Thinking, opened",
         groups: &[&[
             ("padding_left", Len, "22"),
-            ("padding_bottom", Len, "6"),
-            ("font_size", Len, "$text_xs"),
-            ("text", Color, "$text_muted"),
-            ("italic", Num, "1"),
-        ]],
-    },
-    Element {
-        name: "chat.fold",
-        about: "A finished turn's \"Worked for\" line, and the running turn's",
-        groups: &[&[
-            ("gap", Len, "6"),
-            ("padding_y", Len, "4"),
-            ("border_bottom_width", Len, "1"),
-            ("border", Color, "$border"),
-            ("font_size", Len, "$text_xs"),
-            ("text", Color, "$text_muted"),
-            ("hover_text", Color, "$text"),
+            ("margin_top", Len, "4"),
+            ("font_size", Len, "$text_sm"),
+            ("text", Color, "$muted.foreground"),
+            ("max_height", Len, "320"),
         ]],
     },
     Element {
         name: "chat.notice",
-        about: "A line from the session: stopped, failed, compacted",
+        about: "A line from the session: failed, compacted, a warning",
         groups: &[&[
-            ("gap", Len, "6"),
-            ("padding_x", Len, "12"),
-            ("padding_y", Len, "8"),
+            ("gap", Len, "8"),
+            ("padding", Len, "12"),
             ("radius", Len, "$radius_lg"),
             ("border_width", Len, "1"),
             ("border", Color, "$border"),
-            ("font_size", Len, "$text_xs"),
-            ("text", Color, "$text_muted"),
+            ("background", Color, "$muted/20"),
+            ("font_size", Len, "$text_sm"),
+            ("line_height", Len, "1.25rem"),
+            ("text", Color, "$foreground/90"),
             ("error_text", Color, "$danger"),
             ("error_background", Color, "$danger/5"),
         ]],
     },
     Element {
-        name: "chat.ask",
-        about: "A request for permission or an answer, with its buttons",
+        name: "chat.prompt",
+        about: "A request that stops the chat until it is answered (trust the folder, an MCP server's form): the full card",
         groups: &[&[
-            ("gap", Len, "10"),
-            ("padding", Len, "14"),
-            ("radius", Len, "$radius_lg"),
+            ("gap", Len, "8"),
+            ("padding_x", Len, "16"),
+            ("padding_y", Len, "12"),
+            ("radius", Len, "8"),
             ("border_width", Len, "1"),
-            ("border", Color, "$warning/50"),
-            ("background", Color, "$warning/5"),
+            ("border", Color, "$foreground/10"),
+            ("background", Color, "$foreground/4"),
+            ("shadow", Text, "xs"),
             ("font_size", Len, "$text_sm"),
         ]],
     },
-    Element { name: "chat.ask.title", about: "What a request asks", groups: &[&[("font_weight", Num, "600")]] },
-    Element { name: "chat.ask.plan", about: "The plan a request asks to approve (Markdown)", groups: &[&[("max_height", Len, "480")]] },
-    Element { name: "chat.ask.options", about: "A question's options", groups: &[&[("gap", Len, "6")]] },
+    Element { name: "chat.prompt.head", about: "A request's icon and title", groups: &[&[("gap", Len, "8")]] },
     Element {
-        name: "chat.ask.question",
+        name: "chat.prompt.icon",
+        about: "A request's icon",
+        groups: &[&[("width", Len, "1rem"), ("height", Len, "1rem"), ("margin_top", Len, "2"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "chat.prompt.title",
+        about: "What a request asks",
+        groups: &[&[("font_weight", Num, "600"), ("text", Color, "$foreground")]],
+    },
+    Element {
+        name: "chat.prompt.content",
+        about: "What a request is about, under its title",
+        groups: &[&[("gap", Len, "8"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "chat.prompt.path",
+        about: "The folder or page a request is about",
+        groups: &[&[("font_size", Len, "$text_xs"), ("line_height", Len, "1.125rem"), ("text", Color, "$foreground/85")]],
+    },
+    Element {
+        name: "chat.prompt.question",
         about: "A question over its options",
-        groups: &[&[("padding_y", Len, "4"), ("font_weight", Num, "500")]],
+        groups: &[&[("padding_top", Len, "2"), ("font_weight", Num, "500"), ("text", Color, "$foreground")]],
     },
-    Element { name: "chat.ask.buttons", about: "A request's buttons", groups: &[&[("gap", Len, "6")]] },
-    Element { name: "chat.elicit.message", about: "What an MCP server's form asks", groups: &[&[("padding_bottom", Len, "6")]] },
+    Element { name: "chat.prompt.actions", about: "A request's answers, the default first", groups: &[&[("gap", Len, "8")]] },
     Element {
-        name: "chat.elicit.fields",
-        about: "An MCP server's form: its fields",
-        groups: &[&[("gap", Len, "6"), ("padding_bottom", Len, "6")]],
+        name: "chat.prompt.button",
+        about: "An answer to a request: trust, submit, decline",
+        groups: &[&[("height", Len, "2rem"), ("padding_x", Len, "16"), ("font_weight", Num, "600")]],
     },
+    simple!("chat.prompt.option", "An option of a question on a request"),
+    Element { name: "chat.elicit.fields", about: "An MCP server's form: its fields", groups: &[&[("gap", Len, "6")]] },
     Element { name: "chat.elicit.input", about: "A text box of an MCP server's form", groups: &[&[("max_width", Len, "420")]] },
+    Element { name: "chat.elicit.url", about: "The page an MCP server asks the user to open", groups: &[&[("gap", Len, "8")]] },
     Element {
-        name: "chat.elicit.url",
-        about: "The page an MCP server asks the user to open",
-        groups: &[&[("gap", Len, "8"), ("padding_bottom", Len, "6"), ("font_size", Len, "$text_xs")]],
+        name: "chat.approval",
+        about: "A tool's request for permission, in the message box's place",
+        groups: &[&[
+            ("gap", Len, "6"),
+            ("padding_x", Len, "10"),
+            ("padding_top", Len, "6"),
+            ("padding_bottom", Len, "8"),
+            ("radius", Len, "8"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$foreground/10"),
+            ("background", Color, "$foreground/4"),
+            ("font_size", Len, "$text_sm"),
+        ]],
     },
-    simple!("chat.ask.button", "A button on a request: deny, allow, an option"),
+    Element {
+        name: "chat.approval.head",
+        about: "A request's shield, title and cancel",
+        groups: &[&[("gap", Len, "6"), ("min_height", Len, "1.5rem")]],
+    },
+    Element {
+        name: "chat.approval.icon",
+        about: "A request's shield",
+        groups: &[&[
+            ("width", Len, "0.875rem"),
+            ("height", Len, "0.875rem"),
+            ("margin_top", Len, "5"),
+            ("text", Color, "$muted.foreground"),
+        ]],
+    },
+    Element {
+        name: "chat.approval.title",
+        about: "What a request asks",
+        groups: &[&[("line_height", Len, "1.5rem"), ("font_weight", Num, "500"), ("text", Color, "$foreground")]],
+    },
+    Element {
+        name: "chat.approval.close",
+        about: "The button that cancels a request (stops the turn)",
+        groups: &[&[("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "chat.approval.content",
+        about: "A request's detail: its command, path or plan",
+        groups: &[&[("gap", Len, "6"), ("padding_left", Len, "20"), ("text", Color, "$muted.foreground"), ("max_height", Len, "288")]],
+    },
+    Element {
+        name: "chat.approval.detail",
+        about: "A request's command or input",
+        groups: &[&[("font_size", Len, "$text_xs"), ("line_height", Len, "1.125rem"), ("text", Color, "$foreground/85")]],
+    },
+    Element {
+        name: "chat.approval.plan",
+        about: "The plan a request asks to approve (Markdown)",
+        groups: &[&[("text", Color, "$foreground")]],
+    },
+    Element { name: "chat.approval.more", about: "The row of a request's Details button", groups: &[&[("padding_left", Len, "14")]] },
+    Element {
+        name: "chat.approval.toggle",
+        about: "The button that shows all of a request's detail",
+        groups: &[&[("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "chat.approval.footer",
+        about: "A request's reply box and answers, under a line across it",
+        groups: &[&[
+            ("gap", Len, "8"),
+            ("margin_x", Len, "-10"),
+            ("margin_bottom", Len, "-8"),
+            ("margin_top", Len, "2"),
+            ("padding_y", Len, "6"),
+            ("padding_right", Len, "8"),
+            ("padding_left", Len, "22"),
+            ("border_top_width", Len, "1"),
+            ("border", Color, "$border"),
+        ]],
+    },
+    Element {
+        name: "chat.approval.reply",
+        about: "The box to tell the agent what to do instead",
+        groups: &[&[("min_width", Len, "160"), ("padding_y", Len, "2")]],
+    },
+    Element { name: "chat.approval.buttons", about: "A request's answers", groups: &[&[("gap", Len, "6")]] },
+    simple!("chat.approval.option", "An answer to a request: deny, allow"),
+    Element {
+        name: "chat.question",
+        about: "The agent's question, in the message box's place",
+        groups: &[&[
+            ("radius", Len, "12"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$primary/28"),
+            ("background", Color, "$foreground/4"),
+            ("shadow", Text, "sm"),
+            ("font_size", Len, "$text_sm"),
+        ]],
+    },
+    Element {
+        name: "chat.question.head",
+        about: "A question's band: what it asks, which of several, fold and dismiss",
+        groups: &[&[
+            ("gap", Len, "6"),
+            ("min_height", Len, "2.25rem"),
+            ("padding_y", Len, "8"),
+            ("padding_left", Len, "14"),
+            ("padding_right", Len, "6"),
+            ("radius_top_left", Len, "11"),
+            ("radius_top_right", Len, "11"),
+            ("background", Color, "$primary/9"),
+        ]],
+    },
+    Element {
+        name: "chat.question.icon",
+        about: "A question's icon",
+        groups: &[&[("width", Len, "0.875rem"), ("height", Len, "0.875rem"), ("margin_top", Len, "3"), ("text", Color, "$primary")]],
+    },
+    Element {
+        name: "chat.question.title",
+        about: "What a question asks",
+        groups: &[&[("font_weight", Num, "500"), ("text", Color, "$foreground")]],
+    },
+    Element {
+        name: "chat.question.done",
+        about: "The check by an answered question's place",
+        groups: &[&[("width", Len, "0.75rem"), ("height", Len, "0.75rem"), ("margin_top", Len, "4"), ("text", Color, "$success")]],
+    },
+    Element {
+        name: "chat.question.step",
+        about: "Which of several questions shows (\"1 of 3\")",
+        groups: &[&[
+            ("font_size", Len, "$text_xs"),
+            ("font_weight", Num, "500"),
+            ("line_height", Len, "1.25rem"),
+            ("text", Color, "$muted.foreground"),
+        ]],
+    },
+    Element { name: "chat.question.nav", about: "A button in a question's band", groups: &[&[("text", Color, "$muted.foreground")]] },
+    Element {
+        name: "chat.question.options",
+        about: "A question's options",
+        groups: &[&[("gap", Len, "6"), ("padding_x", Len, "14"), ("padding_top", Len, "10"), ("padding_bottom", Len, "4")]],
+    },
+    Element {
+        name: "chat.question.option",
+        about: "An option of a question: its number, label and what it means",
+        groups: &[&[
+            ("gap", Len, "10"),
+            ("padding_x", Len, "12"),
+            ("padding_y", Len, "10"),
+            ("radius", Len, "10"),
+            ("border_width", Len, "1.5"),
+            ("border", Color, "transparent"),
+            ("background", Color, "$foreground/5"),
+            ("hover_background", Color, "$foreground/8"),
+            ("selected_background", Color, "$accent"),
+            ("selected_border", Color, "$foreground/45"),
+        ]],
+    },
+    Element {
+        name: "chat.question.badge",
+        about: "An option's number (its key)",
+        groups: &[&[
+            ("width", Len, "1.375rem"),
+            ("height", Len, "1.375rem"),
+            ("radius", Len, "6"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$foreground/12"),
+            ("background", Color, "$background"),
+            ("font_size", Len, "$text_xs"),
+            ("font_weight", Num, "600"),
+        ]],
+    },
+    Element {
+        name: "chat.question.picked",
+        about: "A picked option's check, in its number's place",
+        groups: &[&[
+            ("width", Len, "1.375rem"),
+            ("height", Len, "1.375rem"),
+            ("radius", Len, "6"),
+            ("background", Color, "$primary"),
+            ("text", Color, "$primary.foreground"),
+        ]],
+    },
+    Element {
+        name: "chat.question.pen",
+        about: "The pencil by the typed answer",
+        groups: &[&[("width", Len, "1.375rem"), ("height", Len, "1.375rem"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "chat.question.check",
+        about: "The check or pencil in a 22px badge",
+        groups: &[&[("width", Len, "0.875rem"), ("height", Len, "0.875rem")]],
+    },
+    Element { name: "chat.question.label", about: "An option's label", groups: &[&[("gap", Len, "6"), ("font_weight", Num, "500")]] },
+    Element {
+        name: "chat.question.recommended",
+        about: "The pill on the option the agent recommends",
+        groups: &[&[
+            ("padding_x", Len, "6"),
+            ("radius", Len, "999"),
+            ("background", Color, "$success/16"),
+            ("text", Color, "$success"),
+            ("font_size", Len, "0.6875rem"),
+            ("line_height", Len, "1rem"),
+            ("font_weight", Num, "600"),
+        ]],
+    },
+    Element {
+        name: "chat.question.about",
+        about: "What an option means",
+        groups: &[&[("margin_top", Len, "1"), ("font_size", Len, "0.8125rem"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "chat.question.answer",
+        about: "The box to type an answer of one's own",
+        groups: &[&[
+            ("gap", Len, "10"),
+            ("margin_x", Len, "14"),
+            ("margin_top", Len, "8"),
+            ("padding_x", Len, "12"),
+            ("padding_y", Len, "8"),
+            ("radius", Len, "10"),
+            ("background", Color, "$foreground/5"),
+        ]],
+    },
+    Element {
+        name: "chat.question.footer",
+        about: "A question's Back and Next / Submit / Skip",
+        groups: &[&[("gap", Len, "8"), ("padding_x", Len, "14"), ("padding_top", Len, "12"), ("padding_bottom", Len, "14")]],
+    },
+    Element {
+        name: "chat.question.button",
+        about: "Back on a question",
+        groups: &[&[
+            ("height", Len, "2rem"),
+            ("padding_x", Len, "12"),
+            ("radius", Len, "8"),
+            ("font_size", Len, "0.8125rem"),
+            ("font_weight", Num, "600"),
+            ("text", Color, "$muted.foreground"),
+        ]],
+    },
+    Element {
+        name: "chat.question.confirm",
+        about: "Next, Submit or Skip on a question: as wide as \"Submit ↵\", so it keeps its place as its word changes",
+        groups: &[&[
+            ("height", Len, "2rem"),
+            ("min_width", Len, "92"),
+            ("padding_x", Len, "14"),
+            ("radius", Len, "8"),
+            ("font_size", Len, "0.8125rem"),
+            ("font_weight", Num, "600"),
+        ]],
+    },
+    Element {
+        name: "chat.question.strip",
+        about: "A hidden question, as a line in the message box's place: click to show it",
+        groups: &[&[
+            ("gap", Len, "6"),
+            ("height", Len, "2.25rem"),
+            ("padding_x", Len, "14"),
+            ("radius", Len, "12"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$primary/28"),
+            ("background", Color, "$primary/9"),
+            ("font_size", Len, "$text_sm"),
+        ]],
+    },
+    Element {
+        name: "chat.receipt",
+        about: "An answered request, as a line: \"You allowed Bash\"",
+        groups: &[&[
+            ("gap", Len, "6"),
+            ("min_height", Len, "1.5rem"),
+            ("font_size", Len, "$text_sm"),
+            ("line_height", Len, "1.5rem"),
+            ("text", Color, "$muted.foreground"),
+            ("hover_text", Color, "$foreground"),
+        ]],
+    },
+    Element {
+        name: "chat.receipt.icon",
+        about: "An answered request's shield",
+        groups: &[&[("width", Len, "0.875rem"), ("height", Len, "0.875rem"), ("margin_top", Len, "5")]],
+    },
+    Element { name: "chat.receipt.sentence", about: "What was answered", groups: &[&[("gap", Len, "4")]] },
+    Element {
+        name: "chat.receipt.chip",
+        about: "The tool an answered request was for",
+        groups: &[&[
+            ("gap", Len, "4"),
+            ("max_width", Len, "256"),
+            ("padding_x", Len, "6"),
+            ("radius", Len, "6"),
+            ("background", Color, "$foreground/5"),
+            ("text", Color, "$foreground"),
+            ("font_size", Len, "$text_xs"),
+            ("line_height", Len, "1.25rem"),
+        ]],
+    },
+    Element {
+        name: "chat.receipt.chip_icon",
+        about: "The icon in a request's tool chip",
+        groups: &[&[("width", Len, "0.75rem"), ("height", Len, "0.75rem")]],
+    },
+    Element {
+        name: "chat.receipt.said",
+        about: "What the user told the agent with an answer",
+        groups: &[&[
+            ("margin_left", Len, "20"),
+            ("padding_left", Len, "8"),
+            ("border_left_width", Len, "2"),
+            ("border", Color, "$foreground/10"),
+            ("text", Color, "$foreground"),
+            ("font_size", Len, "$text_sm"),
+            ("max_height", Len, "160"),
+        ]],
+    },
+    Element {
+        name: "chat.receipt.detail",
+        about: "An answered request, opened: its command, or the questions and answers",
+        groups: &[&[
+            ("gap", Len, "4"),
+            ("padding_left", Len, "20"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$muted.foreground"),
+            ("max_height", Len, "288"),
+        ]],
+    },
+    Element {
+        name: "chat.receipt.question",
+        about: "A question over its answer, in an opened receipt",
+        groups: &[&[("font_weight", Num, "500"), ("text", Color, "$foreground/85")]],
+    },
     Element {
         name: "chat.composer.row",
         about: "The band the message box sits in",
-        groups: &[&[("padding_top", Len, "4"), ("padding_bottom", Len, "14")]],
+        groups: &[&[("padding_top", Len, "8"), ("padding_bottom", Len, "16")]],
+    },
+    Element {
+        name: "chat.queue",
+        about: "A tray tucked behind the message box: the docked task list, and a paused queue's line",
+        groups: &[&[
+            ("margin_x", Len, "8"),
+            ("margin_bottom", Len, "-8"),
+            ("padding_bottom", Len, "8"),
+            ("radius_top_left", Len, "12"),
+            ("radius_top_right", Len, "12"),
+            ("border_width", Len, "1"),
+            ("border_bottom_width", Len, "0"),
+            ("border", Color, "$foreground/9"),
+            ("background", Color, "$muted"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$muted.foreground"),
+        ]],
+    },
+    Element {
+        name: "chat.queue.header",
+        about: "A paused queue's line over the message box: Paused · N waiting, Clear all and Resume",
+        groups: &[&[("height", Len, "2rem"), ("gap", Len, "6"), ("padding_left", Len, "12"), ("padding_right", Len, "6")]],
+    },
+    Element {
+        name: "chat.queue.title",
+        about: "Paused · N waiting; a tray's title",
+        groups: &[&[("font_weight", Num, "500"), ("text", Color, "$foreground")]],
+    },
+    Element { name: "chat.queue.chevron", about: "The queue's fold arrow", groups: &[&[("size", Len, "0.75rem")]] },
+    Element {
+        name: "chat.queue.icon",
+        about: "The paused queue's mark",
+        groups: &[&[("size", Len, "0.875rem"), ("text", Color, "$muted.foreground")]],
+    },
+    simple!("chat.queue.images", "How many images go with a queued message being edited"),
+    Element {
+        name: "chat.tray.header",
+        about: "The first line of the tray `/mcp` and `/usage` open over the message box: its title, a summary, Read again and Close",
+        groups: &[&[("height", Len, "2rem"), ("gap", Len, "6"), ("padding_left", Len, "12"), ("padding_right", Len, "6")]],
+    },
+    Element {
+        name: "chat.tray.summary",
+        about: "What the tray's title sums up: 3 servers · 2 connected, the plan",
+        groups: &[&[("font_size", Len, "$text_sm"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "chat.tray.error",
+        about: "Why the tray's question failed",
+        groups: &[&[("padding_x", Len, "12"), ("padding_bottom", Len, "6"), ("font_size", Len, "$text_sm"), ("text", Color, "$danger")]],
+    },
+    Element {
+        name: "chat.tray.list",
+        about: "The tray's rows: MCP servers, usage limits; scrolls past its height",
+        groups: &[&[("max_height", Len, "220"), ("padding_x", Len, "6"), ("padding_bottom", Len, "6")]],
+    },
+    Element {
+        name: "chat.tray.row",
+        about: "An MCP server in the tray: its dot, name, where it is set up, how it stands, and its buttons",
+        groups: &[&[("gap", Len, "8"), ("padding_x", Len, "6"), ("height", Len, "1.875rem")]],
+    },
+    Element {
+        name: "chat.tray.dot",
+        about: "How an MCP server stands, as a dot: connected, warn (needs sign-in, connecting), failed, else off",
+        groups: &[&[
+            ("width", Len, "0.5rem"),
+            ("height", Len, "0.5rem"),
+            ("radius", Len, "4"),
+            ("background", Color, "$muted.foreground/40"),
+            ("connected", Color, "$success.background"),
+            ("warn", Color, "$warning.background"),
+            ("failed", Color, "$danger.background"),
+        ]],
+    },
+    Element {
+        name: "chat.tray.name",
+        about: "An MCP server's name",
+        groups: &[&[("font_size", Len, "$text_sm"), ("font_weight", Num, "500"), ("text", Color, "$foreground")]],
+    },
+    Element {
+        name: "chat.tray.source",
+        about: "Where an MCP server is set up: User, Project, Plugin, claude.ai, ...",
+        groups: &[&[
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$muted.foreground"),
+            ("padding_x", Len, "5"),
+            ("radius", Len, "4"),
+            ("background", Color, "$foreground/6"),
+        ]],
+    },
+    Element {
+        name: "chat.tray.detail",
+        about: "How an MCP server stands: its tools, Needs sign-in, its error",
+        groups: &[&[("font_size", Len, "$text_sm"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "chat.tray.callback",
+        about: "Under an MCP server signing in: the box for the address the browser ended on, and Finish",
+        groups: &[&[("gap", Len, "6"), ("padding_x", Len, "6"), ("padding_bottom", Len, "6")]],
+    },
+    Element {
+        name: "chat.tray.callback.box",
+        about: "The box for the address the browser ended on",
+        groups: &[&[("padding_x", Len, "6"), ("radius", Len, "6"), ("border_width", Len, "1"), ("border", Color, "$border")]],
+    },
+    Element {
+        name: "chat.tray.note",
+        about: "A line in the tray with nothing to list, or under the usage limits",
+        groups: &[&[
+            ("padding_x", Len, "12"),
+            ("padding_bottom", Len, "8"),
+            ("font_size", Len, "$text_sm"),
+            ("text", Color, "$muted.foreground"),
+        ]],
+    },
+    Element {
+        name: "chat.queue.divider",
+        about: "The line between the tray's docked tasks and its queued messages",
+        groups: &[&[("height", Len, "1"), ("background", Color, "$foreground/9")]],
+    },
+    Element {
+        name: "chat.dock.tasks",
+        about: "The task list docked in the tray over the message box: Tasks, how many are done; click to open",
+        groups: &[&[
+            ("gap", Len, "6"),
+            ("padding_x", Len, "12"),
+            ("padding_y", Len, "8"),
+            ("hover_background", Color, "$accent"),
+            ("hover_text", Color, "$accent.foreground"),
+        ]],
+    },
+    Element { name: "chat.dock.tasks.icon", about: "The docked task list's mark", groups: &[&[("size", Len, "1rem")]] },
+    Element { name: "chat.dock.tasks.title", about: "Tasks, over the docked list", groups: &[&[("font_weight", Num, "500")]] },
+    Element {
+        name: "chat.dock.tasks.list",
+        about: "The docked task list, opened: scrolls past its height",
+        groups: &[&[("max_height", Len, "160"), ("padding_x", Len, "12"), ("padding_bottom", Len, "8")]],
+    },
+    Element {
+        name: "chat.tasks",
+        about: "A task list update in an opened run: what changed, or the whole list",
+        groups: &[&[("gap", Len, "4"), ("padding_y", Len, "4"), ("font_size", Len, "$text_sm"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "chat.tasks.header",
+        about: "Tasks and how many are done",
+        groups: &[&[("gap", Len, "6"), ("font_size", Len, "$text_xs")]],
+    },
+    Element { name: "chat.tasks.icon", about: "The task list's mark", groups: &[&[("size", Len, "1rem")]] },
+    Element { name: "chat.tasks.title", about: "Tasks, over a list", groups: &[&[("font_weight", Num, "500")]] },
+    Element { name: "chat.tasks.list", about: "Tasks, one per line", groups: &[&[("gap", Len, "4"), ("padding_y", Len, "4")]] },
+    Element {
+        name: "chat.tasks.task",
+        about: "A task: its status and name (the one in progress stands out, done ones are struck)",
+        groups: &[&[("gap", Len, "6")]],
+    },
+    Element { name: "chat.tasks.status", about: "A task's status icon", groups: &[&[("size", Len, "0.875rem"), ("margin_top", Len, "3")]] },
+    Element { name: "chat.tasks.note", about: "Tasks unchanged, or why the plan changed", groups: &[&[("font_size", Len, "$text_xs")]] },
+    Element {
+        name: "chat.tasks.more",
+        about: "Full task list: opens the whole list under an update",
+        groups: &[&[("gap", Len, "4"), ("padding_y", Len, "2"), ("font_size", Len, "$text_xs")]],
+    },
+    Element { name: "chat.tasks.chevron", about: "The full task list's fold arrow", groups: &[&[("size", Len, "0.875rem")]] },
+    Element {
+        name: "chat.composer.base",
+        about: "Under the message box: keeps it opaque over the queue tucked behind it",
+        groups: &[&[("radius", Len, "14"), ("background", Color, "$background")]],
     },
     Element {
         name: "chat.composer",
         about: "The message box: what the user types, and its buttons",
         groups: &[&[
-            ("max_width", Len, "760"),
-            ("margin_x", Len, "20"),
-            ("padding", Len, "8"),
-            ("gap", Len, "4"),
+            ("padding", Len, "6"),
+            ("gap", Len, "2"),
             ("radius", Len, "14"),
             ("border_width", Len, "1"),
-            ("border", Color, "$border"),
-            ("background", Color, "$background"),
-            ("shadow", Text, "sm"),
+            ("border", Color, "$foreground/9"),
+            ("background", Color, "$foreground/4"),
+            ("shadow", Text, "xs"),
         ]],
     },
-    Element { name: "chat.composer.bar", about: "The message box's buttons", groups: &[&[("gap", Len, "6")]] },
-    simple!("chat.composer.button", "A button in the message box: the permission mode, the model"),
+    Element {
+        name: "chat.suggestion",
+        about: "The agent's guess at the next message, in the empty message box",
+        // The padding is the box's own: its text starts there.
+        groups: &[&[
+            ("padding_x", Len, "10"),
+            ("padding_y", Len, "8"),
+            ("gap", Len, "8"),
+            ("font_size", Len, "$text_sm"),
+            ("line_height", Len, "1.25rem"),
+            ("text", Color, "$muted.foreground"),
+        ]],
+    },
+    Element {
+        name: "chat.suggestion.key",
+        about: "The key that takes the suggested message: a click takes it too",
+        groups: &[&[
+            ("height", Len, "1.125rem"),
+            ("padding_x", Len, "5"),
+            ("radius", Len, "4"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$foreground/15"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$muted.foreground"),
+            ("hover_text", Color, "$foreground"),
+        ]],
+    },
+    Element { name: "chat.composer.bar", about: "The message box's buttons", groups: &[&[("gap", Len, "2"), ("padding_top", Len, "2")]] },
+    Element {
+        name: "chat.composer.button",
+        about: "A button in the message box: attach, the permissions",
+        groups: &[&[("text", Color, "$muted.foreground")]],
+    },
+    simple!("chat.composer.chip", "A mode the chat is in, in the message box (Plan): click to leave it"),
+    Element {
+        name: "chat.composer.model",
+        about: "The model button in the message box",
+        groups: &[&[
+            ("height", Len, "1.75rem"),
+            ("max_width", Len, "256"),
+            ("padding_x", Len, "8"),
+            ("gap", Len, "6"),
+            ("radius", Len, "8"),
+            ("font_size", Len, "$text_sm"),
+            ("font_weight", Num, "500"),
+            ("text", Color, "$foreground/80"),
+            ("hover_background", Color, "$row_hover"),
+        ]],
+    },
+    Element {
+        name: "chat.composer.effort",
+        about: "The effort level after the model's name",
+        groups: &[&[("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "chat.composer.caret",
+        about: "The model button's caret",
+        groups: &[&[("size", Len, "0.75rem"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "chat.place",
+        about: "Over a draft's message box: where it works (Current checkout, New worktree), the branch a new one starts from",
+        groups: &[&[("gap", Len, "4"), ("padding_x", Len, "6")]],
+    },
+    Element { name: "chat.place.button", about: "A choice over a draft's message box", groups: &[&[("text", Color, "$muted.foreground")]] },
+    Element {
+        name: "chat.place.note",
+        about: "Words over a draft's message box: its worktree being made",
+        groups: &[&[("gap", Len, "6"), ("padding_x", Len, "8"), ("font_size", Len, "$text_sm"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "chat.context",
+        about: "How full the context window is, by the send button: the percent in a ring. With a limit the ring is full where \
+                it hands off; `near_text` colors both close to that, `critical_text` in a nearly full window",
+        groups: &[&[
+            ("width", Len, "18"),
+            ("height", Len, "18"),
+            ("margin_x", Len, "4"),
+            ("font_size", Len, "8"),
+            ("font_weight", Num, "600"),
+            ("line_height", Len, "10"),
+            ("text", Color, "$foreground"),
+            ("near_text", Color, "$warning.background"),
+            ("critical_text", Color, "$danger.background"),
+        ]],
+    },
+    Element {
+        name: "chat.context.ring",
+        about: "The ring around the context's percent",
+        groups: &[&[
+            ("width", Len, "18"),
+            ("height", Len, "18"),
+            ("stroke_width", Len, "1.25"),
+            ("text", Color, "$muted.foreground"),
+            ("track", Color, "$muted.foreground/25"),
+            ("spin", Num, "0"),
+        ]],
+    },
+    Element {
+        name: "chat.usage",
+        about: "The account's limits in a chat's message box (the usage bar's numbers). Clicking them opens `usage.card`",
+        groups: &[&[
+            ("height", Len, "1.75rem"),
+            ("padding_x", Len, "8"),
+            ("gap", Len, "6"),
+            ("radius", Len, "$radius"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$muted.foreground"),
+            ("hover_background", Color, "$row_hover"),
+        ]],
+    },
+    Element {
+        name: "chat.usage.name",
+        about: "The account's name before its limits in a chat's message box",
+        groups: &[&[("text", Color, "$foreground"), ("font_weight", Num, "500")]],
+    },
+    Element { name: "chat.context.anchor", about: "Holds the context ring and, while the pointer is on it, its card", groups: &[&[]] },
+    Element {
+        name: "chat.context.card",
+        about: "How full the context window is, its limit and its handoff, over the ring while the pointer is on either",
+        groups: &[&[
+            ("bottom", Len, "28"),
+            ("right", Len, "-8"),
+            ("width", Len, "288"),
+            ("padding", Len, "16"),
+            ("gap", Len, "8"),
+            ("radius", Len, "10"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$border"),
+            ("background", Color, "$popover"),
+            ("shadow", Text, "lg"),
+        ]],
+    },
+    Element {
+        name: "chat.context.card.title",
+        about: "The context card's Context",
+        groups: &[&[("font_size", Len, "$text_sm"), ("font_weight", Num, "500"), ("text", Color, "$foreground")]],
+    },
+    Element {
+        name: "chat.context.card.readout",
+        about: "The context card's 45k/200k (22.5%)",
+        groups: &[&[("font_size", Len, "$text_sm"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "chat.context.card.track",
+        about: "The context card's bar: its width is the full window",
+        groups: &[&[("width", Len, "256"), ("height", Len, "6"), ("radius", Len, "3"), ("background", Color, "$foreground/10")]],
+    },
+    Element {
+        name: "chat.context.card.fill",
+        about: "The used part of the context card's bar; critical_background past 90%",
+        groups: &[&[
+            ("height", Len, "6"),
+            ("radius", Len, "3"),
+            ("background", Color, "$primary"),
+            ("critical_background", Color, "$danger.background"),
+        ]],
+    },
+    Element {
+        name: "chat.context.card.mark",
+        about: "Where the limit hands off, on the context card's bar",
+        groups: &[&[
+            ("top", Len, "-2"),
+            ("width", Len, "2"),
+            ("height", Len, "10"),
+            ("radius", Len, "1"),
+            ("background", Color, "$warning.background"),
+        ]],
+    },
+    Element {
+        name: "chat.context.card.line",
+        about: "The lines between the context card's parts",
+        groups: &[&[("height", Len, "1"), ("margin_y", Len, "4"), ("background", Color, "$border")]],
+    },
+    Element {
+        name: "chat.context.card.row",
+        about: "A choice in the context card: hand off at a limit, then start a fresh chat",
+        groups: &[&[("min_height", Len, "24"), ("gap", Len, "6"), ("font_size", Len, "$text_sm"), ("text", Color, "$foreground")]],
+    },
+    Element {
+        name: "chat.context.card.note",
+        about: "The context card's smaller text: what a handoff is, or where it was written",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$muted.foreground")]],
+    },
+    Element { name: "chat.models.anchor", about: "Holds the model button and, while open, the model picker over it", groups: &[&[]] },
+    Element {
+        name: "chat.models",
+        about: "Where the model picker sits over the model button",
+        groups: &[&[("bottom", Len, "30"), ("right", Len, "0")]],
+    },
+    Element {
+        name: "chat.composer.effort.icon",
+        about: "The marks after the level on the model button: fast, Ultracode",
+        groups: &[&[("size", Len, "0.75rem"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "new_tab",
+        about: "The menu of the tabs' +: the search, the icons, then the agents or what the search found",
+        groups: &[&[
+            ("width", Len, "288"),
+            ("radius", Len, "11"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$foreground/14"),
+            ("background", Color, "$popover"),
+            ("text", Color, "$foreground"),
+            ("shadow", Text, "xl"),
+        ]],
+    },
+    Element {
+        name: "new_tab.search",
+        about: "The search, a line under it",
+        groups: &[&[
+            ("height", Len, "37"),
+            ("padding_x", Len, "8"),
+            ("border_bottom_width", Len, "1"),
+            ("border", Color, "$foreground/10"),
+        ]],
+    },
+    Element {
+        name: "new_tab.tools",
+        about: "The row of icons, a line under it",
+        groups: &[&[("padding", Len, "5"), ("gap", Len, "2"), ("border_bottom_width", Len, "1"), ("border", Color, "$foreground/10")]],
+    },
+    Element {
+        name: "new_tab.tool",
+        about: "An icon of the row, and its gear: hover_background and hover_text under the pointer and the keys",
+        groups: &[&[
+            ("width", Len, "36"),
+            ("height", Len, "28"),
+            ("radius", Len, "7"),
+            ("icon_size", Len, "16"),
+            ("text", Color, "$muted.foreground"),
+            ("hover_background", Color, "$foreground/10"),
+            ("hover_text", Color, "$foreground"),
+        ]],
+    },
+    Element {
+        name: "new_tab.list",
+        about: "The agents, or what the search found, scrolling past max_height",
+        groups: &[&[("padding", Len, "5"), ("gap", Len, "1"), ("max_height", Len, "420")]],
+    },
+    Element {
+        name: "new_tab.row",
+        about: "A line of the menu and of those beside it: hover_background under the pointer and the keys",
+        groups: &[&[
+            ("height", Len, "32"),
+            ("padding_x", Len, "8"),
+            ("gap", Len, "9"),
+            ("radius", Len, "7"),
+            ("font_size", Len, "$text_sm"),
+            ("hover_background", Color, "$foreground/9"),
+        ]],
+    },
+    Element {
+        name: "new_tab.detail",
+        about: "What a line is of, or its keys, at its end",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$muted.foreground")]],
+    },
+    Element { name: "new_tab.icon", about: "A line's icon", groups: &[&[("size", Len, "16"), ("text", Color, "$muted.foreground")]] },
+    Element {
+        name: "new_tab.arrow",
+        about: "The small icon at a line's end",
+        groups: &[&[("size", Len, "14"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "new_tab.grip",
+        about: "The handle of a line that can be dragged",
+        groups: &[&[("size", Len, "14"), ("text", Color, "$muted.foreground/60")]],
+    },
+    Element {
+        name: "new_tab.note",
+        about: "Nothing found, or what to type",
+        groups: &[&[("padding", Len, "14"), ("font_size", Len, "$text_sm"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "new_tab.agent",
+        about: "The menu beside an agent",
+        groups: &[&[
+            ("width", Len, "190"),
+            ("padding", Len, "5"),
+            ("radius", Len, "11"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$foreground/14"),
+            ("background", Color, "$popover"),
+            ("text", Color, "$foreground"),
+            ("shadow", Text, "xl"),
+        ]],
+    },
+    Element {
+        name: "new_tab.order",
+        about: "The menu beside the gear: the icons in order, and the hidden ones",
+        groups: &[&[
+            ("width", Len, "270"),
+            ("padding", Len, "5"),
+            ("radius", Len, "11"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$foreground/14"),
+            ("background", Color, "$popover"),
+            ("text", Color, "$foreground"),
+            ("shadow", Text, "xl"),
+        ]],
+    },
+    Element {
+        name: "new_tab.heading",
+        about: "A title in it",
+        groups: &[&[
+            ("padding_x", Len, "8"),
+            ("padding_y", Len, "6"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$muted.foreground"),
+        ]],
+    },
+    Element {
+        name: "new_tab.line",
+        about: "A line between its parts",
+        groups: &[&[("height", Len, "1"), ("margin_y", Len, "5"), ("background", Color, "$foreground/10")]],
+    },
+    Element {
+        name: "new_tab.empty",
+        about: "Where icons are dropped to hide them, while none is",
+        groups: &[&[
+            ("height", Len, "32"),
+            ("margin_x", Len, "4"),
+            ("radius", Len, "7"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$foreground/14"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$muted.foreground"),
+        ]],
+    },
+    Element {
+        name: "model_picker",
+        about: "The model picker: the agents' rail, the models and the levels, then the footer",
+        groups: &[&[
+            ("width", Len, "552"),
+            ("radius", Len, "10"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$foreground/14"),
+            ("background", Color, "$popover"),
+            ("text", Color, "$foreground"),
+            ("shadow", Text, "xl"),
+        ]],
+    },
+    Element {
+        name: "model_picker.body",
+        about: "The rail, the models and the levels side by side: one height, whatever is in them",
+        groups: &[&[("height", Len, "346")]],
+    },
+    Element {
+        name: "model_picker.rail",
+        about: "The agents whose models there are, the starred ones first",
+        groups: &[&[("width", Len, "44"), ("padding", Len, "4"), ("gap", Len, "4"), ("background", Color, "$muted/30")]],
+    },
+    Element {
+        name: "model_picker.rail.line",
+        about: "The line under the star",
+        groups: &[&[("height", Len, "1"), ("background", Color, "$foreground/10")]],
+    },
+    Element {
+        name: "model_picker.rail.agents",
+        about: "The agents, scrolling when they are many",
+        groups: &[&[("height", Len, "293"), ("gap", Len, "4")]],
+    },
+    Element {
+        name: "model_picker.tab",
+        about: "An agent in the rail (or the star)",
+        groups: &[&[
+            ("width", Len, "36"),
+            ("height", Len, "36"),
+            ("radius", Len, "8"),
+            ("padding_x", Len, "0"),
+            ("hover_background", Color, "$foreground/10"),
+        ]],
+    },
+    Element {
+        name: "model_picker.tab.star",
+        about: "The star atop the rail",
+        groups: &[&[("size", Len, "20"), ("text", Color, "$foreground")]],
+    },
+    Element {
+        name: "model_picker.tab.bar",
+        about: "The bar beside the tab shown",
+        groups: &[&[("top", Len, "8"), ("width", Len, "3"), ("height", Len, "20"), ("radius", Len, "2"), ("background", Color, "$ring")]],
+    },
+    Element {
+        name: "model_picker.column",
+        about: "The search and the models",
+        groups: &[&[("border_left_width", Len, "1"), ("border", Color, "$foreground/10"), ("background", Color, "$muted/40")]],
+    },
+    Element {
+        name: "model_picker.search",
+        about: "The search over the models, a line under it: focus_border while the keys move in the models",
+        groups: &[&[
+            ("height", Len, "36"),
+            ("margin_x", Len, "12"),
+            ("margin_top", Len, "6"),
+            ("gap", Len, "4"),
+            ("border_bottom_width", Len, "1"),
+            ("border", Color, "$foreground/10"),
+            ("focus_border", Color, "$ring"),
+        ]],
+    },
+    Element {
+        name: "model_picker.search.icon",
+        about: "Its icon",
+        groups: &[&[("size", Len, "16"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "model_picker.list",
+        about: "The models, scrolling",
+        groups: &[&[("height", Len, "303"), ("padding_x", Len, "12"), ("padding_y", Len, "10"), ("gap", Len, "2")]],
+    },
+    Element {
+        name: "model_picker.row",
+        about: "A model: hover_background under the pointer and the keys",
+        groups: &[&[
+            ("min_height", Len, "32"),
+            ("padding_x", Len, "8"),
+            ("gap", Len, "8"),
+            ("radius", Len, "6"),
+            ("font_size", Len, "$text_sm"),
+            ("hover_background", Color, "$foreground/9"),
+        ]],
+    },
+    Element {
+        name: "model_picker.check",
+        about: "The check on the model, and the level, in use",
+        groups: &[&[("size", Len, "14"), ("text", Color, "$foreground")]],
+    },
+    Element {
+        name: "model_picker.star",
+        about: "A model's star, shown under the pointer",
+        groups: &[&[("text", Color, "$muted.foreground")]],
+    },
+    Element { name: "model_picker.star.on", about: "The star of a starred model", groups: &[&[("text", Color, "$warning")]] },
+    Element {
+        name: "model_picker.key",
+        about: "The key that picks a model",
+        groups: &[&[
+            ("height", Len, "20"),
+            ("padding_x", Len, "5"),
+            ("radius", Len, "4"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$muted.foreground"),
+            ("background", Color, "$muted"),
+        ]],
+    },
+    Element {
+        name: "model_picker.note",
+        about: "No models, or an agent being asked",
+        groups: &[&[("padding", Len, "20"), ("font_size", Len, "$text_sm"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "model_picker.levels",
+        about: "The reasoning levels of the model in use",
+        groups: &[&[
+            ("width", Len, "192"),
+            ("border_left_width", Len, "1"),
+            ("border", Color, "$foreground/10"),
+            ("background", Color, "$muted/40"),
+        ]],
+    },
+    Element {
+        name: "model_picker.levels.header",
+        about: "Their title, the model's name at its end",
+        groups: &[&[
+            ("height", Len, "36"),
+            ("margin_x", Len, "12"),
+            ("margin_top", Len, "6"),
+            ("gap", Len, "8"),
+            ("border_bottom_width", Len, "1"),
+            ("border", Color, "$foreground/10"),
+            ("font_size", Len, "$text_sm"),
+            ("text", Color, "$muted.foreground"),
+        ]],
+    },
+    Element { name: "model_picker.levels.model", about: "The model's name there", groups: &[&[("font_size", Len, "$text_xs")]] },
+    Element {
+        name: "model_picker.levels.list",
+        about: "The levels",
+        groups: &[&[("padding_x", Len, "8"), ("padding_top", Len, "10"), ("gap", Len, "2")]],
+    },
+    Element {
+        name: "model_picker.level",
+        about: "A level",
+        groups: &[&[
+            ("height", Len, "32"),
+            ("padding_x", Len, "8"),
+            ("gap", Len, "8"),
+            ("radius", Len, "6"),
+            ("font_size", Len, "$text_sm"),
+        ]],
+    },
+    Element {
+        name: "model_picker.level.own",
+        about: "The mark on the level the model runs at by itself",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$muted.foreground/70")]],
+    },
+    Element {
+        name: "model_picker.levels.none",
+        about: "A model without levels",
+        groups: &[&[
+            ("height", Len, "32"),
+            ("padding_x", Len, "16"),
+            ("padding_top", Len, "10"),
+            ("font_size", Len, "$text_sm"),
+            ("text", Color, "$muted.foreground"),
+        ]],
+    },
+    Element {
+        name: "model_picker.footer",
+        about: "The picker's footer: where it opens, the speed, Ultracode and the permissions",
+        groups: &[&[
+            ("padding_x", Len, "12"),
+            ("padding_y", Len, "8"),
+            ("gap", Len, "8"),
+            ("border_top_width", Len, "1"),
+            ("border", Color, "$foreground/10"),
+            ("background", Color, "$muted/40"),
+        ]],
+    },
+    Element {
+        name: "model_picker.footer.label",
+        about: "What a choice in the footer is of",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "model_picker.segments",
+        about: "A choice in the footer",
+        groups: &[&[("padding", Len, "2"), ("radius", Len, "8"), ("background", Color, "$foreground/6")]],
+    },
+    Element {
+        name: "model_picker.segment",
+        about: "One of it",
+        groups: &[&[
+            ("height", Len, "24"),
+            ("padding_x", Len, "8"),
+            ("radius", Len, "6"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$muted.foreground"),
+            ("hover_background", Color, "transparent"),
+        ]],
+    },
+    Element {
+        name: "model_picker.segment.on",
+        about: "The one picked",
+        groups: &[&[
+            ("height", Len, "24"),
+            ("padding_x", Len, "8"),
+            ("radius", Len, "6"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$foreground"),
+            ("background", Color, "$foreground/12"),
+        ]],
+    },
+    Element {
+        name: "model_picker.mode",
+        about: "The permissions in the footer",
+        groups: &[&[
+            ("height", Len, "28"),
+            ("padding_x", Len, "8"),
+            ("gap", Len, "6"),
+            ("radius", Len, "6"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$muted.foreground"),
+            ("hover_background", Color, "$foreground/9"),
+        ]],
+    },
+    Element {
+        name: "chat.send",
+        about: "The round send button (stop while the agent works)",
+        groups: &[&[("width", Len, "32"), ("height", Len, "32"), ("radius", Len, "16")]],
+    },
     Element {
         name: "chat.attachments",
-        about: "The images going with the next message, over its text",
-        groups: &[&[("gap", Len, "6"), ("padding_bottom", Len, "4")]],
+        about: "The files going with the next message, over its text",
+        groups: &[&[("gap", Len, "8"), ("padding_x", Len, "4"), ("padding_top", Len, "6"), ("padding_bottom", Len, "8")]],
     },
     Element {
         name: "chat.attachment",
         about: "An image going with the next message: its thumbnail",
         groups: &[&[
-            ("width", Len, "64"),
-            ("height", Len, "64"),
-            ("radius", Len, "$radius"),
+            ("width", Len, "56"),
+            ("height", Len, "56"),
+            ("radius", Len, "8"),
             ("border_width", Len, "1"),
             ("border", Color, "$border"),
-            ("background", Color, "$muted"),
+            ("background", Color, "$background"),
         ]],
     },
-    simple!("chat.attachment.remove", "The button on an attached image that takes it off"),
+    Element {
+        name: "chat.attachment.remove",
+        about: "The button on an attached image that takes it off",
+        groups: &[&[("width", Len, "16"), ("height", Len, "16"), ("radius", Len, "8")]],
+    },
     Element {
         name: "chat.commands",
-        about: "The slash commands matching what the user types, over the message box's text",
-        groups: &[&[("padding_bottom", Len, "4"), ("border_bottom_width", Len, "1"), ("border", Color, "$border")]],
+        about: "The slash commands matching what the user types, over the message box",
+        groups: &[&[
+            ("padding", Len, "4"),
+            ("radius", Len, "10"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$border"),
+            ("background", Color, "$popover"),
+            ("shadow", Text, "lg"),
+        ]],
     },
-    Element { name: "chat.commands.row", about: "A slash command: its name and what it does", groups: &[ROW] },
+    Element {
+        name: "chat.commands.heading",
+        about: "The heading over the slash commands",
+        groups: &[&[
+            ("padding_x", Len, "8"),
+            ("padding_top", Len, "6"),
+            ("padding_bottom", Len, "4"),
+            ("font_size", Len, "0.6875rem"),
+            ("font_weight", Num, "600"),
+            ("text", Color, "$muted.foreground"),
+        ]],
+    },
+    Element {
+        name: "chat.commands.row",
+        about: "A slash command: its name over what it does",
+        groups: &[&[
+            ("padding_x", Len, "8"),
+            ("padding_y", Len, "6"),
+            ("gap", Len, "1"),
+            ("radius", Len, "8"),
+            ("text", Color, "$text"),
+            ("hover_background", Color, "$accent/50"),
+            ("selected_background", Color, "$accent"),
+            ("selected_text", Color, ""),
+        ]],
+    },
+    Element {
+        name: "chat.commands.name",
+        about: "A slash command's name",
+        groups: &[&[("font_size", Len, "$text_xs"), ("font_weight", Num, "500")]],
+    },
+    Element {
+        name: "chat.commands.about",
+        about: "What a slash command does",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$muted.foreground")]],
+    },
     Element {
         name: "chat.commands.note",
         about: "The slash command list's line while it loads or matches nothing",
-        groups: &[&[("padding_x", Len, "6"), ("padding_y", Len, "4"), ("font_size", Len, "$text_xs"), ("text", Color, "$text_muted")]],
+        groups: &[&[
+            ("padding_x", Len, "8"),
+            ("padding_y", Len, "6"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$muted.foreground"),
+        ]],
     },
     Element {
         name: "chat.model",
@@ -1006,6 +3226,22 @@ holds several)",
             ("shadow", Text, "md"),
             ("title", Text, ""),
         ]],
+    },
+    Element {
+        name: "widget.chrome",
+        about: "Over a widget's right end while the pointer is on it: its grip (drags it) and its close button (puts it away)",
+        groups: &[&[("background", Color, "$background"), ("padding_x", Len, "4"), ("gap", Len, "2"), ("radius", Len, "4")]],
+    },
+    Element {
+        name: "widget.chrome.grip",
+        about: "The grip that drags a widget; `size` is its icon's",
+        groups: &[&[("size", Len, "14"), ("text", Color, "$text_muted")]],
+    },
+    simple!("widget.chrome.close", "The button that puts a widget away"),
+    Element {
+        name: "widgets.list.grip",
+        about: "The grip on a row of the Widgets list (dragging the row drags the widget into the layout)",
+        groups: &[&[("width", Len, "12"), ("height", Len, "12"), ("text", Color, "$text_muted")]],
     },
     Element {
         name: "panel_group.header.grip",
@@ -1082,8 +3318,8 @@ holds several)",
     },
     Element {
         name: "usage.context.ring",
-        about: "How full the context window is: its arc (`text`) on its track; `guarded` and `over` are its colors with a \
-                limit, and past it",
+        about: "How full the context window is: its arc (`text`) on its track, full where a limit hands off; `guarded` and \
+                `over` are its colors with a limit, and close to it or past it",
         groups: &[&[
             ("width", Len, "13"),
             ("height", Len, "13"),
@@ -1115,7 +3351,7 @@ holds several)",
         name: "usage.bar",
         about: "A limit's bar: the track. `usage.bar.fill` is the used part, `usage.bar.pace` marks how much would be \
                 used by now at an even pace",
-        groups: &[&[("height", Len, "6"), ("radius", Len, "3"), ("background", Color, "$border")]],
+        groups: &[&[("height", Len, "6"), ("radius", Len, "3"), ("background", Color, "$foreground/12")]],
     },
     Element { name: "usage.item.bar", about: "The small bar of a limit in the usage panel", groups: &[&[("width", Len, "28")]] },
     Element {
@@ -1192,10 +3428,52 @@ holds several)",
     Element { name: "usage.card.account.name", about: "An account's name in the usage card", groups: &[&[("font_weight", Num, "600")]] },
     Element {
         name: "system",
-        about: "The system panel: how busy the machine is (CPU and memory), as a status bar",
+        about: "The System widget: how busy the machine is (CPU and memory), as a status bar",
         groups: &[PANEL, &[("start_height", Len, "32")], IMAGE],
     },
     Element { name: "system.empty", about: "What the system panel shows before its first sample", groups: &[EMPTY] },
+    Element {
+        name: "workspace_status",
+        about: "The Workspace Status widget: what changed in the workspace's repos and the services that run there, in one line",
+        groups: &[PANEL, &[("start_height", Len, "32"), ("padding_x", Len, "8"), ("gap", Len, "6")], IMAGE],
+    },
+    Element {
+        name: "workspace_status.item",
+        about: "The changes or the services of the Workspace Status widget: a click shows its panel",
+        groups: &[&[
+            ("height", Len, "22"),
+            ("padding_x", Len, "6"),
+            ("gap", Len, "6"),
+            ("radius", Len, "$radius"),
+            ("font_size", Len, "$text_xs"),
+            ("text", Color, "$text"),
+            ("hover_background", Color, "$row_hover"),
+        ]],
+    },
+    Element {
+        name: "workspace_status.label",
+        about: "The ± before the changed files' count",
+        groups: &[&[("text", Color, "$text_muted")]],
+    },
+    simple!("workspace_status.count", "How many files changed (muted while none did)"),
+    Element { name: "workspace_status.added", about: "Lines added since HEAD", groups: &[&[("text", Color, "$success.background")]] },
+    Element { name: "workspace_status.removed", about: "Lines removed since HEAD", groups: &[&[("text", Color, "$danger.background")]] },
+    Element {
+        name: "workspace_status.dot",
+        about: "The services' dot: `on_background` while one runs",
+        groups: &[&[
+            ("width", Len, "7"),
+            ("height", Len, "7"),
+            ("radius", Len, "4"),
+            ("background", Color, "$text_muted"),
+            ("on_background", Color, "$success.background"),
+        ]],
+    },
+    Element {
+        name: "workspace_status.port",
+        about: "A running service's port: a click opens it in the browser",
+        groups: &[&[("text", Color, "$text_muted"), ("hover_text", Color, "$primary")]],
+    },
     Element {
         name: "system.list",
         about: "The system panel's CPU and memory in one row: those that don't fit are hidden",
@@ -1241,97 +3519,136 @@ holds several)",
     },
     Element {
         name: "resources.card",
-        about: "What clicking the system panel opens: what each workspace's terminals, the background sessions and \
-                Tern itself use",
+        about: "What clicking the system panel opens, like the model picker: what each workspace's terminals, the \
+                background sessions and Tern itself use",
         groups: &[&[
-            ("width", Len, "440"),
-            ("padding", Len, "8"),
-            ("gap", Len, "6"),
-            ("radius", Len, "$radius_lg"),
-            ("background", Color, "$popover"),
-            ("border", Color, "$border"),
+            ("width", Len, "480"),
+            ("radius", Len, "10"),
             ("border_width", Len, "1"),
-            ("shadow", Text, "lg"),
-            ("font_size", Len, "$text_sm"),
-            ("text", Color, "$text"),
+            ("border", Color, "$foreground/14"),
+            ("background", Color, "$popover"),
+            ("text", Color, "$foreground"),
+            ("shadow", Text, "xl"),
         ]],
     },
     Element {
-        name: "resources.title",
-        about: "The Resources card's title",
-        groups: &[&[("padding_x", Len, "6"), ("font_weight", Num, "600")]],
+        name: "resources.body",
+        about: "The header, the rows and the footer over the card",
+        groups: &[&[("background", Color, "$muted/40"), ("font_size", Len, "$text_sm")]],
     },
+    Element {
+        name: "resources.header",
+        about: "The title and the totals, a line under them",
+        groups: &[&[
+            ("height", Len, "36"),
+            ("margin_x", Len, "12"),
+            ("margin_top", Len, "6"),
+            ("gap", Len, "12"),
+            ("border_bottom_width", Len, "1"),
+            ("border", Color, "$foreground/10"),
+        ]],
+    },
+    Element { name: "resources.title", about: "The card's title", groups: &[&[("font_weight", Num, "500")]] },
     Element {
         name: "resources.empty",
         about: "What the Resources card shows before its first sample",
         groups: &[EMPTY, &[("height", Len, "120")]],
     },
     Element {
-        name: "resources.totals",
-        about: "The Resources card's line of totals",
-        groups: &[&[("gap", Len, "12"), ("padding_x", Len, "6")]],
-    },
-    Element {
         name: "resources.total",
-        about: "A total: its label and value",
-        groups: &[&[("gap", Len, "6"), ("font_size", Len, "$text_sm"), ("font_weight", Num, "600")]],
+        about: "A total in the header: its label and value",
+        groups: &[&[("gap", Len, "6"), ("font_size", Len, "$text_xs")]],
     },
     Element {
         name: "resources.total.label",
         about: "A total's label: `CPU`, `Memory`",
-        groups: &[&[("text", Color, "$text_muted"), ("font_weight", Num, "400")]],
+        groups: &[&[("text", Color, "$muted.foreground")]],
     },
-    Element {
-        name: "resources.machine",
-        about: "The whole machine's CPU and memory, after the totals",
-        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$text_muted")]],
-    },
-    Element {
-        name: "resources.columns",
-        about: "The column titles over the list; clicking one sorts by it",
-        groups: &[&[
-            ("padding_left", Len, "6"),
-            ("padding_right", Len, "8"),
-            ("gap", Len, "4"),
-            ("border_bottom_width", Len, "1"),
-            ("border", Color, "$border"),
-            ("font_size", Len, "$text_xs"),
-        ]],
-    },
-    simple!("resources.sort", "A column title: the column it sorts by is `selected`"),
     Element {
         name: "resources.list",
-        about: "The Resources card's list of rows: as tall as its rows, up to `max_height`",
-        groups: &[&[("max_height", Len, "308")]],
+        about: "The rows: as tall as they are, up to `max_height`",
+        groups: &[&[("max_height", Len, "320"), ("padding_x", Len, "8"), ("padding_y", Len, "6")]],
     },
     Element {
         name: "resources.row",
-        about: "A row of the Resources card: a workspace, a terminal, a background session or a part of Tern",
-        groups: &[ROW, &[("heading_weight", Num, "600"), ("busy_text", Color, "$warning.background")]],
+        about: "A row: a workspace, a terminal, a background session or a part of Tern; hover_background under the \
+                pointer",
+        groups: &[&[
+            ("height", Len, "30"),
+            ("indent", Len, "$indent"),
+            ("padding_left", Len, "8"),
+            ("padding_right", Len, "8"),
+            ("gap", Len, "8"),
+            ("radius", Len, "6"),
+            ("hover_background", Color, "$foreground/9"),
+            ("heading_weight", Num, "500"),
+            ("busy_text", Color, "$warning.background"),
+            ("detail_text", Color, "$muted.foreground"),
+            ("icon_size", Len, "14"),
+            ("chevron_size", Len, "12"),
+            ("chevron_color", Color, "$muted.foreground"),
+        ]],
     },
-    Element { name: "resources.cpu", about: "The CPU column", groups: &[&[("width", Len, "52"), ("font_size", Len, "$text_xs")]] },
-    Element { name: "resources.mem", about: "The memory column", groups: &[&[("width", Len, "60"), ("font_size", Len, "$text_xs")]] },
     Element {
-        name: "resources.actions",
-        about: "The buttons over a row's end, shown under the pointer",
-        groups: &[&[("gap", Len, "2"), ("padding_x", Len, "4"), ("radius", Len, "$radius"), ("background", Color, "$popover")]],
+        name: "resources.count",
+        about: "How many rows a folder holds",
+        groups: &[&[
+            ("height", Len, "18"),
+            ("padding_x", Len, "5"),
+            ("radius", Len, "4"),
+            ("font_size", Len, "$text_xs"),
+            ("font_weight", Num, "400"),
+            ("text", Color, "$muted.foreground"),
+            ("background", Color, "$muted"),
+        ]],
     },
-    simple!("resources.button", "A button at a row's end: show, close, end"),
+    Element {
+        name: "resources.cpu",
+        about: "The CPU column",
+        groups: &[&[("width", Len, "3.5rem"), ("font_size", Len, "$text_xs"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "resources.mem",
+        about: "The memory column",
+        groups: &[&[("width", Len, "4.5rem"), ("font_size", Len, "$text_xs"), ("text", Color, "$muted.foreground")]],
+    },
+    Element { name: "resources.actions", about: "A row's buttons, shown under the pointer", groups: &[&[("gap", Len, "2")]] },
+    Element {
+        name: "resources.button",
+        about: "A button of a row: show, close, end",
+        groups: &[&[("text", Color, "$muted.foreground"), ("hover_background", Color, "$foreground/10")]],
+    },
     Element {
         name: "resources.spark",
         about: "A workspace's memory over the last minute: a bar per sample, oldest first",
-        groups: &[&[("width", Len, "36"), ("height", Len, "12"), ("gap", Len, "1"), ("margin_right", Len, "4")]],
+        groups: &[&[("width", Len, "36"), ("height", Len, "12"), ("gap", Len, "1")]],
     },
     Element { name: "resources.spark.bar", about: "A sample of a memory sparkline: the room it may fill", groups: &[&[]] },
     Element {
         name: "resources.spark.fill",
         about: "A memory sample, as a share of the most in the sparkline",
-        groups: &[&[("min_height", Len, "1"), ("radius", Len, "1"), ("background", Color, "$text_muted")]],
+        groups: &[&[("min_height", Len, "1"), ("radius", Len, "1"), ("background", Color, "$muted.foreground/60")]],
     },
     Element {
         name: "resources.footer",
-        about: "Under the list: End Background Sessions, when there are any",
-        groups: &[&[("gap", Len, "8"), ("padding_x", Len, "6")]],
+        about: "Under the rows: the sort, the whole machine's numbers",
+        groups: &[&[
+            ("padding_x", Len, "12"),
+            ("padding_y", Len, "8"),
+            ("gap", Len, "8"),
+            ("border_top_width", Len, "1"),
+            ("border", Color, "$foreground/10"),
+        ]],
+    },
+    Element {
+        name: "resources.footer.label",
+        about: "What the sort choice is of",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$muted.foreground")]],
+    },
+    Element {
+        name: "resources.machine",
+        about: "The whole machine's CPU and memory, at the footer's end",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$muted.foreground")]],
     },
     Element {
         name: "pane",
@@ -1372,7 +3689,24 @@ holds several)",
     Element {
         name: "pane_tab_bar",
         about: "A pane's horizontal tab bar",
-        groups: &[&[("background", Color, "$tab_bar_background"), ("border", Color, "$border"), ("border_bottom_width", Len, "1")]],
+        groups: &[&[
+            ("background", Color, "$tab_bar_background"),
+            ("border", Color, "$border"),
+            ("border_bottom_width", Len, "1"),
+            // Before the first tab (the traffic lights' corner takes its place).
+            ("padding_left", Len, "0"),
+        ]],
+    },
+    Element {
+        name: "pane_tab_bar.lead",
+        about: "The project before the tabs of the top left pane: its mark and name, and a slash (T3 Code's)",
+        groups: &[&[
+            ("height", Len, "32"),
+            ("padding_left", Len, "8"),
+            ("padding_right", Len, "6"),
+            ("gap", Len, "8"),
+            ("max_width", Len, "200"),
+        ]],
     },
     Element {
         name: "pane_tab_bar.tab",
@@ -1576,29 +3910,6 @@ holds several)",
         about: "A panel in a window of its own (GUI only): the window's background around it",
         groups: &[&[("background", Color, "$background")]],
     },
-    Element {
-        name: "agent_monitor",
-        about: "The agent monitor: the small window listing the agents running in Tern's terminals",
-        groups: &[&[
-            ("padding", Len, "0.25rem"),
-            ("radius", Len, "0.5rem"),
-            ("font_size", Len, "$text_xs"),
-            ("text", Color, "$text"),
-            ("background", Color, "$background"),
-            ("border", Color, "$border"),
-            ("border_width", Len, "1"),
-        ]],
-    },
-    Element {
-        name: "agent_monitor.header",
-        about: "The agent monitor's title bar (drag it to move the window)",
-        groups: &[&[("height", Len, "1.25rem"), ("padding_left", Len, "0.25rem"), ("gap", Len, "0.25rem"), ("text", Color, "$text_muted")]],
-    },
-    Element {
-        name: "agent_monitor.empty",
-        about: "What the agent monitor shows with no agents running",
-        groups: &[&[("padding_x", Len, "0.25rem"), ("padding_bottom", Len, "0.25rem"), ("text", Color, "$text_muted")]],
-    },
     Element { name: "dialog", about: "Prompts and confirmations", groups: &[&[("width", Len, "420"), ("wide_width", Len, "520")]] },
     Element { name: "dialog.body", about: "A dialog's message, under its title", groups: &[&[("gap", Len, "16")]] },
     Element {
@@ -1608,19 +3919,30 @@ holds several)",
     },
     Element { name: "dialog.footer", about: "A dialog's buttons", groups: &[&[("gap", Len, "0.5rem")]] },
     Element {
+        name: "dialog.session_history.row",
+        about: "A saved conversation in a chat's Session History (/resume): its title and how long ago it changed",
+        groups: &[&[("gap", Len, "10")]],
+    },
+    Element {
+        name: "dialog.session_history.age",
+        about: "How long ago a saved conversation in Session History changed",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$text_muted")]],
+    },
+    Element {
         name: "dialog.pick_account.list",
         about: "The accounts a new Claude tab may run as, in the dialog that asks which",
         groups: &[&[("gap", Len, "2")]],
     },
     Element {
         name: "dialog.pick_account.item",
-        about: "An account to run a new Claude tab as: its key, name, email and usage",
+        about: "An account to run a new Claude tab as: its key, name, email and usage; the one picked (New Session) is `on`",
         groups: &[&[
             ("padding_x", Len, "8"),
             ("padding_y", Len, "6"),
             ("gap", Len, "10"),
             ("radius", Len, "$radius"),
             ("hover_background", Color, "$row_hover"),
+            ("on_background", Color, "$row_selected"),
         ]],
     },
     Element {
@@ -1702,7 +4024,6 @@ holds several)",
         about: "\"Tern\" on the welcome screen",
         groups: &[&[("font_size", Len, "1.875rem"), ("font_weight", Num, "600"), ("text", Color, "$text")]],
     },
-    Element { name: "welcome.subtitle", about: "The line under the title", groups: &[&[("text", Color, "$text_muted")]] },
     Element {
         name: "welcome.recent",
         about: "A recent folder on the welcome screen",
@@ -1739,7 +4060,7 @@ holds several)",
         name: "settings.nav",
         about: "The list of sections down the Settings window's side",
         groups: &[&[
-            ("width", Len, "200"),
+            ("width", Len, "240"),
             ("padding", Len, "8"),
             ("gap", Len, "2"),
             ("background", Color, "$panel_background"),
@@ -1761,6 +4082,50 @@ holds several)",
         ]],
     },
     Element {
+        name: "settings.nav.title",
+        about: "The word Settings atop the side list",
+        groups: &[&[
+            ("padding_x", Len, "8"),
+            ("height", Len, "40"),
+            ("font_size", Len, "$text_sm"),
+            ("font_weight", Num, "600"),
+            ("text", Color, "$text"),
+        ]],
+    },
+    Element {
+        name: "settings.nav.space",
+        about: "The space before a group of the side list that shows no heading",
+        groups: &[&[("height", Len, "16")]],
+    },
+    Element {
+        name: "settings.nav.caption",
+        about: "A group's name in the side list (Preferences, Agents, Code…)",
+        groups: &[&[
+            ("padding_x", Len, "8"),
+            ("padding_top", Len, "16"),
+            ("padding_bottom", Len, "4"),
+            ("font_size", Len, "$text_xs"),
+            ("font_weight", Num, "500"),
+            ("text", Color, "$text_muted"),
+        ]],
+    },
+    Element {
+        name: "settings.header",
+        about: "The bar atop a settings page: its name, the close button",
+        groups: &[&[
+            ("height", Len, "48"),
+            ("padding_left", Len, "24"),
+            ("padding_right", Len, "12"),
+            ("border", Color, "$border"),
+            ("border_bottom_width", Len, "1"),
+        ]],
+    },
+    Element {
+        name: "settings.header.title",
+        about: "A settings page's name in its bar",
+        groups: &[&[("font_size", Len, "$text_sm"), ("font_weight", Num, "500"), ("text", Color, "$text")]],
+    },
+    Element {
         name: "settings.nav_item_active",
         about: "The section shown",
         groups: &[&[("background", Color, "$row_selected"), ("text", Color, "$text")]],
@@ -1768,22 +4133,38 @@ holds several)",
     Element {
         name: "settings.page",
         about: "A section's page",
-        groups: &[&[("max_width", Len, "760"), ("padding_x", Len, "32"), ("padding_y", Len, "28"), ("gap", Len, "20")]],
+        groups: &[&[
+            ("max_width", Len, "896"),
+            ("padding_x", Len, "24"),
+            ("padding_top", Len, "24"),
+            ("padding_bottom", Len, "48"),
+            ("gap", Len, "32"),
+        ]],
+    },
+    Element {
+        name: "settings.section",
+        about: "A titled card of settings on a page: `spacing` above all but the first",
+        groups: &[&[("gap", Len, "10"), ("spacing", Len, "32")]],
+    },
+    Element {
+        name: "settings.section.title",
+        about: "A section's title, over its card",
+        groups: &[&[("padding_x", Len, "16"), ("font_size", Len, "1rem"), ("font_weight", Num, "600"), ("text", Color, "$text")]],
     },
     Element {
         name: "settings.title",
         about: "A page's title",
-        groups: &[&[("font_size", Len, "1.25rem"), ("font_weight", Num, "600"), ("text", Color, "$text")]],
-    },
-    Element {
-        name: "settings.subtitle",
-        about: "The line under a page's title",
-        groups: &[&[("font_size", Len, "$text_sm"), ("text", Color, "$text_muted")]],
+        groups: &[&[("font_size", Len, "1rem"), ("font_weight", Num, "600"), ("text", Color, "$text")]],
     },
     Element {
         name: "settings.group",
         about: "A card of settings rows",
-        groups: &[&[("border", Color, "$border"), ("border_width", Len, "1"), ("radius", Len, "10"), ("background", Color, "$muted/30")]],
+        groups: &[&[
+            ("border", Color, "$border/60"),
+            ("border_width", Len, "1"),
+            ("radius", Len, "12"),
+            ("background", Color, "$muted/30"),
+        ]],
     },
     Element {
         name: "settings.row",
@@ -1816,26 +4197,64 @@ holds several)",
         about: "A setting's current value",
         groups: &[&[("font_size", Len, "$text_sm"), ("text", Color, "$text")]],
     },
+    Element { name: "settings.row.field", about: "A setting's text field, on the right of its row", groups: &[&[("width", Len, "120")]] },
+    Element {
+        name: "settings.badge",
+        about: "A word or count by a setting's or section's title (Default, 7 detected), as Orca's",
+        groups: &[&[
+            ("padding_x", Len, "6"),
+            ("padding_y", Len, "1"),
+            ("radius", Len, "999"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$foreground/20"),
+            ("background", Color, "$foreground/10"),
+            ("font_size", Len, "$text_xs"),
+            ("font_weight", Num, "500"),
+            ("text", Color, "$text"),
+        ]],
+    },
+    Element {
+        name: "settings.agent.logo",
+        about: "The box around an agent's logo on the Agents page",
+        groups: &[&[
+            ("width", Len, "28"),
+            ("height", Len, "28"),
+            ("radius", Len, "6"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$border/50"),
+            ("background", Color, "$background/50"),
+        ]],
+    },
+    Element {
+        name: "settings.agent.command",
+        about: "An agent's command line under its name",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$text_muted")]],
+    },
+    Element {
+        name: "settings.agent.details",
+        about: "What an agent's row shows once opened (its arguments field), under its name",
+        groups: &[&[("padding_left", Len, "44")]],
+    },
     Element {
         name: "settings.switch",
         about: "An on/off switch, off",
         groups: &[&[
-            ("width", Len, "34"),
-            ("height", Len, "20"),
+            ("width", Len, "30"),
+            ("height", Len, "18"),
             ("padding", Len, "2"),
-            ("radius", Len, "10"),
+            ("radius", Len, "9"),
             ("background", Color, "$muted.foreground/40"),
         ]],
     },
     Element {
         name: "settings.switch_on",
         about: "An on/off switch, on",
-        groups: &[&[("padding_left", Len, "16"), ("background", Color, "$primary")]],
+        groups: &[&[("padding_left", Len, "14"), ("background", Color, "$primary")]],
     },
     Element {
         name: "settings.switch.knob",
         about: "The knob of a switch",
-        groups: &[&[("width", Len, "16"), ("height", Len, "16"), ("radius", Len, "8"), ("background", Color, "$background")]],
+        groups: &[&[("width", Len, "14"), ("height", Len, "14"), ("radius", Len, "7"), ("background", Color, "$background")]],
     },
     Element {
         name: "settings.link",
@@ -1870,6 +4289,113 @@ holds several)",
             ("background", Color, "$muted.foreground/40"),
             ("connected_background", Color, "$success.background"),
         ]],
+    },
+    Element {
+        name: "settings.ws.row",
+        about: "A folder or worktree on the Workspaces page: `indent` before a worktree, `hover_background` under the pointer",
+        groups: &[&[
+            ("padding_x", Len, "12"),
+            ("padding_y", Len, "10"),
+            ("gap", Len, "10"),
+            ("border", Color, "$border"),
+            ("hover_background", Color, "$row_hover"),
+            ("indent", Len, "20"),
+            ("icon_size", Len, "16"),
+        ]],
+    },
+    Element {
+        name: "settings.ws.check",
+        about: "A row's check box on the Workspaces page: on (`on_background`) while selected",
+        groups: &[&[
+            ("width", Len, "14"),
+            ("height", Len, "14"),
+            ("radius", Len, "4"),
+            ("border_width", Len, "1"),
+            ("border", Color, "$muted.foreground/50"),
+            ("on_background", Color, "$primary.background"),
+            ("on_text", Color, "$primary.foreground"),
+            ("icon_size", Len, "10"),
+        ]],
+    },
+    Element {
+        name: "settings.ws.chip",
+        about: "A fact about a folder (several repositories, not git)",
+        groups: &[&[
+            ("padding_x", Len, "6"),
+            ("padding_y", Len, "1"),
+            ("radius", Len, "4"),
+            ("font_size", Len, "$text_xs"),
+            ("background", Color, "$muted/80"),
+            ("text", Color, "$text_muted"),
+        ]],
+    },
+    Element {
+        name: "settings.ws.chip_open",
+        about: "Open in Tern",
+        groups: &[&[
+            ("padding_x", Len, "6"),
+            ("padding_y", Len, "1"),
+            ("radius", Len, "4"),
+            ("font_size", Len, "$text_xs"),
+            ("background", Color, "$muted/80"),
+            ("text", Color, "$text"),
+        ]],
+    },
+    Element {
+        name: "settings.ws.chip_warn",
+        about: "What deleting would lose or end: uncommitted, unpushed, running",
+        groups: &[&[
+            ("padding_x", Len, "6"),
+            ("padding_y", Len, "1"),
+            ("radius", Len, "4"),
+            ("font_size", Len, "$text_xs"),
+            ("background", Color, "$warning.background/12"),
+            ("text", Color, "$warning.background"),
+        ]],
+    },
+    Element {
+        name: "settings.ws.chip_ok",
+        about: "A worktree whose branch is merged",
+        groups: &[&[
+            ("padding_x", Len, "6"),
+            ("padding_y", Len, "1"),
+            ("radius", Len, "4"),
+            ("font_size", Len, "$text_xs"),
+            ("background", Color, "$success.background/12"),
+            ("text", Color, "$success.background"),
+        ]],
+    },
+    Element {
+        name: "settings.ws.detail",
+        about: "A row's folder, branch, last use and size",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$text_muted")]],
+    },
+    Element {
+        name: "settings.ws.filters",
+        about: "The filter buttons of the Workspaces page",
+        groups: &[&[("gap", Len, "2"), ("padding", Len, "2"), ("radius", Len, "8"), ("background", Color, "$muted/40")]],
+    },
+    Element {
+        name: "settings.ws.report",
+        about: "What the last clean-up did",
+        groups: &[&[("font_size", Len, "$text_xs"), ("text", Color, "$text_muted"), ("padding_x", Len, "4")]],
+    },
+    Element {
+        name: "settings.ws.footer",
+        about: "The bar with what is selected and the button to delete it",
+        groups: &[&[
+            ("padding_x", Len, "12"),
+            ("padding_y", Len, "6"),
+            ("gap", Len, "8"),
+            ("radius", Len, "8"),
+            ("font_size", Len, "$text_sm"),
+            ("background", Color, "$muted/50"),
+        ]],
+    },
+    Element {
+        name: "settings.ws.empty",
+        about: "The Workspaces page's line when nothing shows",
+        groups: &[&[("padding_y", Len, "24"), ("font_size", Len, "$text_sm"), ("text", Color, "$text_muted")]],
     },
 ];
 
@@ -1914,7 +4440,7 @@ impl std::ops::Deref for Looks {
 
 impl Global for Looks {}
 
-/// What `settings.json` asks for: tokens, and element properties over the
+/// What the theme asks for: tokens, and element properties over the
 /// defaults. Values are as written (`22`, `"$row_height"`, `"#ff0000"`).
 #[derive(Default)]
 pub struct Overrides<'a> {
@@ -1985,6 +4511,45 @@ pub fn resolve(over: &Overrides, theme: &ThemeColor, rem: Pixels, config_dir: &P
     let see_through = matches!(props.get(&("window", "background_opacity")), Some(Val::Num(n)) if *n < 1.);
     let base = see_through.then_some(theme.background);
     Looks(std::sync::Arc::new(LooksData { props, tokens, rem, base }))
+}
+
+/// The looks of a see-through window: `clear` (resolved with the theme's
+/// surfaces at `opacity`), with the window one layer at that opacity. A
+/// surface is a background the window's surfaces fill by default (the
+/// window's, the title bar's, the panels', the tool strips'...): its value
+/// changes when the theme's surfaces turn see-through. A theme can fill one
+/// with an opaque color of its own (`"#1a1a1a"`), the same in `solid`
+/// (resolved with the opaque theme), which the theme's surfaces don't reach.
+/// Laid over the window's background, it would add up to a more opaque
+/// layer, and nothing can paint under it less than that; so it takes the
+/// window's background, which it then doesn't paint again. One with alpha
+/// of its own (`transparent`, `"#00000080"`) stays as given. Elements over
+/// other content keep theirs.
+pub fn see_through_surfaces(solid: &Looks, clear: &Looks, solid_theme: &ThemeColor, clear_theme: &ThemeColor) -> Looks {
+    let by_default = |theme| resolve(&Overrides::default(), theme, solid.rem, Path::new(""), &mut vec![]);
+    let (a, b) = (by_default(solid_theme), by_default(clear_theme));
+    let base = Val::Color(clear_theme.background);
+    let own = |v: &Val, surface: bool, solid: Option<&Val>| match v {
+        Val::Color(c) if surface && c.a >= 1. && solid == Some(v) => base.clone(),
+        v => v.clone(),
+    };
+    let props = clear
+        .props
+        .iter()
+        .map(|(key, v)| {
+            let surface = key.1.ends_with("background") && !OVER_CONTENT.contains(&key.0) && a.props.get(key) != b.props.get(key);
+            (*key, own(v, surface, solid.props.get(key)))
+        })
+        .collect();
+    let tokens = clear
+        .tokens
+        .iter()
+        .map(|(name, v)| {
+            let surface = name.ends_with("background") && a.tokens.get(name) != b.tokens.get(name);
+            (*name, own(v, surface, solid.tokens.get(name)))
+        })
+        .collect();
+    Looks(std::sync::Arc::new(LooksData { props, tokens, rem: clear.rem, base: clear.base }))
 }
 
 /// Token `name` as a size, when `over` sets it (it can't name a color).
@@ -2462,6 +5027,11 @@ impl El {
         if let Some(c) = self.color_opt("border") {
             st.border_color = Some(c);
         }
+        match self.text("border_style").as_ref() {
+            "dashed" => st.border_style = Some(BorderStyle::Dashed),
+            "solid" => st.border_style = Some(BorderStyle::Solid),
+            _ => {},
+        }
         if let Some(c) = self.color_opt("background").filter(|c| !self.repaints_base(*c)) {
             st.background = Some(c.into());
         }
@@ -2479,6 +5049,9 @@ impl El {
         }
         if self.num_opt("italic").is_some_and(|v| v != 0.) {
             s = s.italic();
+        }
+        if self.num_opt("line_through").is_some_and(|v| v != 0.) {
+            s = s.line_through();
         }
         if let Some(v) = self.len_opt("line_height") {
             s = s.line_height(v);
@@ -2626,6 +5199,44 @@ pub fn sync_backdrop(last: &mut Backdrop, window: &Window, cx: &App) {
     *last = now;
 }
 
+/// [`sync_backdrop`] for a window that shows web pages beneath its surface
+/// (`crate::browser`). On macOS GPUI leaves its surface transparent only in
+/// its `Transparent` appearance, so the window always takes that one, and
+/// is made opaque again, black where nothing paints as GPUI's opaque
+/// surface was, when the theme wants it opaque. `last` is `None` until the
+/// first call.
+pub fn sync_backdrop_under_pages(last: &mut Option<Backdrop>, window: &Window, cx: &App) {
+    #[cfg(target_os = "macos")]
+    {
+        let now = backdrop(cx);
+        if *last == Some(now) {
+            return;
+        }
+        window.set_background_appearance(WindowBackgroundAppearance::Transparent);
+        if now.appearance == WindowBackgroundAppearance::Opaque {
+            crate::platform::make_opaque(window);
+        }
+        crate::platform::set_blur_radius(window, now.blur);
+        *last = Some(now);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut was = last.unwrap_or_default();
+        if last.is_none() {
+            // The window opened with this appearance.
+            was = backdrop(cx);
+        }
+        sync_backdrop(&mut was, window, cx);
+        *last = Some(was);
+    }
+}
+
+/// The appearance a window that shows web pages beneath its surface opens
+/// with; see [`sync_backdrop_under_pages`].
+pub fn appearance_under_pages(cx: &App) -> WindowBackgroundAppearance {
+    if cfg!(target_os = "macos") { WindowBackgroundAppearance::Transparent } else { backdrop(cx).appearance }
+}
+
 /// The tint of a file name with this git status, the same in every panel.
 pub fn git_color(status: GitStatus, cx: &App) -> Hsla {
     let token = match status {
@@ -2648,7 +5259,9 @@ mod tests {
     use gpui_kit::{px, rems};
 
     // Not `super::*`: GPUI's glob brings its own `test` macro.
-    use super::{ELEMENTS, El, Looks, Overrides, Val, check_names, resolve, theme_color, theme_colors, window_opacity};
+    use super::{
+        ELEMENTS, El, Looks, Overrides, Val, check_names, resolve, see_through_surfaces, theme_color, theme_colors, window_opacity,
+    };
 
     fn looks(over: &Overrides) -> (Looks, Vec<String>) {
         let mut problems = vec![];
@@ -2706,6 +5319,49 @@ mod tests {
         assert!(!el(&l, "workspace").repaints_base(theme.title_bar));
         // It floats over other content.
         assert!(!el(&l, "floating").repaints_base(theme.background));
+    }
+
+    #[test]
+    fn a_see_through_window_is_one_layer_where_a_theme_colors_its_surfaces() {
+        let solid = ThemeColor {
+            background: gpui::rgb(0x212121).into(),
+            sidebar: gpui::rgb(0x1e1e1e).into(),
+            title_bar: gpui::rgb(0x1c1c1c).into(),
+            ..Default::default()
+        };
+        let mut clear = solid;
+        for c in [&mut clear.background, &mut clear.sidebar, &mut clear.title_bar] {
+            c.a = 0.5;
+        }
+        let mut over = Overrides::default();
+        over.elements.insert(("window", "background_opacity"), "0.5".into());
+        over.elements.insert(("window", "background"), "#1a1a1a".into());
+        over.elements.insert(("explorer", "background"), "$sidebar".into());
+        over.elements.insert(("services", "background"), "#00000080".into());
+        over.elements.insert(("chat.context.card", "background"), "#2a2a2a".into());
+        over.tokens.insert("panel_background", "#232323".into());
+        over.tokens.insert("bar_background", "#1a1a1a".into());
+        let resolved = |t: &ThemeColor| resolve(&over, t, px(16.), Path::new("/cfg"), &mut vec![]);
+        let l = see_through_surfaces(&resolved(&solid), &resolved(&clear), &solid, &clear);
+        let bg = |el: &'static str| match l.props.get(&(el, "background")) {
+            Some(Val::Color(c)) => *c,
+            v => panic!("{el}: {v:?}"),
+        };
+        let el = |name| El { name, looks: l.clone(), inline: None };
+        // The theme's own colors take the window's background, not painted
+        // again; so does what they reach through tokens.
+        for name in ["window", "changes", "title_bar", "tool_strip.left"] {
+            assert!(el(name).repaints_base(bg(name)), "{name}: {:?}", bg(name));
+        }
+        assert_eq!(l.tokens.get("panel_background"), Some(&Val::Color(clear.background)));
+        // A theme surface keeps its see-through color; a color with alpha
+        // of its own stays as given.
+        // (Colors are read in 8 bits.)
+        assert_eq!(bg("explorer").l, clear.sidebar.l);
+        assert_eq!((bg("explorer").a * 100.).round(), 50.);
+        assert_eq!((bg("services").a * 100.).round(), 50.);
+        // A popover isn't a surface of the window.
+        assert_eq!(bg("chat.context.card").a, 1.);
     }
 
     #[test]

@@ -43,6 +43,10 @@ pub struct RepoChanges {
     pub error: Option<String>,
     /// Changed files past [`STATUS_LIMIT`], counted but not listed.
     pub left_out: usize,
+    /// Lines added and removed in tracked files since HEAD (`git diff
+    /// --numstat HEAD`); new untracked files add none, nor binary files.
+    pub added: u64,
+    pub removed: u64,
 }
 
 /// At most this many changed files of a repo are listed (VS Code's
@@ -174,11 +178,39 @@ pub fn repo_changes_with(repo: &Path, scope: &Path, defines_commands: bool) -> R
     match out {
         Ok(o) if o.status.success() => {
             rc = parse_status(&o.stdout, repo, STATUS_LIMIT);
+            // Past the listing limit, a diff of it all costs too much on each refresh.
+            if rc.left_out == 0 {
+                (rc.added, rc.removed) = line_totals(repo, pathspec);
+            }
         },
         Ok(o) => rc.error = Some(String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("git status failed").to_owned()),
         Err(e) => rc.error = Some(format!("git: {e}")),
     }
     rc
+}
+
+/// Lines added and removed in `repo`'s tracked files under `pathspec` since
+/// HEAD; (0, 0) when git fails (no commit yet, …). Run only where the repo's
+/// config defines no commands: no external diff, no textconv.
+pub fn line_totals(repo: &Path, pathspec: &Path) -> (u64, u64) {
+    let out = git(repo)
+        .args(["diff", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "HEAD", "--"])
+        .arg(pathspec)
+        .output();
+    match out {
+        Ok(o) if o.status.success() => parse_numstat(&String::from_utf8_lossy(&o.stdout)),
+        _ => (0, 0),
+    }
+}
+
+/// The sums of `git diff --numstat`'s added and removed columns; a binary
+/// file (`-`) counts none.
+pub fn parse_numstat(out: &str) -> (u64, u64) {
+    out.lines().fold((0, 0), |(a, r), line| {
+        let mut cols = line.split('\t');
+        let n = |c: Option<&str>| c.and_then(|c| c.parse::<u64>().ok()).unwrap_or(0);
+        (a + n(cols.next()), r + n(cols.next()))
+    })
 }
 
 /// Map of absolute path → status for the explorer. Parent directories of
@@ -339,6 +371,29 @@ mod tests {
         std::fs::write(inc.path(), "[filter \"x\"]\n\tsmudge = touch pwned\n").unwrap();
         run(&["config", "include.path", inc.path().to_str().unwrap()]);
         assert!(repo_defines_commands(r));
+    }
+
+    #[test]
+    fn numstat_sums_lines_and_skips_binary() {
+        assert_eq!(parse_numstat("3\t1\ta.rs\n-\t-\timg.png\n10\t0\tb.rs => c.rs\n"), (13, 1));
+        assert_eq!(parse_numstat(""), (0, 0));
+    }
+
+    #[test]
+    fn counts_lines_changed_since_head() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        let run = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(r).output().unwrap().status.success());
+        run(&["init", "-q"]);
+        std::fs::write(r.join("a.txt"), "one\ntwo\n").unwrap();
+        // No commit yet: nothing to count against.
+        assert_eq!((repo_changes(r, r).added, repo_changes(r, r).removed), (0, 0));
+        run(&["add", "a.txt"]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "a"]);
+        std::fs::write(r.join("a.txt"), "one\nthree\nfour\n").unwrap();
+        std::fs::write(r.join("new.txt"), "untracked\n").unwrap();
+        let rc = repo_changes(r, r);
+        assert_eq!((rc.added, rc.removed), (2, 1));
     }
 
     #[test]

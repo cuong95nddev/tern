@@ -25,6 +25,16 @@ its path and size for good, so an asset that changed under its path kept its old
 picture. `RenderSvgParams` has a `generation`, and `bump_svg_generation` makes
 every SVG render again. Tern's `icons` settings use it.
 
+`src/scene.rs` (`Primitive::Hole`, `Scene::holes`, `PrimitiveBatch::Holes`) and
+`Window::paint_hole`: a quad that clears what lies under it to transparent, so a
+native view beneath the window's surface shows there, under whatever paints
+after it. Tern's browser tabs put the page's WKWebView beneath GPUI's view
+(`crates/tern-app/src/browser`); backgrounds come from templates, so painting
+around the page, as herdr-gpui does, would need every template's cooperation.
+The renderers draw holes with the quad shaders and blending off (Metal); the
+DirectX renderer skips them, as a page there is a child window above the
+surface. Test: `browser::tests::holes_batch_in_paint_order` in tern-app.
+
 ## gpui-pre-apple 0.3.9 and gpui-pre-windows 0.3.9
 
 `src/metal_renderer.rs` (`build_pipeline_state`, `build_path_sprite_pipeline_state`)
@@ -88,6 +98,12 @@ blinks) and `set_gutter_padding` on an input's state, which had these as
 constants.
 
 Left out: `Cargo.lock`.
+
+`src/text/node.rs`, `table_cell_padding_x`: a table cell draws `px_3`, in
+rems, but its column was measured with 24 pixels, so with a UI font size over
+16 each column was short of its text by the difference and broke a word
+("director", "y") beside free room. The padding is taken at the rem,
+rounded up to device pixels as layout rounds it.
 
 `src/input/editor/gutter_markers.rs` (new), `src/input/base/element.rs`
 (`layout_line_numbers`, `layout_gutter_markers`), `src/input/base/kind.rs`

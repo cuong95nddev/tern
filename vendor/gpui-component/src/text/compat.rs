@@ -136,6 +136,15 @@ impl TextView {
         self.inner = self.inner.code_block_actions(f);
         self
     }
+    /// Chooses, per fenced code block, whether its long lines wrap (else
+    /// they scroll sideways). Without it they always wrap.
+    pub fn code_block_wrap<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&CodeBlock, &App) -> bool + Send + Sync + 'static,
+    {
+        self.inner = self.inner.code_block_wrap(f);
+        self
+    }
     /// Renders an element in the corner of every table.
     pub fn table_actions<F, E>(mut self, f: F) -> Self
     where

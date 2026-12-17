@@ -1,8 +1,8 @@
 //! Just enough HTTP/1.1 for the page, its files, the login and the
 //! WebSocket upgrade: one request per connection.
 
+use crate::conn::Conn;
 use std::io::{self, BufRead, Read, Write};
-use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -41,12 +41,12 @@ impl Request {
 /// sending a byte now and then can't keep it (and its thread) forever.
 /// [`Deadline::lift`] it once the request is in (a WebSocket stays open).
 pub struct Deadline {
-    stream: TcpStream,
+    stream: Conn,
     until: Option<Instant>,
 }
 
 impl Deadline {
-    pub fn new(stream: TcpStream, within: Duration) -> Self {
+    pub fn new(stream: Conn, within: Duration) -> Self {
         Self { stream, until: Some(Instant::now() + within) }
     }
 
@@ -196,7 +196,7 @@ mod tests {
             }
         });
         let start = Instant::now();
-        let mut r = io::BufReader::new(Deadline::new(s, Duration::from_millis(300)));
+        let mut r = io::BufReader::new(Deadline::new(Conn::Plain(s), Duration::from_millis(300)));
         let err = read_request(&mut r).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(1));

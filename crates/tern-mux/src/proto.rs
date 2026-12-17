@@ -34,7 +34,7 @@ use crate::UnixStream;
 use crate::fdpass;
 
 pub const MAJOR: u32 = 2;
-pub const MINOR: u32 = 19;
+pub const MINOR: u32 = 22;
 /// The first MINOR whose daemon takes `HandOff` (and `Spawn`'s `seed`).
 pub const HANDOFF_MINOR: u32 = 3;
 /// The first MINOR whose daemon takes `ContextGuard`.
@@ -47,6 +47,8 @@ pub const AGENT_SPAWN_MINOR: u32 = 18;
 pub const ASK_HANDOFF_MINOR: u32 = 8;
 /// The first MINOR whose daemon takes `Mute`.
 pub const MUTE_MINOR: u32 = 9;
+/// The first MINOR whose daemon takes `Seen`.
+pub const SEEN_MINOR: u32 = 20;
 /// The first MINOR whose daemon takes `RunService` and `ReadText`.
 pub const SERVICES_MINOR: u32 = 10;
 // MINOR 11: the daemon sends `AgentStatus` (older clients skip it).
@@ -65,6 +67,10 @@ pub const CHAT_GUARD_MINOR: u32 = 15;
 // MINOR 19: `HandedSession.opencode` (older daemons drop it).
 // MINOR 17: `ChatSpec.agent`, `ChatInfo.agent` and `HandedChat.agent` (none
 // means Claude, the only agent older builds chat with).
+// MINOR 21: the daemon sends `ChatWork` (older clients skip it).
+/// The first MINOR whose daemon takes `ViewChat`, `UnviewChat` and
+/// `WatchNotices`.
+pub const VIEW_CHAT_MINOR: u32 = 22;
 /// The handoff messages' layout; a daemon adopts from every version up to
 /// its own.
 pub const HANDOFF_VERSION: u32 = 5;
@@ -189,6 +195,11 @@ pub enum ClientMsg {
         id: u64,
         muted: bool,
     },
+    /// The user saw session `id`'s finished turn: the daemon no longer
+    /// reports it done, to a UI attaching later either (MINOR 20).
+    Seen {
+        id: u64,
+    },
     /// Start `service` (a command an agent asked Tern to run, see
     /// `tern --mcp`) without attaching to it; answered by `ServiceStarted`
     /// or `Error` (MINOR 10).
@@ -233,6 +244,19 @@ pub enum ClientMsg {
     ListChats {
         req: u64,
     },
+    /// Watch chat `id` beside the UI attached to it, without taking it:
+    /// answered by `ChatAttached` or `NotFound`, then its lines as they
+    /// come, until `UnviewChat` (MINOR 22).
+    ViewChat {
+        req: u64,
+        id: u64,
+    },
+    UnviewChat {
+        id: u64,
+    },
+    /// From now on send `Notice` for every notification an agent's session
+    /// or chat calls for, whether or not the daemon posts it (MINOR 22).
+    WatchNotices,
     /// The UI wrote a new terminal palette: programs that asked for color
     /// scheme reports get one when its colors changed (MINOR 14).
     PaletteChanged,
@@ -481,6 +505,13 @@ pub enum ServerMsg {
         id: u64,
         exit: ChatExit,
     },
+    /// Where chat `id`'s agent works, by its hooks: the folder it went to
+    /// (only when another than before), and the files it wrote.
+    ChatWork {
+        id: u64,
+        cwd: Option<PathBuf>,
+        paths: Vec<PathBuf>,
+    },
     /// Reply to `ListChats`.
     Chats {
         req: u64,
@@ -490,6 +521,13 @@ pub enum ServerMsg {
     /// (MINOR 13).
     ChatsChanged {
         list: Vec<ChatInfo>,
+    },
+    /// To a client that sent `WatchNotices`: session or chat `id` calls for
+    /// a notification (MINOR 22).
+    Notice {
+        id: u64,
+        title: String,
+        body: String,
     },
 }
 

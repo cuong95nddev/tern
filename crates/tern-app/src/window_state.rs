@@ -97,6 +97,14 @@ pub fn push_recent(root: &std::path::Path) {
     write(&recent_file(), &text);
 }
 
+/// Take `root` off the recent folders.
+pub fn forget_recent(root: &std::path::Path) {
+    let mut list = recent_folders();
+    list.retain(|p| p != root);
+    let text: String = list.iter().map(|p| format!("{}\n", p.display())).collect();
+    write(&recent_file(), &text);
+}
+
 /// Forget every recent folder.
 pub fn clear_recent() {
     write(&recent_file(), "");
@@ -127,7 +135,7 @@ pub fn save_placement(uuid: &str, bounds: WindowBounds) {
 }
 
 /// False when it couldn't be written (logged).
-fn write(path: &std::path::Path, text: &str) -> bool {
+pub fn write(path: &std::path::Path, text: &str) -> bool {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -198,17 +206,21 @@ pub enum TabLayout {
     Wrap,
     /// A list down the left of the center pane.
     Vertical,
+    /// No tabs: the shown tab's project and title, as T3 Code's header; its
+    /// menu lists the pane's tabs.
+    Header,
 }
 
 impl TabLayout {
-    pub const ALL: [(TabLayout, &'static str); 3] =
-        [(TabLayout::Scroll, "Scroll"), (TabLayout::Wrap, "Wrap"), (TabLayout::Vertical, "Vertical")];
+    pub const ALL: [(TabLayout, &'static str); 4] =
+        [(TabLayout::Scroll, "Scroll"), (TabLayout::Wrap, "Wrap"), (TabLayout::Vertical, "Vertical"), (TabLayout::Header, "Title Only")];
 
     pub fn key(self) -> &'static str {
         match self {
             TabLayout::Scroll => "scroll",
             TabLayout::Wrap => "wrap",
             TabLayout::Vertical => "vertical",
+            TabLayout::Header => "header",
         }
     }
 
@@ -254,6 +266,66 @@ pub fn word_wrap() -> bool {
 pub fn set_word_wrap(on: bool) {
     *WORD_WRAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(on);
     write(&word_wrap_file(), if on { "on\n" } else { "off\n" });
+}
+
+fn agents_view_file() -> PathBuf {
+    file().with_file_name("agents-view")
+}
+
+static AGENTS_THREADS: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+/// Whether the agents panel lists every agent as threads (Pinned, Working,
+/// Recent) rather than under their folders, in every window.
+pub fn agents_threads() -> bool {
+    let mut cached = AGENTS_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    // Threads unless "folders" was picked: T3 Code lists threads.
+    *cached.get_or_insert_with(|| std::fs::read_to_string(agents_view_file()).map_or(true, |s| s.trim() != "folders"))
+}
+
+pub fn set_agents_threads(on: bool) {
+    *AGENTS_THREADS.lock().unwrap_or_else(|e| e.into_inner()) = Some(on);
+    write(&agents_view_file(), if on { "threads\n" } else { "folders\n" });
+}
+
+fn pinned_projects_file() -> PathBuf {
+    file().with_file_name("pinned-projects")
+}
+
+static PINNED_PROJECTS: std::sync::Mutex<Option<Vec<PathBuf>>> = std::sync::Mutex::new(None);
+
+/// The projects pinned atop the agents panel's Projects menu, in every window.
+pub fn pinned_projects() -> Vec<PathBuf> {
+    let mut cached = PINNED_PROJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    cached
+        .get_or_insert_with(|| {
+            let text = std::fs::read_to_string(pinned_projects_file()).unwrap_or_default();
+            text.lines().filter(|l| !l.is_empty()).map(PathBuf::from).collect()
+        })
+        .clone()
+}
+
+/// Pin project `root`, or unpin it.
+pub fn toggle_pinned_project(root: &std::path::Path) {
+    let mut all = pinned_projects();
+    match all.iter().position(|p| p == root) {
+        Some(at) => _ = all.remove(at),
+        None => all.push(root.to_owned()),
+    }
+    write(&pinned_projects_file(), &all.iter().map(|p| format!("{}\n", p.display())).collect::<String>());
+    *PINNED_PROJECTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(all);
+}
+
+fn new_tab_tools_file() -> PathBuf {
+    file().with_file_name("new-tab-tools")
+}
+
+/// The icons of the tabs' + menu in order, as [`crate::new_tab`] writes them.
+pub fn new_tab_tools() -> String {
+    std::fs::read_to_string(new_tab_tools_file()).unwrap_or_default()
+}
+
+pub fn set_new_tab_tools(text: &str) {
+    write(&new_tab_tools_file(), text);
 }
 
 fn title_bar_border_file() -> PathBuf {
@@ -309,6 +381,10 @@ pub enum SavedTab {
         account: Option<String>,
         guard: Option<(u8, bool)>,
         handoff: Option<String>,
+        /// The worktree below the folder its agent works in, when not the
+        /// folder itself.
+        /// And whether its agent said so (see `TermTab::pinned`).
+        works_in: Option<(PathBuf, bool)>,
     },
     Shell {
         name: Option<String>,
@@ -325,6 +401,8 @@ pub enum SavedTab {
         from: Option<String>,
     },
     GitLog,
+    /// A side panel, by name.
+    Panel(String),
     /// An agent's chat: its conversation, the account it runs as (`None` is
     /// the default one), and its chat in the daemon.
     /// `guard` and `handoff`: as an agent tab's.
@@ -335,7 +413,11 @@ pub enum SavedTab {
         mux: Option<u64>,
         guard: Option<(u8, bool)>,
         handoff: Option<String>,
+        /// As an agent tab's.
+        works_in: Option<(PathBuf, bool)>,
     },
+    /// A browser tab, at its page's address.
+    Browser(String),
 }
 
 /// A tab group of a saved workspace.
@@ -364,6 +446,16 @@ pub struct SavedWorkspace {
     pub pane_active: Vec<Option<usize>>,
     /// The tabs whose notifications are muted.
     pub muted: Vec<usize>,
+    /// The tabs pinned atop the agents panel's threads view.
+    pub pinned: Vec<usize>,
+    /// The tabs settled: listed under the threads view's Settled.
+    pub settled: Vec<usize>,
+    /// The tabs snoozed, and until when (Unix seconds; see `snooze::FOREVER`).
+    pub snoozed: Vec<(usize, u64)>,
+    /// Per agent tab, when it was last at work (Unix seconds).
+    pub last_active: Vec<(usize, u64)>,
+    /// The tabs' places in the threads view (see `thread_order`).
+    pub ranks: Vec<(usize, u64)>,
 }
 
 /// The side panels, the same in every workspace.
@@ -375,8 +467,15 @@ pub struct SavedPanels {
     pub arrangements: Vec<(String, String)>,
 }
 
+/// Widgets (and the details card) newer than some saved sessions, or put away by default since
+/// (`usage`: a chat shows it in its message box; `system`: the agents panel's
+/// foot shows it): such a session starts with them put away. The `hidden`
+/// line marks each one shown with `+name`.
+const NEW_WIDGETS: &[&str] = &["workspace_status", "usage", "details", "system"];
+
 /// The panels hidden until the user shows them.
-const HIDDEN_AT_FIRST: &[&str] = &["explorer", "changes", "scratches", "shells", "services"];
+const HIDDEN_AT_FIRST: &[&str] =
+    &["explorer", "changes", "scratches", "shells", "services", "usage", "details", "system", "workspace_status"];
 
 impl Default for SavedPanels {
     fn default() -> Self {
@@ -397,6 +496,11 @@ impl SavedWorkspace {
             tab_panes: vec![],
             pane_active: vec![],
             muted: vec![],
+            pinned: vec![],
+            settled: vec![],
+            snoozed: vec![],
+            last_active: vec![],
+            ranks: vec![],
         }
     }
 }
@@ -407,6 +511,8 @@ pub struct SavedWindow {
     pub placement: Option<(String, WindowBounds)>,
     pub workspaces: Vec<SavedWorkspace>,
     pub active: usize,
+    /// The folders (workspaces' or worktrees') the agents panel hides.
+    pub hidden: Vec<PathBuf>,
 }
 
 /// What the session file keeps: the windows, the side panels, and the
@@ -430,7 +536,7 @@ fn field(s: &str) -> String {
 /// First the side panels, shared by every workspace: `hidden` lists those
 /// the user hid; `arrange` is one line per panel arrangement, its key and
 /// encoded text. Then per window `window <active> [<placement as in the
-/// window file>]`, then per workspace
+/// window file>]`, a `hide` line per folder its agents panel hides, then per workspace
 /// a tab-indented folder line followed by two-tab-indented lines: `active N`,
 /// one per tab group (`group`, color, collapsed, name) and one per tab, its
 /// kind and fields separated by tabs, after `@N` when it is in group N.
@@ -442,7 +548,9 @@ fn encode_session(session: &SavedSession) -> String {
     let SavedSession { windows, panels, floating } = session;
     let mut out = String::new();
     // Always written: without it, the panels start as `HIDDEN_AT_FIRST`.
-    out.push_str(&format!("hidden\t{}\n", field(&panels.hidden.join(" "))));
+    let shown_new = NEW_WIDGETS.iter().filter(|w| !panels.hidden.iter().any(|h| h == *w)).map(|w| format!("+{w}"));
+    let hidden: Vec<String> = panels.hidden.iter().cloned().chain(shown_new).collect();
+    out.push_str(&format!("hidden\t{}\n", field(&hidden.join(" "))));
     for (key, encoded) in &panels.arrangements {
         out.push_str(&format!("arrange\t{}\t{}\n", field(key), field(encoded)));
     }
@@ -456,6 +564,10 @@ fn encode_session(session: &SavedSession) -> String {
         match &w.placement {
             Some((display, bounds)) => out.push_str(&format!("window {} {}", w.active, encode(display, *bounds))),
             None => out.push_str(&format!("window {}\n", w.active)),
+        }
+        // Top level, so older builds skip them.
+        for p in &w.hidden {
+            out.push_str(&format!("hide\t{}\n", field(&p.display().to_string())));
         }
         for ws in &w.workspaces {
             encode_workspace(ws, &mut out);
@@ -487,14 +599,38 @@ fn encode_workspace(ws: &SavedWorkspace, out: &mut String) {
         let muted: Vec<String> = ws.muted.iter().map(usize::to_string).collect();
         out.push_str(&format!("\t\tmuted\t{}\n", muted.join(" ")));
     }
+    if !ws.pinned.is_empty() {
+        let pinned: Vec<String> = ws.pinned.iter().map(usize::to_string).collect();
+        out.push_str(&format!("\t\tpinned\t{}\n", pinned.join(" ")));
+    }
+    if !ws.settled.is_empty() {
+        let settled: Vec<String> = ws.settled.iter().map(usize::to_string).collect();
+        out.push_str(&format!("\t\tsettled\t{}\n", settled.join(" ")));
+    }
+    if !ws.snoozed.is_empty() {
+        let until: Vec<String> = ws.snoozed.iter().map(|(i, t)| format!("{i}:{t}")).collect();
+        out.push_str(&format!("\t\tsnoozed\t{}\n", until.join(" ")));
+    }
+    if !ws.last_active.is_empty() {
+        let at: Vec<String> = ws.last_active.iter().map(|(i, t)| format!("{i}:{t}")).collect();
+        out.push_str(&format!("\t\tlast-active\t{}\n", at.join(" ")));
+    }
+    if !ws.ranks.is_empty() {
+        let ranks: Vec<String> = ws.ranks.iter().map(|(i, r)| format!("{i}:{r}")).collect();
+        out.push_str(&format!("\t\tranks\t{}\n", ranks.join(" ")));
+    }
     for (i, tab) in ws.tabs.iter().enumerate() {
         let group = ws.tab_groups.get(i).copied().flatten().map(|g| format!("@{g}\t")).unwrap_or_default();
         let line = match tab {
-            SavedTab::Agent { agent, name, session, mux, account, guard, handoff } => {
+            SavedTab::Agent { agent, name, session, mux, account, guard, handoff, works_in } => {
                 let mux = mux.map(|m| m.to_string()).unwrap_or_default();
                 let guard = guard.map(encode_guard);
                 // The field after `mux` is a one-workspace build's folder.
                 let rest = match (account, guard, handoff) {
+                    (_, guard, handoff) if let Some((w, pinned)) = works_in => {
+                        let pinned = if *pinned { "\tpinned" } else { "" };
+                        format!("\t\t{}\t{}\t{}\t{}{pinned}", opt(account), guard.unwrap_or_default(), opt(handoff), path(w))
+                    },
                     (None, None, None) => String::new(),
                     (_, None, None) => format!("\t\t{}", opt(account)),
                     (_, guard, None) => format!("\t\t{}\t{}", opt(account), guard.unwrap_or_default()),
@@ -515,10 +651,14 @@ fn encode_workspace(ws: &SavedWorkspace, out: &mut String) {
                 format!("commit_diff\t{}\t{}\t{}\t{}", path(repo), field(hash), field(rel), opt(from))
             },
             SavedTab::GitLog => "git_log".to_owned(),
-            SavedTab::Chat { agent, session, account, mux, guard, handoff } => {
+            SavedTab::Panel(part) => format!("panel\t{}", field(part)),
+            SavedTab::Browser(url) => format!("browser\t{}", field(url)),
+            SavedTab::Chat { agent, session, account, mux, guard, handoff, works_in } => {
                 let mux = mux.map(|m| m.to_string()).unwrap_or_default();
+                let works_in = works_in.as_ref().map(|(w, said)| format!("\t{}{}", path(w), if *said { "\tpinned" } else { "" }));
                 // A Claude chat keeps the line older builds read.
-                let agent = (!agent.is(tern_agent::CLAUDE)).then(|| field(agent.as_str()));
+                let agent = (works_in.is_some() || !agent.is(tern_agent::CLAUDE)).then(|| field(agent.as_str()));
+                let works_in = works_in.unwrap_or_default();
                 let rest = match (guard, handoff, agent) {
                     (None, None, None) => String::new(),
                     (guard, handoff, None) => format!("\t{}\t{}", guard.map(encode_guard).unwrap_or_default(), opt(handoff)),
@@ -526,7 +666,7 @@ fn encode_workspace(ws: &SavedWorkspace, out: &mut String) {
                         format!("\t{}\t{}\t{agent}", guard.map(encode_guard).unwrap_or_default(), opt(handoff))
                     },
                 };
-                format!("chat\t{}\t{}\t{mux}{rest}", field(session), opt(account))
+                format!("chat\t{}\t{}\t{mux}{rest}{works_in}", field(session), opt(account))
             },
         };
         out.push_str(&format!("\t\t{group}{line}\n"));
@@ -563,6 +703,8 @@ fn decode_tab(line: &str) -> Option<SavedTab> {
         "scratch" => SavedTab::Scratch(next()?.into()),
         "commit_diff" => SavedTab::CommitDiff { repo: next()?.into(), hash: next()?, rel: next()?, from: next() },
         "git_log" => SavedTab::GitLog,
+        "panel" => SavedTab::Panel(next()?),
+        "browser" => SavedTab::Browser(next()?),
         "chat" => {
             let session = next()?;
             let account = next();
@@ -570,7 +712,8 @@ fn decode_tab(line: &str) -> Option<SavedTab> {
             let guard = next().and_then(|g| decode_guard(&g));
             let handoff = next();
             let agent = AgentId::new(next().as_deref().unwrap_or(tern_agent::CLAUDE));
-            SavedTab::Chat { agent, session, account, mux, guard, handoff }
+            let works_in = next_works_in(&mut next);
+            SavedTab::Chat { agent, session, account, mux, guard, handoff, works_in }
         },
         _ => return None,
     })
@@ -585,7 +728,13 @@ fn agent_tab(agent: AgentId, next: &mut impl FnMut() -> Option<String>) -> Saved
     let account = next();
     let guard = next().and_then(|g| decode_guard(&g));
     let handoff = next();
-    SavedTab::Agent { agent, session, name, mux, account, guard, handoff }
+    let works_in = next_works_in(next);
+    SavedTab::Agent { agent, session, name, mux, account, guard, handoff, works_in }
+}
+
+/// The worktree a tab's agent works in, and whether it said so.
+fn next_works_in(next: &mut impl FnMut() -> Option<String>) -> Option<(PathBuf, bool)> {
+    next().map(|w| (PathBuf::from(w), next().as_deref() == Some("pinned")))
 }
 
 /// The folder a terminal line of a one-workspace build's session starts in
@@ -623,7 +772,7 @@ fn split_merged(ws: SavedWorkspace, merged: Merged) -> (Vec<SavedWorkspace>, usi
         let place = match &tab {
             SavedTab::Agent { .. } | SavedTab::Shell { .. } => merged.cwds.get(i).cloned().flatten().map_or(0, |c| home(&c)),
             SavedTab::File(p) | SavedTab::Diff(p) | SavedTab::CommitDiff { repo: p, .. } => home(p),
-            SavedTab::Scratch(_) | SavedTab::GitLog | SavedTab::Chat { .. } => 0,
+            SavedTab::Scratch(_) | SavedTab::GitLog | SavedTab::Panel(_) | SavedTab::Chat { .. } | SavedTab::Browser(_) => 0,
         };
         let to = &mut out[place];
         if i == ws.active {
@@ -646,7 +795,16 @@ fn split_merged(ws: SavedWorkspace, merged: Merged) -> (Vec<SavedWorkspace>, usi
 /// builds) in a workspace.
 fn decode_panel_line(line: &str, panels: &mut SavedPanels) -> bool {
     if let Some(h) = line.strip_prefix("hidden\t") {
-        panels.hidden = h.split_whitespace().map(str::to_owned).collect();
+        let (shown, hidden): (Vec<&str>, Vec<&str>) = h.split_whitespace().partition(|w| w.starts_with('+'));
+        panels.hidden = hidden.into_iter().map(str::to_owned).collect();
+        // From before the bar under the panes went: all of it is put away.
+        let had_bar = !h.split_whitespace().any(|w| w.trim_start_matches('+') == "system");
+        for w in NEW_WIDGETS {
+            let shown = shown.iter().any(|s| s[1..] == **w) && !(had_bar && *w == "workspace_status");
+            if !shown && !panels.hidden.iter().any(|h| h == w) {
+                panels.hidden.push((*w).to_owned());
+            }
+        }
     } else if let Some(a) = line.strip_prefix("arrange\t") {
         if let Some((key, encoded)) = a.split_once('\t') {
             panels.arrangements.push((key.to_owned(), encoded.to_owned()));
@@ -655,6 +813,12 @@ fn decode_panel_line(line: &str, panels: &mut SavedPanels) -> bool {
         return false;
     }
     true
+}
+
+/// Tabs by place with a time each: "0:1797000000 2:5".
+fn tab_times(m: &str) -> Vec<(usize, u64)> {
+    let pair = |p: &str| p.split_once(':').and_then(|(i, t)| Some((i.parse().ok()?, t.parse().ok()?)));
+    m.split_whitespace().filter_map(pair).collect()
 }
 
 /// A workspace's tab-indented line (without its tabs): its active tab, a
@@ -672,6 +836,16 @@ fn decode_ws_line(ws: &mut SavedWorkspace, m: &mut Merged, rest: &str) {
         ws.tab_panes = p.split_whitespace().map(|n| n.parse().unwrap_or(0)).collect();
     } else if let Some(m) = rest.strip_prefix("muted\t") {
         ws.muted = m.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+    } else if let Some(m) = rest.strip_prefix("pinned\t") {
+        ws.pinned = m.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+    } else if let Some(m) = rest.strip_prefix("settled\t") {
+        ws.settled = m.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+    } else if let Some(m) = rest.strip_prefix("snoozed\t") {
+        ws.snoozed = tab_times(m);
+    } else if let Some(m) = rest.strip_prefix("last-active\t") {
+        ws.last_active = tab_times(m);
+    } else if let Some(m) = rest.strip_prefix("ranks\t") {
+        ws.ranks = tab_times(m);
     } else if let Some(g) = rest.strip_prefix("group\t") {
         let mut parts = g.splitn(3, '\t');
         let color = parts.next().unwrap_or_default().to_owned();
@@ -738,8 +912,12 @@ fn decode_session(text: &str) -> SavedSession {
             }
         } else if let Some(rest) = line.strip_prefix("window ") {
             let (active, placement) = rest.split_once(' ').unwrap_or((rest, ""));
-            out.push(SavedWindow { placement: decode(placement), workspaces: vec![], active: active.parse().unwrap_or(0) });
+            out.push(SavedWindow { placement: decode(placement), workspaces: vec![], active: active.parse().unwrap_or(0), hidden: vec![] });
             merged.push(vec![]);
+        } else if let Some(path) = line.strip_prefix("hide\t") {
+            if let Some(w) = out.last_mut() {
+                w.hidden.push(PathBuf::from(path));
+            }
         } else if out.is_empty() && decode_panel_line(line, &mut panels) {
             shared = true;
         }
@@ -775,8 +953,38 @@ pub fn save_session(session: &SavedSession) {
     if last.as_deref() == Some(text.as_str()) {
         return;
     }
+    back_up(&session_file());
     if write(&session_file(), &text) {
         *last = Some(text);
+    }
+}
+
+/// How many backups of the session file are kept, and how far apart.
+const BACKUPS: usize = 24;
+const BACKUP_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// Keep a copy of `path` as it is now in `session-backups/` beside it,
+/// once every [`BACKUP_EVERY`], the [`BACKUPS`] newest: a session that went
+/// wrong (a bug, a shutdown that closed every tab) can be put back by hand,
+/// as herdr keeps its snapshots.
+fn back_up(path: &std::path::Path) {
+    let Some(dir) = path.parent().map(|d| d.join("session-backups")) else { return };
+    let mut kept: Vec<PathBuf> = std::fs::read_dir(&dir).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    // Named by the time they were made: in order by name.
+    kept.sort();
+    let newest = kept.last().and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
+    if newest.is_some_and(|t| t.elapsed().is_ok_and(|e| e < BACKUP_EVERY)) || !path.is_file() {
+        return;
+    }
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let backup = dir.join(format!("{stamp:012}-{name}"));
+    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::copy(path, &backup)) {
+        return log::warn!("can't back up {}: {e}", path.display());
+    }
+    kept.push(backup);
+    for old in &kept[..kept.len().saturating_sub(BACKUPS)] {
+        let _ = std::fs::remove_file(old);
     }
 }
 
@@ -819,7 +1027,7 @@ mod tests {
     }
 
     fn one_window() -> Vec<SavedWindow> {
-        vec![SavedWindow { placement: None, workspaces: vec![SavedWorkspace::fresh(PathBuf::from("/p"))], active: 0 }]
+        vec![SavedWindow { placement: None, workspaces: vec![SavedWorkspace::fresh(PathBuf::from("/p"))], active: 0, hidden: vec![] }]
     }
 
     #[test]
@@ -897,6 +1105,7 @@ mod tests {
                                 account: None,
                                 guard: None,
                                 handoff: None,
+                                works_in: None,
                             },
                             SavedTab::Agent {
                                 agent: claude(),
@@ -906,6 +1115,7 @@ mod tests {
                                 account: Some("account-2".into()),
                                 guard: None,
                                 handoff: Some("docs/handoff a.md".into()),
+                                works_in: None,
                             },
                             SavedTab::Shell { name: None, mux: Some(7) },
                             SavedTab::File(PathBuf::from("/a b/c/x y.rs")),
@@ -919,6 +1129,8 @@ mod tests {
                                 from: Some("old.rs".into()),
                             },
                             SavedTab::GitLog,
+                            SavedTab::Panel("explorer".into()),
+                            SavedTab::Browser("https://example.com/a?b=c d".into()),
                             SavedTab::Agent {
                                 agent: claude(),
                                 name: None,
@@ -927,6 +1139,7 @@ mod tests {
                                 account: None,
                                 guard: Some((50, true)),
                                 handoff: None,
+                                works_in: None,
                             },
                             SavedTab::Agent {
                                 agent: claude(),
@@ -936,6 +1149,7 @@ mod tests {
                                 account: Some("account-2".into()),
                                 guard: Some((70, false)),
                                 handoff: Some("h.md".into()),
+                                works_in: None,
                             },
                             SavedTab::Chat {
                                 agent: claude(),
@@ -944,6 +1158,7 @@ mod tests {
                                 mux: Some(9),
                                 guard: None,
                                 handoff: None,
+                                works_in: Some(("/r/.worktrees/x".into(), true)),
                             },
                             SavedTab::Chat {
                                 agent: claude(),
@@ -952,9 +1167,10 @@ mod tests {
                                 mux: None,
                                 guard: Some((60, true)),
                                 handoff: Some("docs/h.md".into()),
+                                works_in: None,
                             },
                         ],
-                        tab_groups: vec![Some(0), Some(0), None, Some(1), None, None, None, None, None, None, None, None, None],
+                        tab_groups: vec![Some(0), Some(0), None, Some(1), None, None, None, None, None, None, None, None, None, None, None],
                         groups: vec![
                             SavedGroup { name: "api".into(), color: "blue".into(), collapsed: false },
                             SavedGroup { name: String::new(), color: "red".into(), collapsed: true },
@@ -964,16 +1180,32 @@ mod tests {
                         tab_panes: vec![0, 0, 1, 1, 2, 0, 0, 0, 2],
                         pane_active: vec![Some(0), Some(3), None],
                         muted: vec![1, 2],
+                        pinned: vec![0, 2],
+                        settled: vec![1],
+                        snoozed: vec![(2, u64::MAX), (3, 1_797_000_000)],
+                        last_active: vec![(0, 1_797_000_000), (2, 5)],
+                        ranks: vec![(0, 1_797_000_000_000_000), (1, 7)],
                     },
                     SavedWorkspace::fresh(PathBuf::from("/d")),
                 ],
                 active: 1,
+                hidden: vec![PathBuf::from("/d"), PathBuf::from("/a b/.worktrees/x")],
             },
-            SavedWindow { placement: None, workspaces: vec![], active: 0 },
+            SavedWindow { placement: None, workspaces: vec![], active: 0, hidden: vec![] },
         ];
         let panels =
             SavedPanels { hidden: vec!["explorer".into(), "scratches".into()], arrangements: vec![("k".into(), "left=explorer".into())] };
         assert_eq!(dec(&enc(&windows, &panels)), (windows, panels));
+    }
+
+    #[test]
+    fn hide_lines_belong_to_their_window() {
+        let (windows, _) = dec("window 0\nhide\t/a/x\n\t/a\nwindow 1\n\t/b\nhide\t/b\n");
+        assert_eq!(windows[0].hidden, [PathBuf::from("/a/x")]);
+        assert_eq!(windows[1].hidden, [PathBuf::from("/b")]);
+        assert_eq!(windows[1].workspaces.len(), 1);
+        // An older build's session has none.
+        assert!(dec("window 0\n\t/a\n").0[0].hidden.is_empty());
     }
 
     #[test]
@@ -999,7 +1231,8 @@ mod tests {
                 mux: Some(42),
                 account: None,
                 guard: None,
-                handoff: None
+                handoff: None,
+                works_in: None
             }]
         );
         assert_eq!(sub.tabs, [SavedTab::File("/b/sub/x.rs".into())]);
@@ -1007,7 +1240,26 @@ mod tests {
         assert!(a.groups.is_empty() && sub.groups[0].name == "api");
         assert_eq!((w.active, sub.active), (2, 0));
         assert!(w.workspaces.iter().all(|ws| ws.panes.is_empty()));
-        assert_eq!(panels.hidden, ["changes"]);
+        assert_eq!(panels.hidden, ["changes", "workspace_status", "usage", "details", "system"]);
+    }
+
+    #[test]
+    fn new_widgets_start_hidden_in_older_sessions() {
+        // Saved before the widget existed: it stays put away.
+        let (_, panels) = dec("hidden\texplorer\n");
+        assert_eq!(panels.hidden, ["explorer", "workspace_status", "usage", "details", "system"]);
+        // Shown since: "+name" keeps it shown.
+        let (_, panels) = dec("hidden\texplorer +workspace_status +usage +details +system\n");
+        assert_eq!(panels.hidden, ["explorer"]);
+        // Shown in the bar that was under the panes: put away with it.
+        let (_, panels) = dec("hidden\texplorer +workspace_status +usage +details\n");
+        assert_eq!(panels.hidden, ["explorer", "workspace_status", "system"]);
+        // No bar at a fresh start.
+        assert!(["system", "workspace_status"].iter().all(|w| SavedPanels::default().hidden.iter().any(|h| h == w)));
+        // Hidden by the user: written plain, read back hidden.
+        let p = SavedPanels { hidden: vec!["workspace_status".into()], arrangements: vec![] };
+        let text = enc(&[], &p);
+        assert!(text.starts_with("hidden\tworkspace_status +usage +details +system\n"), "{text}");
     }
 
     #[test]
@@ -1021,9 +1273,14 @@ mod tests {
             tab_groups: vec![None],
             ..SavedWorkspace::fresh(PathBuf::from("/a"))
         };
-        let windows = vec![SavedWindow { placement: None, workspaces: vec![with_tabs, SavedWorkspace::fresh("/b".into())], active: 0 }];
+        let windows = vec![SavedWindow {
+            placement: None,
+            workspaces: vec![with_tabs, SavedWorkspace::fresh("/b".into())],
+            active: 0,
+            hidden: vec![],
+        }];
         let text = enc(&windows, &panels);
-        assert!(text.starts_with("hidden\t\narrange\t"));
+        assert!(text.starts_with("hidden\t+workspace_status +usage +details +system\narrange\t"));
         assert_eq!(dec(&text), (windows, panels));
     }
 
@@ -1032,7 +1289,13 @@ mod tests {
         let (w, panels) =
             dec("window 1\n\t/a\n\t\thidden\texplorer\n\t\tshell\tn\n\t/b\n\t\thidden\tchanges\n\t\tarrange\tk\tleft=explorer\n\
              window 0\n\t/c\n\t\thidden\tshells\n");
-        assert_eq!(panels, SavedPanels { hidden: vec!["changes".into()], arrangements: vec![("k".into(), "left=explorer".into())] });
+        assert_eq!(
+            panels,
+            SavedPanels {
+                hidden: vec!["changes".into(), "workspace_status".into(), "usage".into(), "details".into(), "system".into()],
+                arrangements: vec![("k".into(), "left=explorer".into())]
+            }
+        );
         assert_eq!(w[0].workspaces[0].tabs, vec![SavedTab::Shell { name: Some("n".into()), mux: None }]);
         assert_eq!(dec("window 0\n\t/a\n\t\tshell\tn\n").1, SavedPanels::default());
     }
@@ -1052,7 +1315,7 @@ mod tests {
             groups: vec![SavedGroup { name: "a\tb".into(), color: "grey".into(), collapsed: false }],
             ..SavedWorkspace::fresh(PathBuf::from("/a"))
         };
-        let w = SavedWindow { placement: None, workspaces: vec![ws], active: 0 };
+        let w = SavedWindow { placement: None, workspaces: vec![ws], active: 0, hidden: vec![] };
         let (back, _) = dec(&enc(&[w], &SavedPanels::default()));
         assert_eq!(back[0].workspaces[0].tabs, vec![SavedTab::Shell { name: Some("x y z".into()), mux: None }]);
         assert_eq!(back[0].workspaces[0].groups[0].name, "a b");
@@ -1072,7 +1335,8 @@ mod tests {
                     mux: None,
                     account: None,
                     guard: None,
-                    handoff: None
+                    handoff: None,
+                    works_in: None
                 },
                 SavedTab::Shell { name: None, mux: None },
                 SavedTab::Shell { name: Some("n".into()), mux: None },
@@ -1101,6 +1365,7 @@ mod tests {
                 account: Some("acct".into()),
                 guard: Some((60, true)),
                 handoff: Some("/r/h.md".into()),
+                works_in: None,
             }
         );
     }
@@ -1109,7 +1374,15 @@ mod tests {
     fn an_old_chat_line_is_a_claude_chat() {
         assert_eq!(
             one_tab("chat\tsess\t\t7"),
-            SavedTab::Chat { agent: claude(), session: "sess".into(), account: None, mux: Some(7), guard: None, handoff: None }
+            SavedTab::Chat {
+                agent: claude(),
+                session: "sess".into(),
+                account: None,
+                mux: Some(7),
+                guard: None,
+                handoff: None,
+                works_in: None
+            }
         );
     }
 
@@ -1125,6 +1398,7 @@ mod tests {
                 account: None,
                 guard: None,
                 handoff: None,
+                works_in: None,
             },
             SavedTab::Agent {
                 agent: codex.clone(),
@@ -1134,6 +1408,7 @@ mod tests {
                 account: None,
                 guard: Some((40, false)),
                 handoff: Some("h.md".into()),
+                works_in: Some(("/r/.worktrees/x".into(), true)),
             },
             SavedTab::Agent {
                 agent: claude(),
@@ -1143,13 +1418,15 @@ mod tests {
                 account: None,
                 guard: None,
                 handoff: None,
+                works_in: None,
             },
-            SavedTab::Chat { agent: codex, session: "c".into(), account: None, mux: None, guard: None, handoff: None },
+            SavedTab::Chat { agent: codex, session: "c".into(), account: None, mux: None, guard: None, handoff: None, works_in: None },
         ];
         let windows = vec![SavedWindow {
             placement: None,
             workspaces: vec![SavedWorkspace { tab_groups: vec![None; tabs.len()], tabs, ..SavedWorkspace::fresh("/a".into()) }],
             active: 0,
+            hidden: vec![],
         }];
         let (back, _) = dec(&enc(&windows, &Default::default()));
         assert_eq!(back[0].workspaces[0].tabs, windows[0].workspaces[0].tabs);

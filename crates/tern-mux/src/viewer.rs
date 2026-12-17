@@ -16,7 +16,7 @@ use tern_term::snapshot::Snapshot;
 
 use crate::UnixStream;
 use crate::paths;
-use crate::proto::{self, ClientMsg, Controller, FrameReader, MAJOR, MINOR, Role, ServerMsg, SessionInfo};
+use crate::proto::{self, ChatExit, ChatInfo, ClientMsg, Controller, FrameReader, MAJOR, MINOR, Role, ServerMsg, SessionInfo};
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -51,6 +51,31 @@ pub enum ViewEvent {
         id: u64,
         by: Controller,
     },
+    /// The chats (when they change; none at first).
+    Chats(Vec<ChatInfo>),
+    /// A chat view began: when its program started (ms since the Unix
+    /// epoch), what it said so far, and how it ended if it did.
+    ChatViewing {
+        id: u64,
+        started: u64,
+        lines: Vec<String>,
+        exited: Option<ChatExit>,
+    },
+    ChatLine {
+        id: u64,
+        line: String,
+    },
+    ChatExited {
+        id: u64,
+        exit: ChatExit,
+    },
+    /// Session or chat `id` calls for a notification (see
+    /// [`Viewer::watch_notices`]).
+    Notice {
+        id: u64,
+        title: String,
+        body: String,
+    },
 }
 
 /// Requests to the daemon; clones share the connection.
@@ -58,6 +83,8 @@ pub enum ViewEvent {
 pub struct Viewer {
     writer: Arc<Mutex<UnixStream>>,
     next_req: Arc<AtomicU64>,
+    /// The daemon's protocol minor.
+    minor: u32,
 }
 
 /// What the daemon sends, until the connection ends.
@@ -81,15 +108,15 @@ impl Viewer {
             &ClientMsg::Hello { major: MAJOR, minor: MINOR, app_version: env!("CARGO_PKG_VERSION").into(), role: Role::Observer },
         )?;
         let mut reader = FrameReader::new(stream, proto::MAX_SERVER_FRAME);
-        match reader.read::<ServerMsg>()? {
-            Some(ServerMsg::Hello { major, minor, .. }) if major == MAJOR && minor >= 2 => {},
+        let minor = match reader.read::<ServerMsg>()? {
+            Some(ServerMsg::Hello { major, minor, .. }) if major == MAJOR && minor >= 2 => minor,
             Some(ServerMsg::Hello { major, minor, .. }) if major == MAJOR => {
                 return Err(io::Error::new(io::ErrorKind::Unsupported, format!("daemon protocol {major}.{minor} can't be viewed")));
             },
             other => return Err(io::Error::new(io::ErrorKind::InvalidData, format!("bad hello: {other:?}"))),
-        }
+        };
         reader.get_ref().set_read_timeout(None)?;
-        let viewer = Viewer { writer: Arc::new(Mutex::new(writer)), next_req: Arc::new(AtomicU64::new(1)) };
+        let viewer = Viewer { writer: Arc::new(Mutex::new(writer)), next_req: Arc::new(AtomicU64::new(1)), minor };
         viewer.send(&ClientMsg::Watch)?;
         Ok((viewer, ViewStream { reader }))
     }
@@ -122,6 +149,45 @@ impl Viewer {
     /// typing is dropped until it takes it back.
     pub fn drive(&self, id: u64) -> io::Result<()> {
         self.send(&ClientMsg::Drive { id })
+    }
+
+    /// The daemon views chats (`view_chat` and the rest).
+    pub fn views_chats(&self) -> bool {
+        self.minor >= proto::VIEW_CHAT_MINOR
+    }
+
+    /// Start viewing chat `id` beside its UI; answered by `ChatViewing` or
+    /// `NotFound`. Fails with `Unsupported` for an older daemon.
+    pub fn view_chat(&self, id: u64) -> io::Result<()> {
+        self.need_chats()?;
+        let req = self.next_req.fetch_add(1, Ordering::Relaxed);
+        self.send(&ClientMsg::ViewChat { req, id })
+    }
+
+    pub fn unview_chat(&self, id: u64) -> io::Result<()> {
+        self.need_chats()?;
+        self.send(&ClientMsg::UnviewChat { id })
+    }
+
+    /// Write `line` (one JSON message) to chat `id`'s program.
+    pub fn chat_input(&self, id: u64, line: String) -> io::Result<()> {
+        self.need_chats()?;
+        self.send(&ClientMsg::ChatInput { id, line })
+    }
+
+    /// From now on get a `Notice` for every notification sessions and chats
+    /// call for.
+    pub fn watch_notices(&self) -> io::Result<()> {
+        self.need_chats()?;
+        self.send(&ClientMsg::WatchNotices)
+    }
+
+    fn need_chats(&self) -> io::Result<()> {
+        if self.views_chats() {
+            Ok(())
+        } else {
+            Err(io::Error::new(io::ErrorKind::Unsupported, format!("daemon protocol {MAJOR}.{} can't view chats", self.minor)))
+        }
     }
 
     /// End the connection; the stream's `next` returns `None`.
@@ -157,6 +223,11 @@ impl ViewStream {
                 ServerMsg::Detached { id } => ViewEvent::Lagged { id },
                 ServerMsg::NotFound { id, .. } => ViewEvent::NotFound { id },
                 ServerMsg::Control { id, by } => ViewEvent::Control { id, by },
+                ServerMsg::ChatsChanged { list } | ServerMsg::Chats { list, .. } => ViewEvent::Chats(list),
+                ServerMsg::ChatAttached { id, started, lines, exited, .. } => ViewEvent::ChatViewing { id, started, lines, exited },
+                ServerMsg::ChatLine { id, line } => ViewEvent::ChatLine { id, line },
+                ServerMsg::ChatExited { id, exit } => ViewEvent::ChatExited { id, exit },
+                ServerMsg::Notice { id, title, body } => ViewEvent::Notice { id, title, body },
                 _ => continue,
             });
         }

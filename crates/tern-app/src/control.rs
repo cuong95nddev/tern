@@ -5,6 +5,7 @@
 //!
 //! One command per line, one reply line each:
 //!   click X Y        left click at window coordinates (logical px)
+//!   dblclick X Y     double click there
 //!   rclick X Y       right click there
 //!   drag X1 Y1 X2 Y2 press, move and release the left button (a drag and drop)
 //!   key KEYSTROKE    e.g. `escape`, `cmd-w`, `cmd-shift-g`
@@ -45,10 +46,12 @@
 //!   agent-switch     show the active agent tab the other way (terminal ⇄ chat;
 //!                    `claude-switch` is its older name)
 //!   chat-send TEXT   send TEXT in the active chat tab
+//!   chat-type TEXT   put TEXT in its message box without sending it
 //!   chat-state       the active chat's rows, busy, mode
 //!   chat-trust       trust its folder, as the question over the message box does
 //!   chat-answer allow|session|deny   answer its open permission request
 //!   chat-mode MODE   set its permission mode (`default`, `acceptEdits`, `plan`, `auto`)
+//!   chat-effort LEVEL   set its effort (one of its model's levels, as the model menu does)
 //!   context-state    the shown agent tab's context window, limit and handoff
 //!   context-guard LIMIT [manual]   turn its limit on (`manual`: no auto switch)
 //!   context-hand-off, context-resume   the context card's buttons
@@ -133,21 +136,33 @@ pub fn listen(path: PathBuf) -> Option<flume::Receiver<Request>> {
 pub fn input(line: &str, window: &mut Window, cx: &mut App) -> Option<String> {
     let mut parts = line.split_whitespace();
     match parts.next()? {
-        cmd @ ("click" | "rclick") => {
+        cmd @ ("click" | "dblclick" | "rclick") => {
             let button = if cmd == "rclick" { MouseButton::Right } else { MouseButton::Left };
             let mut num = || parts.next().and_then(|s| s.parse::<f32>().ok());
-            let (Some(x), Some(y)) = (num(), num()) else { return Some("error: click X Y".into()) };
+            let (Some(x), Some(y)) = (num(), num()) else { return Some("error: click X Y [MODS]".into()) };
+            // Held keys, as `cmd-shift`.
+            let mut modifiers = Modifiers::default();
+            for m in parts.next().into_iter().flat_map(|s| s.split('-')) {
+                match m {
+                    "cmd" => modifiers.platform = true,
+                    "ctrl" => modifiers.control = true,
+                    "alt" => modifiers.alt = true,
+                    "shift" => modifiers.shift = true,
+                    _ => return Some(format!("error: modifier {m}")),
+                }
+            }
             // An occluded window stops drawing, leaving hit-testing on a stale
             // frame; lay out the current state first.
             window.draw(cx).clear(cx);
             let position = point(px(x), px(y));
-            let modifiers = Modifiers::default();
             window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers }), cx);
-            window.dispatch_event(
-                PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count: 1, first_mouse: false }),
-                cx,
-            );
-            window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: 1 }), cx);
+            // A double click is two, the second counted as such.
+            for click_count in 1..=if cmd == "dblclick" { 2 } else { 1 } {
+                let down = MouseDownEvent { button, position, modifiers, click_count, first_mouse: false };
+                window.dispatch_event(PlatformInput::MouseDown(down), cx);
+                window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count }), cx);
+                window.draw(cx).clear(cx);
+            }
             Some("ok".into())
         },
         // Press at X1 Y1, move there to X2 Y2 in steps (redrawing, so drop

@@ -14,30 +14,37 @@ use gpui_kit::assets::IconName as AssetIcon;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{ActiveTheme, Icon, Sizable, WindowExt, h_resizable, resizable_panel, v_resizable};
 use gpui_kit::*;
 use tern_bridge::HookEvent;
+use tern_fs::ChangeBatch;
 use tern_fs::git_log::CommitFile;
-use tern_fs::{ChangeBatch, GitStatus};
 use tern_mux::client::Connector;
 use tern_term::{SpawnConfig, TermSize};
 
 use crate::accounts;
 use crate::arrange::{self, Arrangement, Kept};
-use crate::changes_review::ChangesReview;
 use crate::changes_view::{ChangesEvent, ChangesView};
-use crate::chat_view::{ChatEvent, ChatView, Waiting};
+use crate::chat_view::{ChatEvent, ChatView, Draft, DraftAsk, Waiting};
+use crate::details_card::{self, DetailsCard};
 use crate::diff_pane::{DiffPane, InCommit};
 use crate::dock::{ActiveDrag, Change, DraggedPart, DropHint, OnChange};
 use crate::file_icons;
 use crate::file_tree_view::{CollapseAll, FileTreeEvent, FileTreeView, NewFile, NewFolder, Refresh};
 use crate::git_log_view::{GitLog, GitLogEvent};
+use crate::git_row::{self, GitRow};
+use crate::main_window::AgentsView;
+use crate::new_chat::Launch;
+use crate::new_tab::{NewTabButton, Open, Tool};
 use crate::palette::{self, Palette, PaletteEvent};
+use crate::panel_tab::PanelTab;
 use crate::panes::{self, Edge, Layout, PaneId, Zone};
 use crate::platform::bind;
 use crate::scratch::{self, Scratch};
 use crate::scratches_view::{ScratchesEvent, ScratchesView};
+use crate::scripts::{self, Does, Script};
 use crate::services_view::{ServiceRow, ServicesEvent, ServicesView};
 use crate::settings;
 use crate::shells_view::{ShellRow, ShellsEvent, ShellsView};
@@ -46,7 +53,8 @@ use crate::system_view::SystemView;
 use crate::template::{self, Framed, on_event};
 use crate::terminal_view::{ActivityStatus, TerminalConfig, TerminalEvent, TerminalView};
 use crate::theme_picker::OpenSettingsFile;
-use crate::usage_view::{UsageEvent, UsageView};
+use crate::thread_order::now_rank;
+use crate::usage_view::{ContextAsk, UsageEvent, UsageView};
 use crate::viewer::{self, Viewer, ViewerEvent};
 use crate::window_state::{self, SavedGroup, SavedPanels, SavedTab, SavedWorkspace, TabLayout};
 use tern_agent::{AgentId, Capability};
@@ -84,13 +92,15 @@ actions!(
         ToggleSystem,
         ShowResources,
         ToggleUsage,
+        ToggleWorkspaceStatus,
         ToggleAgents,
+        ToggleRightPanel,
+        ToggleDetails,
         ResetLayout,
         NewPanel,
         ToggleEditLayout,
         ClosePane,
         RefreshChanges,
-        ReviewChanges,
         FocusTerminal,
         SplitRight,
         SplitDown,
@@ -123,6 +133,11 @@ pub struct NewAgentTab(pub SharedString);
 #[action(namespace = workspace, no_json)]
 pub struct NewAgentChat(pub SharedString);
 
+/// Run the user's script of this name (see `crate::scripts`).
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = workspace, no_json)]
+pub struct RunScript(pub SharedString);
+
 /// The template the panes are drawn with: it holds the pane dock.
 const PANES: &str = "panes";
 
@@ -130,7 +145,7 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         bind("cmd-t", NewDefaultTab, None),
         bind("cmd-shift-t", NewShellTab, None),
-        bind("cmd-n", NewScratch, None),
+        bind("ctrl-cmd-n", NewScratch, None),
         bind("cmd-w", CloseTab, None),
         bind("cmd-shift-]", NextTab, None),
         bind("cmd-shift-[", PrevTab, None),
@@ -141,6 +156,8 @@ pub fn bind_keys(cx: &mut App) {
         bind("cmd-p", GoToFile, None),
         bind("cmd-shift-f", SearchInFiles, None),
         bind("cmd-j", FocusTerminal, None),
+        bind("cmd-alt-b", ToggleRightPanel, None),
+        bind("cmd-shift-b", ToggleDetails, None),
         bind("cmd-\\", SplitRight, None),
         bind("cmd-shift-\\", SplitDown, None),
         bind("cmd-shift-enter", ToggleZoomPane, None),
@@ -213,6 +230,14 @@ impl TabKind {
     }
 }
 
+/// Where a thread's messages are, for the agents panel's Search.
+pub enum ThreadSource {
+    /// A chat holds them.
+    Chat(Entity<ChatView>),
+    /// A terminal's agent saves them: in `known`, else in `session`'s file.
+    Saved { agent: AgentId, known: Option<PathBuf>, config: Option<PathBuf>, root: PathBuf, session: Option<String> },
+}
+
 struct TermTab {
     view: Entity<TerminalView>,
     /// Title set with Rename…, shown instead of the terminal's own.
@@ -239,7 +264,7 @@ struct TermTab {
     /// How full its Claude conversation's context window is, from its
     /// status line.
     context: Option<crate::agents::ContextUse>,
-    /// How it keeps that window in bounds (set from the usage bar's ring).
+    /// How it keeps that window in bounds (set from its context ring).
     guard: crate::agents::ContextGuard,
     /// The handoff it can go on from.
     handoff: crate::agents::Handoff,
@@ -248,16 +273,71 @@ struct TermTab {
     recent: tern_chat::Recent,
     /// That read, a moment after the last hook (a newer hook replaces it).
     recent_read: Option<Task<()>>,
+    /// Where its conversation is saved, as its hooks tell.
+    transcript: Option<PathBuf>,
     /// A task another agent gave it (`tern --task`) and its answer.
     task: crate::agent_tasks::Track,
+    /// Where its agent works.
+    works: WorksIn,
     /// Runs `claude auth login` for its account (see `sign_in_account`):
     /// its usage is read again when it ends.
     signs_in: bool,
     _subs: Vec<Subscription>,
 }
 
+/// Where the agent of a tab (a terminal or a chat) works.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct WorksIn {
+    /// The worktree below the tab's folder, when not the folder itself
+    /// ([`Workspace::track_worktree`]).
+    worktree: Option<PathBuf>,
+    /// That is what its agent said (it made that worktree, or `tern
+    /// --worktree use`), not read from its hooks: they leave it be.
+    said: bool,
+    /// The working folder its hooks last named.
+    cwd: Option<PathBuf>,
+}
+
+impl WorksIn {
+    /// As the session keeps it.
+    fn saved(&self) -> Option<(PathBuf, bool)> {
+        self.worktree.clone().map(|w| (w, self.said))
+    }
+}
+
+/// How the agents sidebar names worktree `w` below folder `root`: its
+/// name, and the repository's when it is a worktree of a repository below
+/// the folder (telling apart worktrees named alike).
+pub(crate) fn worktree_tag(root: &Path, w: &Path) -> String {
+    let name = w.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let repo = w.parent().and_then(Path::parent).filter(|r| *r != root).and_then(Path::file_name);
+    match repo {
+        Some(repo) => format!("{name} · {}", repo.to_string_lossy()),
+        None => name,
+    }
+}
+
+/// What the Changes panel shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChangesPick {
+    /// The folder's changes.
+    Folder,
+    /// This worktree's changes.
+    Worktree(PathBuf),
+}
+
+/// The Changes panel of a worktree below a workspace's folder, with a
+/// watcher of its own: the folder's skips its `.worktrees`.
+struct WorktreeChanges {
+    root: PathBuf,
+    view: Entity<ChangesView>,
+    _watcher: Option<tern_fs::FsWatcher>,
+    _pump: Task<()>,
+    _sub: Subscription,
+}
+
 /// A tab in the center tab bar: a terminal, a file opened from the
-/// explorer, a file diff opened from the Changes or Git Log preview, a
+/// explorer, a file diff opened from Changes or the Git Log's preview, a
 /// scratch file, or the Git Log.
 enum CenterTab {
     Term(Box<TermTab>),
@@ -278,7 +358,17 @@ enum CenterTab {
     Chat {
         view: Entity<ChatView>,
         muted: bool,
+        works: WorksIn,
         _sub: Subscription,
+    },
+    Browser {
+        view: Entity<crate::browser::BrowserView>,
+        _sub: Subscription,
+    },
+    /// Side panel `part`, moved here from the right panel.
+    Panel {
+        part: &'static str,
+        view: Entity<PanelTab>,
     },
 }
 
@@ -292,12 +382,42 @@ impl CenterTab {
         }
     }
 
+    /// Where its agent works, for a tab that can hold one.
+    fn works(&self) -> Option<&WorksIn> {
+        match self {
+            CenterTab::Term(t) => Some(&t.works),
+            CenterTab::Chat { works, .. } => Some(works),
+            _ => None,
+        }
+    }
+
+    fn works_mut(&mut self) -> Option<&mut WorksIn> {
+        match self {
+            CenterTab::Term(t) => Some(&mut t.works),
+            CenterTab::Chat { works, .. } => Some(works),
+            _ => None,
+        }
+    }
+
+    /// Its agent's session in the daemon: a terminal's, or a chat.
+    fn mux_id(&self, cx: &App) -> Option<u64> {
+        match self {
+            CenterTab::Term(t) => t.view.read(cx).mux_id(),
+            CenterTab::Chat { view, .. } => view.read(cx).chat_id(),
+            _ => None,
+        }
+    }
+
     fn term(&self) -> Option<&TermTab> {
         match self {
             CenterTab::Term(t) => Some(t),
-            CenterTab::File { .. } | CenterTab::Diff(_) | CenterTab::Scratch { .. } | CenterTab::Log { .. } | CenterTab::Chat { .. } => {
-                None
-            },
+            CenterTab::File { .. }
+            | CenterTab::Diff(_)
+            | CenterTab::Scratch { .. }
+            | CenterTab::Log { .. }
+            | CenterTab::Chat { .. }
+            | CenterTab::Browser { .. }
+            | CenterTab::Panel { .. } => None,
         }
     }
 
@@ -316,6 +436,8 @@ impl CenterTab {
             CenterTab::Scratch { view: s, .. } => s.focus_handle(cx),
             CenterTab::Log { view, .. } => view.focus_handle(cx),
             CenterTab::Chat { view, .. } => view.focus_handle(cx),
+            CenterTab::Browser { view, .. } => view.focus_handle(cx),
+            CenterTab::Panel { view, .. } => view.focus_handle(cx),
         }
     }
 
@@ -327,13 +449,17 @@ impl CenterTab {
             CenterTab::Scratch { view, .. } => view.entity_id(),
             CenterTab::Log { view, .. } => view.entity_id(),
             CenterTab::Chat { view, .. } => view.entity_id(),
+            CenterTab::Browser { view, .. } => view.entity_id(),
+            CenterTab::Panel { view, .. } => view.entity_id(),
         }
     }
 
     /// The file a file, diff or scratch tab shows.
     fn file_path(&self, cx: &App) -> Option<PathBuf> {
         match self {
-            CenterTab::Term(_) | CenterTab::Log { .. } | CenterTab::Chat { .. } => None,
+            CenterTab::Term(_) | CenterTab::Log { .. } | CenterTab::Chat { .. } | CenterTab::Browser { .. } | CenterTab::Panel { .. } => {
+                None
+            },
             CenterTab::File { view, .. } => view.read(cx).path().map(Path::to_owned),
             CenterTab::Diff(d) => Some(d.read(cx).path().to_owned()),
             CenterTab::Scratch { view, .. } => Some(view.read(cx).path().to_owned()),
@@ -343,7 +469,7 @@ impl CenterTab {
 
 /// The payload of a center tab drag.
 #[derive(Clone)]
-struct DraggedTab {
+pub struct DraggedTab {
     tab: EntityId,
     name: SharedString,
 }
@@ -382,8 +508,107 @@ const GROUP_COLORS: [(&str, &str, u32); 9] = [
     ("orange", "Orange", 0xf28b30),
 ];
 
+/// Claude's options in a menu, and which are on.
+fn claude_flags() -> Vec<template::Scope> {
+    let args = window_state::claude_args();
+    let entry = |(label, flag): &(&'static str, &'static str)| {
+        template::Scope::default().var("label", *label).var("flag", *flag).var("on", window_state::has_flag(&args, flag))
+    };
+    CLAUDE_FLAGS.iter().map(entry).collect()
+}
+
 fn group_color(ix: usize) -> Hsla {
     rgb(GROUP_COLORS[ix % GROUP_COLORS.len()].2).into()
+}
+
+/// A project's mark, as T3 Code makes it (`projectMonogram.ts`): the first
+/// word's first character, then the first digit after it, else the last
+/// word's first letter, else the word's last letter ("t3code" T3, "my app"
+/// MA, "tern" TN).
+pub(crate) fn monogram(name: &str) -> String {
+    let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let Some(first) = words.first() else { return "PR".to_owned() };
+    let mut chars = first.chars();
+    let lead = chars.next().unwrap_or('P');
+    let rest: Vec<char> = chars.collect();
+    let second = rest
+        .iter()
+        .find(|c| c.is_ascii_digit())
+        .copied()
+        .or_else(|| (words.len() > 1).then(|| words[words.len() - 1].chars().next()).flatten())
+        .or_else(|| rest.last().copied());
+    lead.to_uppercase().chain(second.into_iter().flat_map(char::to_uppercase)).collect()
+}
+
+/// A project's color: one of 18 Tailwind hues, the 400 shade on dark, 600 on
+/// light. The one T3 Code gives its name (`projectIdentity.ts`), unless
+/// another project shown has it or one that looks like it ([`free_hue`]).
+pub(crate) fn project_color(name: &str, dark: bool) -> Hsla {
+    const DARK: [u32; 18] = [
+        0x9ca3af, 0xf87171, 0xfb923c, 0xfbbf24, 0xfacc15, 0xa3e635, 0x4ade80, 0x34d399, 0x2dd4bf, 0x22d3ee, 0x38bdf8, 0x60a5fa, 0x818cf8,
+        0xa78bfa, 0xc084fc, 0xe879f9, 0xf472b6, 0xfb7185,
+    ];
+    const LIGHT: [u32; 18] = [
+        0x4b5563, 0xdc2626, 0xea580c, 0xd97706, 0xca8a04, 0x65a30d, 0x16a34a, 0x059669, 0x0d9488, 0x0891b2, 0x0284c7, 0x2563eb, 0x4f46e5,
+        0x7c3aed, 0x9333ea, 0xc026d3, 0xdb2777, 0xe11d48,
+    ];
+    // Kept while Tern runs: a project's color doesn't change under the user.
+    static TAKEN: std::sync::Mutex<Vec<(String, usize)>> = std::sync::Mutex::new(vec![]);
+    let name = name.to_lowercase();
+    let mut taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
+    let ix = match taken.iter().find(|(n, _)| *n == name) {
+        Some((_, ix)) => *ix,
+        None => {
+            let wants = name.chars().fold(0usize, |i, c| (i * 31 + c as usize) % HUES);
+            let ix = free_hue(wants, &taken.iter().map(|(_, ix)| *ix).collect::<Vec<_>>());
+            taken.push((name, ix));
+            ix
+        },
+    };
+    rgb(if dark { DARK[ix] } else { LIGHT[ix] }).into()
+}
+
+/// How many hues projects take: a gray, then the rest around the color wheel.
+const HUES: usize = 18;
+
+/// The hue for a project that would have hue `wants` beside those `taken`:
+/// that one when none of them is it or next to it on the wheel (amber and
+/// yellow read as one), else the one furthest from them all, the nearest to
+/// `wants` of those.
+fn free_hue(wants: usize, taken: &[usize]) -> usize {
+    let apart = |a: usize, b: usize| match (a, b) {
+        _ if a == b => 0,
+        // Gray looks like no other.
+        (0, _) | (_, 0) => HUES,
+        _ => a.abs_diff(b).min(HUES - 1 - a.abs_diff(b)),
+    };
+    let room = |h: usize| taken.iter().map(|t| apart(h, *t)).min().unwrap_or(HUES);
+    if room(wants) >= 2 {
+        return wants;
+    }
+    // Gray last: it reads as no color.
+    (1..HUES)
+        .chain([0])
+        .max_by_key(|&h| (if h == 0 { room(h).min(1) } else { room(h) }, std::cmp::Reverse(apart(h, wants))))
+        .unwrap_or(wants)
+}
+
+/// This machine's name, as the agents' cards show it ("VNCPHAMT6L").
+pub(crate) fn machine_name() -> &'static str {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        #[cfg(unix)]
+        let name = {
+            let mut buf = [0u8; 256];
+            // SAFETY: buf is writable for its length; gethostname writes a NUL-ended name into it.
+            let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(0);
+            if ok { String::from_utf8_lossy(&buf[..end]).into_owned() } else { String::new() }
+        };
+        #[cfg(not(unix))]
+        let name = std::env::var("COMPUTERNAME").unwrap_or_default();
+        name.trim_end_matches(".local").to_owned()
+    })
 }
 
 /// A named, colored run of center tabs that can collapse to its chip, like
@@ -453,6 +678,26 @@ pub struct Services {
 
 pub struct Workspace {
     root: PathBuf,
+    /// The agent tabs pinned atop the agents panel's threads view.
+    pinned: HashSet<EntityId>,
+    /// The agent tabs settled: listed under the threads view's Settled.
+    settled: HashSet<EntityId>,
+    /// The agent tabs snoozed, and until when. One whose time came stays here,
+    /// as "Woke", until it is seen.
+    snoozed: HashMap<EntityId, u64>,
+    /// When each agent tab was last at work (Unix seconds): idle long
+    /// enough, it settles by itself.
+    last_active: HashMap<EntityId, u64>,
+    /// The threads' places in the threads view, higher first (see
+    /// `thread_order`). A draft has none until it begins.
+    ranks: HashMap<EntityId, u64>,
+    /// The details card (⌘⇧B).
+    details: Entity<DetailsCard>,
+    _details_sub: Subscription,
+    /// It shows beside a chat: kept, as the panels are.
+    details_beside: bool,
+    /// It lies over what this tab shows, until a press outside.
+    details_over: Option<Option<EntityId>>,
     /// The floating workspace (see `crate::floating`): no folder of its own,
     /// so nothing reads, watches or indexes `root`, and only its center shows.
     floating: bool,
@@ -468,6 +713,8 @@ pub struct Workspace {
     /// When the folder is a repository's main checkout, or a root: the
     /// worktrees Tern made of it (in its `.worktrees`), open or not.
     tern_worktrees: Vec<KnownWorktree>,
+    /// Whether the folder is in a git repository (read with `repos_below`).
+    in_repo: bool,
     /// Definitions in the workspace's files, for go to definition in file tabs.
     symbols: Arc<crate::symbols::Index>,
     /// The language servers of file tabs.
@@ -480,6 +727,17 @@ pub struct Workspace {
     services: Services,
     tree: Entity<FileTreeView>,
     changes: Entity<ChangesView>,
+    /// The changes of the worktrees below the folder its agents work in
+    /// ([`TermTab::works_in`]), shown instead of `changes` while such an
+    /// agent's tab is the active one.
+    wt_changes: Vec<WorktreeChanges>,
+    /// The worktrees below the folder (read off the window): each a card
+    /// of the agents panel.
+    below: Vec<tern_fs::root_worktree::Below>,
+    _below_read: Option<Task<()>>,
+    /// What the Changes panel shows, as picked while the tab it holds for
+    /// was the active one (other tabs show what their agent works in).
+    changes_pick: Option<(Option<EntityId>, ChangesPick)>,
     scratches: Entity<ScratchesView>,
     shells: Entity<ShellsView>,
     services_view: Entity<ServicesView>,
@@ -494,16 +752,12 @@ pub struct Workspace {
     groups: Vec<TabGroup>,
     /// The group each grouped tab is in, by the tab's entity.
     tab_group: HashMap<EntityId, u64>,
-    /// The file tab in preview mode, like VS Code's: a single click in the
+    /// The file or diff tab in preview mode, like VS Code's: a single click in the
     /// explorer shows its file here instead of opening another tab. It is
     /// kept (pinned) once double-clicked or edited.
     preview_tab: Option<EntityId>,
     next_group: u64,
     _rename: Option<Subscription>,
-    /// The diff shown in the Changes preview popup, while it is open.
-    preview: Option<WeakEntity<DiffPane>>,
-    /// The Review Changes dialog, while it is open.
-    review: Option<WeakEntity<ChangesReview>>,
     show_explorer: bool,
     show_changes: bool,
     show_scratches: bool,
@@ -514,7 +768,16 @@ pub struct Workspace {
     show_services: bool,
     show_system: bool,
     show_usage: bool,
+    /// The Workspace Status widget shows (never in the floating workspace).
+    show_workspace_status: bool,
+    status_widget: Entity<crate::status_widget::WorkspaceStatusView>,
     show_agents: bool,
+    /// The right side's panels Toggle Right Panel hid, to show again.
+    right_hidden: Vec<String>,
+    /// The right panel (the dock that is a row of tabs) shows.
+    right_open: bool,
+    /// That dock's name, when the templates have one.
+    tabs_dock: Option<String>,
     /// How the center is split into panes, like VS Code's editor groups.
     layout: Layout,
     /// The pane each tab is in.
@@ -548,17 +811,19 @@ pub struct Workspace {
     /// Where the floating parts sit, as last drawn.
     float_area: Option<Bounds<Pixels>>,
     /// The agents panel of the window showing this workspace (see `main_window`).
-    agents: Option<AnyView>,
+    agents: Option<Entity<AgentsView>>,
     /// The windows of the parts in windows of their own, by part (None
     /// while one opens).
     part_windows: HashMap<String, Option<AnyWindowHandle>>,
     /// Takes the keys while no tab has them, so they still reach the
     /// workspace's actions.
     focus: FocusHandle,
+    /// The right panel's list of panels to open.
+    launcher: FocusHandle,
     _subs: Vec<Subscription>,
 }
 
-/// A terminal tab, as the agent monitor lists it.
+/// A terminal tab: its title, its agent and its view.
 pub struct TermTabInfo {
     pub id: EntityId,
     pub title: String,
@@ -570,6 +835,8 @@ pub enum WorkspaceEvent {
     /// Tabs opened, closed, switched or renamed, or a side panel shown or
     /// hidden: the session should be saved.
     TabsChanged,
+    /// A chat not yet begun asks to begin elsewhere.
+    Draft { chat: Entity<ChatView>, ask: DraftAsk },
 }
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}
@@ -609,21 +876,6 @@ fn on_ws(
     let ws = ws.clone();
     Some(Rc::new(move |_, window, cx| {
         let _ = ws.update(cx, |this, cx| f(this, window, cx));
-    }))
-}
-
-/// `on_ws`, then bring `ws` forward in its window.
-fn on_ws_shown(
-    ws: &WeakEntity<Workspace>,
-    f: impl Fn(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
-) -> Option<template::MenuHandler> {
-    let ws = ws.clone();
-    Some(Rc::new(move |_, window, cx| {
-        let Some(this) = ws.upgrade() else { return };
-        this.update(cx, |this, cx| f(this, window, cx));
-        // Deferred: the window is still being updated.
-        let handle = window.window_handle();
-        cx.defer(move |cx| crate::main_window::reveal(handle, &this, cx));
     }))
 }
 
@@ -678,11 +930,21 @@ fn tab_agent(detected: Option<AgentId>, kind: &TabKind) -> AgentId {
     detected.or_else(|| kind.agent().cloned()).unwrap_or_else(|| AgentId::new(tern_agent::CLAUDE))
 }
 
-/// The agents a chat can be opened with.
-fn chat_agents() -> Vec<AgentId> {
-    let registry = tern_agent::registry();
-    let chats = registry.all().filter(|d| registry.has(d.id.as_str(), Capability::Chat) && tern_chat::chat_driver(d.id.as_str()).is_some());
-    chats.map(|d| d.id.clone()).collect()
+/// Now, in Unix seconds.
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// A thread last at work `at` is idle for `days` days by `now` (0: never).
+fn idle_past(at: u64, now: u64, days: u32) -> bool {
+    days > 0 && now.saturating_sub(at) >= u64::from(days) * 24 * 60 * 60
+}
+
+/// The agent New Tab (⌘T) opens, and whether as a chat; None for a shell.
+pub fn default_agent(cx: &App) -> Option<(AgentId, bool)> {
+    let kind = TabKind::default_tab(cx);
+    let chat = chats(&kind) && cx.try_global::<crate::settings::AgentsConfig>().is_some_and(|c| c.open_as_chat);
+    Some((kind.agent()?.clone(), chat))
 }
 
 /// A tab of `kind` can show its conversation as a chat: its agent has one
@@ -759,7 +1021,8 @@ impl Workspace {
         let project = project_features(floating);
         let (panels, panels_rev) = cx.try_global::<Panels>().map(|p| (p.saved.clone(), p.rev)).unwrap_or_default();
         let shown = |name: &str| !panels.hidden.iter().any(|h| h == name);
-        let tree = cx.new(|cx| if project { FileTreeView::new(root.clone(), cx) } else { FileTreeView::inert(root.clone(), cx) });
+        let tree =
+            cx.new(|cx| if project { FileTreeView::new(root.clone(), window, cx) } else { FileTreeView::inert(root.clone(), window, cx) });
         let changes =
             cx.new(|cx| if project { ChangesView::new(root.clone(), window, cx) } else { ChangesView::inert(root.clone(), window, cx) });
         let scratches = cx.new(ScratchesView::new);
@@ -768,7 +1031,7 @@ impl Workspace {
             if project { ServicesView::new(root.clone(), services.mux.clone(), cx) } else { ServicesView::inert(services.mux.clone(), cx) }
         });
         let usage = cx.new(UsageView::new);
-        let system = cx.new(SystemView::new);
+        let system = cx.new(|cx| SystemView::new(false, cx));
 
         let tree_sub = cx.subscribe_in(&tree, window, |this, _, ev: &FileTreeEvent, window, cx| match ev {
             FileTreeEvent::OpenFile { path, pin } => {
@@ -787,6 +1050,8 @@ impl Workspace {
                         this.read_worktree();
                     } else {
                         this.tern_worktrees = tern_worktrees_of(&this.root);
+                        // The agents panel's worktree cards follow.
+                        this.read_below(cx);
                     }
                     cx.notify();
                 }
@@ -794,66 +1059,49 @@ impl Workspace {
                 this.files_changed(batch, window, cx);
             },
             FileTreeEvent::Hide => {
-                this.show_explorer = false;
-                this.panels_changed(cx);
+                this.hide_part("explorer", cx);
             },
         });
-        let changes_sub = cx.subscribe_in(&changes, window, |this, _, ev: &ChangesEvent, window, cx| match ev {
-            ChangesEvent::PreviewDiff(p, status) => {
-                this.tree.update(cx, |t, cx| t.reveal(p, cx));
-                this.preview_diff(p.clone(), *status, window, cx);
-            },
-            ChangesEvent::Updated(map) => {
-                let map = map.clone();
-                this.tree.update(cx, |t, cx| t.set_git(map, cx));
-            },
-            ChangesEvent::Hide => {
-                this.show_changes = false;
-                this.panels_changed(cx);
-            },
-            ChangesEvent::OpenLog => this.open_git_log(window, cx),
-            ChangesEvent::Review => this.review_changes(window, cx),
-        });
+        let changes_sub = cx.subscribe_in(&changes, window, |this, _, ev: &ChangesEvent, window, cx| this.on_changes(ev, true, window, cx));
         let scratches_sub = cx.subscribe_in(&scratches, window, |this, _, ev: &ScratchesEvent, window, cx| match ev {
             ScratchesEvent::Open(p) => this.open_scratch(p.clone(), window, cx),
             ScratchesEvent::New(ext) => this.new_scratch(ext, window, cx),
             ScratchesEvent::Delete(p) => this.confirm_delete_scratch(p.clone(), window, cx),
             ScratchesEvent::Hide => {
-                this.show_scratches = false;
-                this.panels_changed(cx);
+                this.hide_part("scratches", cx);
             },
         });
         let shells_sub = cx.subscribe_in(&shells, window, |this, _, ev: &ShellsEvent, window, cx| match ev {
             ShellsEvent::Open(row) => this.open_shell(row, window, cx),
             ShellsEvent::Hide => {
-                this.show_shells = false;
-                this.panels_changed(cx);
+                this.hide_part("shells", cx);
             },
         });
         let services_sub = cx.subscribe_in(&services_view, window, |this, _, ev: &ServicesEvent, window, cx| match ev {
             ServicesEvent::Open(row) => this.open_service(row, window, cx),
             ServicesEvent::Started if !this.show_services => {
+                // Its tab; the right panel opens for it only when it held nothing.
+                this.right_open |= this.right_tabs().0.is_empty();
                 this.show_services = true;
                 this.panels_changed(cx);
             },
             ServicesEvent::Started => {},
             ServicesEvent::Hide => {
-                this.show_services = false;
-                this.panels_changed(cx);
+                this.hide_part("services", cx);
             },
         });
-        let usage_sub = cx.subscribe_in(&usage, window, |this, _, ev: &UsageEvent, window, cx| match ev {
-            UsageEvent::UseHere(id) => this.switch_account(id, window, cx),
-            UsageEvent::NewTab(id) => this.new_claude_tab_as(id, window, cx),
-            UsageEvent::SignIn(id) => this.sign_in_account(id, window, cx),
-            UsageEvent::Add => this.add_account(window, cx),
-            UsageEvent::Rename(id) => this.rename_account(id.clone(), window, cx),
-            UsageEvent::Remove(id) => this.confirm_remove_account(id.clone(), window, cx),
-            UsageEvent::TurnOff(id) => this.turn_off_account(id.clone(), window, cx),
-            UsageEvent::Guard(guard) => this.set_guard(*guard, cx),
-            UsageEvent::HandOff => this.hand_off(cx),
-            UsageEvent::ResumeHandoff => this.resume_handoff(cx),
+        let details = cx.new(|cx| DetailsCard::new(services_view.clone(), window, cx));
+        let _details_sub =
+            cx.subscribe_in(&details, window, |this, _, act: &details_card::Act, window, cx| this.on_details(act, window, cx));
+        let status_widget = cx.new(|cx| crate::status_widget::WorkspaceStatusView::new(changes.clone(), services_view.clone(), cx));
+        let status_sub = cx.subscribe_in(&status_widget, window, |this, _, ev: &crate::status_widget::StatusEvent, window, cx| {
+            let part = match ev {
+                crate::status_widget::StatusEvent::OpenChanges => "changes",
+                crate::status_widget::StatusEvent::OpenServices => "services",
+            };
+            this.reveal_part(part, window, cx);
         });
+        let usage_sub = cx.subscribe_in(&usage, window, |this, _, ev: &UsageEvent, window, cx| this.on_usage(ev, window, cx));
 
         let (lsp_tx, lsp_rx) = flume::unbounded();
         let servers =
@@ -868,11 +1116,21 @@ impl Workspace {
             }
         });
         let mut this = Self {
+            pinned: HashSet::new(),
+            settled: HashSet::new(),
+            snoozed: HashMap::new(),
+            last_active: HashMap::new(),
+            ranks: HashMap::new(),
+            details,
+            _details_sub,
+            details_beside: shown("details") && project,
+            details_over: None,
             floating,
             worktree: None,
             worktree_repos: vec![],
             repos_below: vec![],
             tern_worktrees: if project { tern_worktrees_of(&root) } else { vec![] },
+            in_repo: false,
             symbols: if project { crate::symbols::Index::new(root.clone()) } else { crate::symbols::Index::inert(root.clone()) },
             lsp,
             lsp_failed: HashSet::new(),
@@ -882,6 +1140,10 @@ impl Workspace {
             services,
             tree,
             changes,
+            wt_changes: vec![],
+            below: vec![],
+            _below_read: None,
+            changes_pick: None,
             scratches,
             shells,
             services_view,
@@ -896,8 +1158,6 @@ impl Workspace {
             preview_tab: None,
             next_group: 0,
             _rename: None,
-            preview: None,
-            review: None,
             show_explorer: shown("explorer"),
             show_changes: shown("changes"),
             show_scratches: shown("scratches"),
@@ -906,7 +1166,15 @@ impl Workspace {
             show_services: shown("services"),
             show_system: shown("system"),
             show_usage: shown("usage"),
+            show_workspace_status: shown("workspace_status") && !floating,
+            status_widget,
             show_agents: shown("agents"),
+            right_hidden: vec![],
+            // Not over nothing: the panels to open show only when asked for.
+            right_open: project
+                && shown("right_panel")
+                && ["explorer", "changes", "scratches", "shells", "services"].iter().any(|p| shown(p)),
+            tabs_dock: None,
             layout: Layout::Pane(0),
             tab_pane: HashMap::new(),
             pane_active: HashMap::new(),
@@ -926,6 +1194,7 @@ impl Workspace {
             agents: None,
             part_windows: HashMap::new(),
             focus: cx.focus_handle(),
+            launcher: cx.focus_handle(),
             _subs: vec![
                 tree_sub,
                 changes_sub,
@@ -933,6 +1202,7 @@ impl Workspace {
                 shells_sub,
                 services_sub,
                 usage_sub,
+                status_sub,
                 cx.observe_global::<Panels>(Self::follow_panels),
                 cx.observe_global::<settings::LspConfig>(|this, cx| {
                     if project_features(this.floating) {
@@ -955,7 +1225,7 @@ impl Workspace {
         for (i, tab) in saved.tabs.into_iter().enumerate() {
             let before = this.tabs.len();
             match tab {
-                SavedTab::Agent { agent, name, session, mux, account, guard, handoff } => {
+                SavedTab::Agent { agent, name, session, mux, account, guard, handoff, works_in } => {
                     let account = account.unwrap_or_else(|| accounts::DEFAULT.into());
                     // An agent no longer known runs as a shell.
                     let kind = if tern_agent::registry().get(agent.as_str()).is_some() { TabKind::Agent(agent) } else { TabKind::Shell };
@@ -964,9 +1234,10 @@ impl Workspace {
                         t.guard = crate::agents::ContextGuard::from_saved(guard, crate::agents::ContextGuard::new_tab(cx));
                         t.handoff = handoff.map_or_else(Default::default, crate::agents::Handoff::Written);
                     }
+                    this.restore_works_in(before, works_in, window, cx);
                 },
                 SavedTab::Shell { name, mux } => this.add_term(TabKind::Shell, name, None, mux, accounts::DEFAULT, window, cx),
-                SavedTab::Chat { agent, session, account, mux, guard, handoff } => {
+                SavedTab::Chat { agent, session, account, mux, guard, handoff, works_in } => {
                     let account = account.unwrap_or_else(|| accounts::DEFAULT.into());
                     this.add_chat(&agent, &account, Some(session), mux, window, cx);
                     if let Some(CenterTab::Chat { view, .. }) = this.tabs.get(before) {
@@ -975,6 +1246,7 @@ impl Workspace {
                             v.set_guard(crate::agents::ContextGuard::from_saved(guard, new));
                             v.set_handoff(handoff.map_or_else(Default::default, crate::agents::Handoff::Written));
                         });
+                        this.restore_works_in(before, works_in, window, cx);
                     }
                 },
                 SavedTab::File(p) if p.is_file() => this.open_file(p, true, window, cx),
@@ -984,11 +1256,33 @@ impl Workspace {
                     this.open_diff_tab(cx.new(|cx| DiffPane::in_commit(commit, cx)), window, cx)
                 },
                 SavedTab::GitLog => this.open_git_log(window, cx),
+                SavedTab::Panel(part) => this.open_panel_tab(&part, window, cx),
+                // Only a web address: the file was edited by hand.
+                SavedTab::Browser(url) if crate::browser::is_web(&url) => this.add_browser(url, window, cx),
+                SavedTab::Browser(_) => {},
                 SavedTab::Scratch(p) if p.is_file() => this.open_scratch(p, window, cx),
                 SavedTab::File(_) | SavedTab::Scratch(_) => {},
             }
             if this.tabs.len() > before {
                 made.push((i, this.tabs[before].entity_id()));
+                if saved.pinned.contains(&i) {
+                    this.pinned.insert(this.tabs[before].entity_id());
+                }
+                if saved.settled.contains(&i) {
+                    this.settled.insert(this.tabs[before].entity_id());
+                }
+                if let Some((_, until)) = saved.snoozed.iter().find(|(k, _)| *k == i) {
+                    this.snoozed.insert(this.tabs[before].entity_id(), *until);
+                }
+                if let Some((_, at)) = saved.last_active.iter().find(|(k, _)| *k == i) {
+                    this.last_active.insert(this.tabs[before].entity_id(), *at);
+                }
+                let rank = saved.ranks.iter().find(|(k, _)| *k == i).map(|(_, r)| *r);
+                // An older session has none: its last tab is its newest.
+                let older = saved.ranks.is_empty() && this.agent_tab(before, cx);
+                if let Some(rank) = rank.or_else(|| older.then(|| crate::thread_order::restored_rank(i))) {
+                    this.ranks.insert(this.tabs[before].entity_id(), rank);
+                }
                 if saved.muted.contains(&i) {
                     match &mut this.tabs[before] {
                         CenterTab::Term(t) => t.muted = true,
@@ -1007,7 +1301,9 @@ impl Workspace {
             this.read_worktree();
             if this.worktree.is_none() {
                 this.repos_below = repos_below(&this.root);
+                this.in_repo = tern_fs::git::repo_for(&this.root).is_some();
             }
+            this.read_below(cx);
         }
         this.regroup();
         this.restore_panes(&panes, &tab_panes, &pane_active, &made);
@@ -1056,6 +1352,7 @@ impl Workspace {
                                 crate::agents::Handoff::Written(path) => Some(path.clone()),
                                 _ => None,
                             },
+                            works_in: t.works.saved(),
                         },
                         TabKind::Shell => SavedTab::Shell { name, mux },
                     }
@@ -1069,7 +1366,9 @@ impl Workspace {
                 },
                 CenterTab::Scratch { view, .. } => SavedTab::Scratch(view.read(cx).path().to_owned()),
                 CenterTab::Log { .. } => SavedTab::GitLog,
-                CenterTab::Chat { view, .. } => {
+                CenterTab::Panel { part, .. } => SavedTab::Panel((*part).to_owned()),
+                CenterTab::Browser { view, .. } => SavedTab::Browser(view.read(cx).url().to_owned()),
+                CenterTab::Chat { view, works, .. } => {
                     let v = view.read(cx);
                     SavedTab::Chat {
                         agent: v.agent(),
@@ -1081,6 +1380,7 @@ impl Workspace {
                             crate::agents::Handoff::Written(path) => Some(path.clone()),
                             _ => None,
                         },
+                        works_in: works.saved(),
                     }
                 },
             })
@@ -1102,7 +1402,27 @@ impl Workspace {
             Default::default()
         };
         let muted = (0..self.tabs.len()).filter(|&i| self.tabs[i].muted()).collect();
-        SavedWorkspace { folder: self.root.clone(), tabs, tab_groups, groups, active: self.active, panes, tab_panes, pane_active, muted }
+        let pinned = (0..self.tabs.len()).filter(|&i| self.pinned.contains(&self.tabs[i].entity_id())).collect();
+        let settled = (0..self.tabs.len()).filter(|&i| self.settled.contains(&self.tabs[i].entity_id())).collect();
+        let snoozed = (0..self.tabs.len()).filter_map(|i| Some((i, *self.snoozed.get(&self.tabs[i].entity_id())?))).collect();
+        let last_active = (0..self.tabs.len()).filter_map(|i| Some((i, *self.last_active.get(&self.tabs[i].entity_id())?))).collect();
+        let ranks = (0..self.tabs.len()).filter_map(|i| Some((i, *self.ranks.get(&self.tabs[i].entity_id())?))).collect();
+        SavedWorkspace {
+            folder: self.root.clone(),
+            tabs,
+            tab_groups,
+            groups,
+            active: self.active,
+            panes,
+            tab_panes,
+            pane_active,
+            muted,
+            pinned,
+            settled,
+            snoozed,
+            last_active,
+            ranks,
+        }
     }
 
     /// The side panels as this workspace has them.
@@ -1115,7 +1435,10 @@ impl Workspace {
             ("services", self.show_services),
             ("system", self.show_system),
             ("usage", self.show_usage),
+            ("workspace_status", self.show_workspace_status),
             ("agents", self.show_agents),
+            ("right_panel", self.right_open),
+            ("details", self.details_beside),
         ]
         .into_iter()
         .filter(|(_, shown)| !shown)
@@ -1132,6 +1455,8 @@ impl Workspace {
         }
         self.panels_rev = p.rev;
         let shown = |name: &str| !p.saved.hidden.iter().any(|h| h == name);
+        self.right_open = project_features(self.floating) && shown("right_panel");
+        self.details_beside = project_features(self.floating) && shown("details");
         (
             self.show_explorer,
             self.show_changes,
@@ -1151,6 +1476,7 @@ impl Workspace {
             shown("usage"),
             shown("agents"),
         );
+        self.show_workspace_status = shown("workspace_status") && !self.floating;
         self.arrangements = Kept::new(p.saved.arrangements.iter().map(|(k, e)| (k.as_str(), e.as_str())));
         // Fit again: the docks' splits start over from the new arrangement.
         self.arranged_for = None;
@@ -1175,7 +1501,6 @@ impl Workspace {
     /// keeping what they showed (unsaved file edits included).
     pub fn rehost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self._rename = None;
-        self.preview = None;
         for tab in &mut self.tabs {
             let old = tab.entity_id();
             if let CenterTab::File { view, _subs } = tab {
@@ -1187,6 +1512,13 @@ impl Workspace {
                     v
                 });
                 *_subs = Self::subscribe_viewer(view, window, cx);
+            }
+            // A page is a native view of the window it was made in: it
+            // moves into this one, with the tab's new view.
+            if let CenterTab::Browser { view, _sub } = tab {
+                let old_view = view.clone();
+                *view = cx.new(|cx| crate::browser::BrowserView::moved(&old_view, window, cx));
+                *_sub = cx.subscribe_in(view, window, Self::on_browser_event);
             }
             if let CenterTab::Scratch { view, _sub } = tab {
                 view.update(cx, |s, cx| s.flush(cx));
@@ -1270,7 +1602,9 @@ impl Workspace {
     /// How to start a terminal of `kind` running as Claude account
     /// `account`: a Claude tab, or a shell one that runs `claude` as it.
     /// One removed since runs as the default account.
-    fn spawn_config(&self, kind: &TabKind, resume: Option<&str>, account: &str, cx: &mut App) -> (SpawnConfig, SharedString) {
+    /// `args` goes after the user's own arguments (shell syntax).
+    fn spawn_config(&self, kind: &TabKind, resume: Option<&str>, account: &str, args: &str, cx: &mut App) -> (SpawnConfig, SharedString) {
+        let with = |user: String| [user.as_str(), args].iter().filter(|a| !a.is_empty()).copied().collect::<Vec<_>>().join(" ");
         let shell = crate::platform::shell();
         let (account, mut env) = claude_env(account, cx);
         env.insert("TERM_PROGRAM_VERSION".into(), env!("CARGO_PKG_VERSION").to_owned());
@@ -1290,10 +1624,10 @@ impl Workspace {
                 let registry = tern_agent::registry();
                 let line = match registry.get(agent.as_str()) {
                     Some(d) if kind.has(Capability::Launch) => {
-                        let start = crate::agents::start_line(d, &crate::agents::user_args(agent, cx));
+                        let start = crate::agents::start_line(d, &with(crate::agents::user_args(agent, cx)));
                         resume.and_then(|id| crate::agents::resume_line(&start, agent, id)).unwrap_or(start)
                     },
-                    Some(d) => crate::agents::plain_line(d, &crate::agents::user_args(agent, cx)),
+                    Some(d) => crate::agents::plain_line(d, &with(crate::agents::user_args(agent, cx))),
                     None => agent.to_string(),
                 };
                 (crate::platform::shell_command_args(&line), crate::agents::agent_short_name(agent).into())
@@ -1304,7 +1638,7 @@ impl Workspace {
                 // change them), the user's own arguments, the hook settings.
                 let registry = tern_agent::registry();
                 let Some(d) = registry.get(agent.as_str()) else { unreachable!("Claude is built in") };
-                let claude = crate::agents::start_line(d, &window_state::claude_args());
+                let claude = crate::agents::start_line(d, &with(window_state::claude_args()));
                 // A conversation that can't be resumed (deleted, ...) ends
                 // Claude at once: the tab then starts a new one (see
                 // `on_terminal_event`), not on every failed exit.
@@ -1334,6 +1668,18 @@ impl Workspace {
     /// A new tab of `kind`. A Claude one runs as the active account, or
     /// asks which when several are.
     fn add_tab(&mut self, kind: TabKind, window: &mut Window, cx: &mut Context<Self>) {
+        // `agents.open_as_chat`: an agent with a chat opens as one.
+        if let TabKind::Agent(agent) = &kind
+            && chats(&kind)
+            && cx.try_global::<crate::settings::AgentsConfig>().is_some_and(|c| c.open_as_chat)
+        {
+            return self.new_agent_chat(agent.clone(), window, cx);
+        }
+        self.add_term_tab(kind, window, cx);
+    }
+
+    /// A new terminal tab of `kind`, whatever `agents.open_as_chat` says.
+    fn add_term_tab(&mut self, kind: TabKind, window: &mut Window, cx: &mut Context<Self>) {
         // Only Claude has accounts.
         if !kind.is_claude() {
             return self.add_term(kind, None, None, None, accounts::DEFAULT, window, cx);
@@ -1343,8 +1689,7 @@ impl Workspace {
             [one] => self.add_term(kind, None, None, None, one, window, cx),
             _ => {
                 let then: PickThen = Rc::new(|this, id, window, cx| this.new_claude_tab_as(id, window, cx));
-                let note = "Turn accounts on or off in the account panel at the bottom of the window";
-                self.pick_account("New Claude Tab As".into(), note.into(), None, then, window, cx)
+                self.pick_account("New Claude Tab As".into(), SharedString::default(), None, then, window, cx)
             },
         }
     }
@@ -1371,8 +1716,7 @@ impl Workspace {
             _ => {
                 let then: PickThen =
                     Rc::new(|this, id, window, cx| this.add_chat(&AgentId::new(tern_agent::CLAUDE), id, None, None, window, cx));
-                let note = "Turn accounts on or off in the account panel at the bottom of the window";
-                self.pick_account("New Claude Chat As".into(), note.into(), None, then, window, cx)
+                self.pick_account("New Claude Chat As".into(), SharedString::default(), None, then, window, cx)
             },
         }
     }
@@ -1398,18 +1742,51 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.add_chat_view(agent, account, session, mux, window, cx);
+    }
+
+    /// [`Self::add_chat`], giving its view.
+    fn add_chat_view(
+        &mut self,
+        agent: &AgentId,
+        account: &str,
+        session: Option<String>,
+        mux: Option<u64>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ChatView>> {
         let Some(driver) = tern_chat::chat_driver(agent.as_str()) else {
             log::warn!("chat: {agent} has no chat driver");
-            return;
+            return None;
         };
         let (account, _) = claude_env(account, cx);
         let account = account.to_owned();
         let root = self.root.clone();
         let connector = self.services.mux.clone();
         let view = cx.new(|cx| ChatView::new(driver, root, account, session, mux, connector, window, cx));
+        // The floating workspace is no project: its chats stay in it.
+        let floating = self.floating;
+        view.update(cx, |v, _| v.set_movable(!floating));
         let sub = cx.subscribe_in(&view, window, Self::on_chat_event);
-        let ix = self.push_tab(CenterTab::Chat { view, muted: false, _sub: sub });
+        let ix = self.push_tab(CenterTab::Chat { view: view.clone(), muted: false, works: WorksIn::default(), _sub: sub });
         self.activate(ix, window, cx);
+        Some(view)
+    }
+
+    /// What the usage bar, or a chat's, asks.
+    fn on_usage(&mut self, ev: &UsageEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            UsageEvent::UseHere(id) => self.switch_account(id, window, cx),
+            UsageEvent::NewTab(id) => self.new_claude_tab_as(id, window, cx),
+            UsageEvent::SignIn(id) => self.sign_in_account(id, window, cx),
+            UsageEvent::Add => self.add_account(window, cx),
+            UsageEvent::Rename(id) => self.rename_account(id.clone(), window, cx),
+            UsageEvent::Remove(id) => self.confirm_remove_account(id.clone(), window, cx),
+            UsageEvent::TurnOff(id) => self.turn_off_account(id.clone(), window, cx),
+            UsageEvent::Context(ContextAsk::Guard(guard)) => self.set_guard(*guard, cx),
+            UsageEvent::Context(ContextAsk::HandOff) => self.hand_off(cx),
+            UsageEvent::Context(ContextAsk::Resume) => self.resume_handoff(cx),
+        }
     }
 
     /// What a chat tab's view tells: its title, conversation, status, ...
@@ -1417,6 +1794,24 @@ impl Workspace {
         let this = self;
         match ev {
             ChatEvent::Title => cx.notify(),
+            ChatEvent::Usage(ev) => this.on_usage(ev, window, cx),
+            ChatEvent::OpenFile(path) => this.open_file(path.clone(), true, window, cx),
+            // Another agent for it: a chat of that one takes its place.
+            ChatEvent::Draft(DraftAsk::Agent(agent, model)) => {
+                let account = view.read(cx).account().to_owned();
+                let draft = view.update(cx, |v, cx| v.take_draft(window, cx));
+                let old = view.entity_id();
+                this.drop_tab(old, window, cx);
+                this.add_draft(agent, &account, draft.with(agent.clone(), model.clone()), window, cx);
+            },
+            ChatEvent::Draft(ask) => cx.emit(WorkspaceEvent::Draft { chat: view.clone(), ask: ask.clone() }),
+            // `/fork`, `/side`: a chat of its own on a copy of the conversation.
+            ChatEvent::Fork { fork, at, question } => {
+                let (agent, account) = (view.read(cx).agent(), view.read(cx).account().to_owned());
+                if let Some(new) = this.add_chat_view(&agent, &account, None, None, window, cx) {
+                    new.update(cx, |v, cx| v.begin_fork(fork.clone(), *at, question.clone(), window, cx));
+                }
+            },
             // Attached (maybe to a new daemon): its id goes into the saved
             // session, and the daemon keeps its mute and its limit.
             ChatEvent::Chat => {
@@ -1436,17 +1831,28 @@ impl Workspace {
                 cx.notify();
             },
             ChatEvent::Context => cx.notify(),
+            ChatEvent::AskContext(ask) => this.chat_context(view, *ask, cx),
+            ChatEvent::Work { cwd, paths } => {
+                if let Some(ix) = this.tabs.iter().position(|t| t.entity_id() == view.entity_id()) {
+                    this.follow_work(ix, cwd.as_ref(), paths, window, cx);
+                }
+            },
             ChatEvent::Conversation => {
                 cx.emit(WorkspaceEvent::TabsChanged);
                 cx.notify();
             },
             ChatEvent::Status => {
                 let status = view.read(cx).status();
-                crate::dock_badge::status_changed(view, status, window, cx);
+                this.was_active(view.entity_id(), status, cx);
+                // A snoozed thread's finished turns are no news.
+                let asleep = status == ActivityStatus::Done && this.is_snoozed(view.entity_id());
+                if !asleep {
+                    crate::dock_badge::status_changed(view, status, window, cx);
+                }
                 crate::caffeine::settle(cx);
                 // Finished or waiting out of sight: say so, titled by its task.
                 let muted = this.tabs.iter().any(|t| matches!(t, CenterTab::Chat { view: v, muted: true, .. } if v == view));
-                if !muted && (!window.is_window_active() || !this.tab_shown(view.entity_id())) {
+                if !muted && !asleep && (!window.is_window_active() || !this.tab_shown(view.entity_id())) {
                     let name = crate::agents::agent_short_name(&view.read(cx).agent());
                     let task = tern_term::status::task_name(view.read(cx).title(), &format!("{name} Chat"));
                     if let Some((title, body)) = tern_term::status::status_notification(status, &name, task.as_deref()) {
@@ -1469,7 +1875,7 @@ impl Workspace {
         let account = if accounts::listed(account, cx) { account.to_owned() } else { accounts::DEFAULT.to_owned() };
         let registry = tern_agent::registry();
         let Some(claude) = registry.get(tern_agent::CLAUDE) else { return };
-        let (mut cfg, _) = self.spawn_config(&TabKind::Shell, None, &account, cx);
+        let (mut cfg, _) = self.spawn_config(&TabKind::Shell, None, &account, "", cx);
         cfg.args = crate::platform::shell_command_args(&format!("{} auth login", claude.command));
         let title = format!("Sign In · {}", accounts::store(cx).read(cx).name(&account));
         let (config, connector) = (self.services.terminal.clone(), self.services.mux.clone());
@@ -1492,7 +1898,9 @@ impl Workspace {
             handoff: Default::default(),
             recent: Default::default(),
             recent_read: None,
+            transcript: None,
             task: Default::default(),
+            works: WorksIn::default(),
             signs_in: true,
             _subs: vec![sub],
         };
@@ -1612,7 +2020,7 @@ impl Workspace {
         t.session = None;
         t.resuming = false;
         let view = t.view.clone();
-        let (cfg, _) = self.spawn_config(&TabKind::claude(), None, id, cx);
+        let (cfg, _) = self.spawn_config(&TabKind::claude(), None, id, "", cx);
         view.update(cx, |v, cx| {
             v.set_spawn_config(cfg);
             v.set_hook(true);
@@ -1698,7 +2106,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ix = self.push_term(kind, rename, session, mux, account, window, cx);
+        let ix = self.push_term(kind, rename, session, mux, account, "", window, cx);
         self.activate(ix, window, cx);
     }
 
@@ -1711,12 +2119,13 @@ impl Workspace {
         session: Option<String>,
         mux: Option<u64>,
         account: &str,
+        args: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> usize {
         // Known once the daemon answers (`TerminalEvent::Ready`).
         let token = None;
-        let (cfg, title) = self.spawn_config(&kind, session.as_deref(), account, cx);
+        let (cfg, title) = self.spawn_config(&kind, session.as_deref(), account, args, cx);
         let config = self.services.terminal.clone();
         let connector = self.services.mux.clone();
         let hook = kind.has(Capability::Status);
@@ -1732,6 +2141,14 @@ impl Workspace {
         // not a running Claude it reattaches to, says something by exiting
         // at once.
         let resuming = session.is_some();
+        // A conversation it resumes shows its latest words at once, not only
+        // after its next hook.
+        let recent_read = session.as_deref().zip(kind.agent()).and_then(|(id, agent)| {
+            let config =
+                if agent.as_str() == tern_agent::CODEX { tern_chat::codex::rollout::codex_home() } else { accounts::claude_dir(account)? };
+            let path = tern_chat::sessions::transcript_path(agent.as_str(), &config, &self.root, id)?;
+            Some(Self::read_recent(agent.clone(), view.entity_id(), path, Some(self.root.clone()), cx))
+        });
         let account = account.to_owned();
         let tab = TermTab {
             view,
@@ -1749,8 +2166,10 @@ impl Workspace {
             guard: crate::agents::ContextGuard::new_tab(cx),
             handoff: Default::default(),
             recent: Default::default(),
-            recent_read: None,
+            recent_read,
+            transcript: None,
             task: Default::default(),
+            works: WorksIn::default(),
             signs_in: false,
             _subs: vec![sub],
         };
@@ -1772,26 +2191,18 @@ impl Workspace {
         rows
     }
 
-    /// What the agents panel calls the agent in each terminal tab, by its
-    /// background session.
-    fn agent_names(&self, cx: &App) -> HashMap<u64, String> {
-        let mut names = HashMap::new();
-        for (i, t) in self.tabs.iter().enumerate() {
-            let Some(term) = t.term() else { continue };
-            let v = term.view.read(cx);
-            if let (Some(agent), Some(id)) = (v.agent(), v.mux_id()) {
-                names.insert(id, crate::agents::display_name(&self.tab_info(i, cx).0, &agent));
-            }
-        }
-        names
-    }
-
     /// Show service `row`'s terminal: the tab showing it, else a new one.
     fn open_service(&mut self, row: &ServiceRow, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.mux_ids(cx).iter().position(|id| *id == Some(row.id)) {
+        self.show_session(row.id, row.spec.name.clone(), window, cx);
+    }
+
+    /// Show the terminal of the daemon's session `id`: the tab showing it,
+    /// else a new one called `name`.
+    fn show_session(&mut self, id: u64, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.mux_ids(cx).iter().position(|i| *i == Some(id)) {
             return self.activate(ix, window, cx);
         }
-        self.add_term(TabKind::Shell, Some(row.spec.name.clone()), None, Some(row.id), accounts::DEFAULT, window, cx);
+        self.add_term(TabKind::Shell, Some(name), None, Some(id), accounts::DEFAULT, window, cx);
     }
 
     /// Show what shell `row` runs: a tab following its output file (the
@@ -1804,7 +2215,7 @@ impl Workspace {
         if let Some(ix) = self.tabs.iter().position(|t| t.term().is_some_and(|t| t.follows.as_ref() == Some(&output))) {
             return self.activate(ix, window, cx);
         }
-        let (mut cfg, _) = self.spawn_config(&TabKind::Shell, None, accounts::DEFAULT, cx);
+        let (mut cfg, _) = self.spawn_config(&TabKind::Shell, None, accounts::DEFAULT, "", cx);
         // From its start, and on past the shell's end. Run directly, not
         // through a shell: the path is whatever the agent's shell opened.
         let Some(path) = output.to_str() else { return self.show_tab(row.tab, window, cx) };
@@ -1831,7 +2242,9 @@ impl Workspace {
             handoff: Default::default(),
             recent: Default::default(),
             recent_read: None,
+            transcript: None,
             task: Default::default(),
+            works: WorksIn::default(),
             signs_in: false,
             _subs: vec![sub],
         };
@@ -1868,13 +2281,7 @@ impl Workspace {
 
     /// Each tab's background session id (`None` for other tabs), by index.
     pub fn mux_ids(&self, cx: &App) -> Vec<Option<u64>> {
-        self.tabs
-            .iter()
-            .map(|t| match t {
-                CenterTab::Chat { view, .. } => view.read(cx).chat_id(),
-                t => t.term().and_then(|t| t.view.read(cx).mux_id()),
-            })
-            .collect()
+        self.tabs.iter().map(|t| t.mux_id(cx)).collect()
     }
 
     /// Make tab `ix` the active one.
@@ -1983,6 +2390,9 @@ impl Workspace {
     /// Close tab `ix`, asking first when that ends a running program.
     fn request_close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.tabs.get(ix).map(CenterTab::entity_id) else { return };
+        if self.is_lone_draft(ix, cx) {
+            return;
+        }
         match self.running_in(ix, cx) {
             None => self.close_tab(ix, window, cx),
             Some(job) => confirm_close(vec![job], "this tab", window, cx, move |this: &mut Self, window, cx| {
@@ -2028,6 +2438,7 @@ impl Workspace {
             return;
         }
         let muted = self.tabs[ix].muted();
+        let works = self.tabs[ix].works().cloned().unwrap_or_default();
         // Its limit and its handoff go along; a handoff asked for ends with
         // the program.
         let (guard, handoff) = match &self.tabs[ix] {
@@ -2055,6 +2466,9 @@ impl Workspace {
             return;
         }
         let Some(mut new) = self.tabs.pop() else { return };
+        if let Some(w) = new.works_mut() {
+            *w = works;
+        }
         match &mut new {
             CenterTab::Term(t) => (t.muted, t.guard, t.handoff) = (muted, guard, handoff),
             CenterTab::Chat { view, muted: m, .. } => {
@@ -2066,8 +2480,32 @@ impl Workspace {
             },
             _ => {},
         }
+        self.replace_tab(ix, new);
+        self.sync_panes();
+        self.activate(ix, window, cx);
+        cx.emit(WorkspaceEvent::TabsChanged);
+        cx.notify();
+    }
+
+    /// Put `new` in tab `ix`'s place: its pane, its group and what is kept of it.
+    fn replace_tab(&mut self, ix: usize, new: CenterTab) {
         let (old_id, new_id) = (self.tabs[ix].entity_id(), new.entity_id());
         self.tabs[ix] = new;
+        if self.pinned.remove(&old_id) {
+            self.pinned.insert(new_id);
+        }
+        if self.settled.remove(&old_id) {
+            self.settled.insert(new_id);
+        }
+        if let Some(until) = self.snoozed.remove(&old_id) {
+            self.snoozed.insert(new_id, until);
+        }
+        if let Some(at) = self.last_active.remove(&old_id) {
+            self.last_active.insert(new_id, at);
+        }
+        if let Some(rank) = self.ranks.remove(&old_id) {
+            self.ranks.insert(new_id, rank);
+        }
         self.tab_pane.remove(&new_id);
         if let Some(pane) = self.tab_pane.remove(&old_id) {
             self.tab_pane.insert(new_id, pane);
@@ -2080,10 +2518,6 @@ impl Workspace {
                 *shown = new_id;
             }
         }
-        self.sync_panes();
-        self.activate(ix, window, cx);
-        cx.emit(WorkspaceEvent::TabsChanged);
-        cx.notify();
     }
 
     fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -2097,6 +2531,7 @@ impl Workspace {
         self.tab_group.remove(&id);
         self.tab_pane.remove(&id);
         self.prune_groups();
+        self.prune_worktree_changes();
         if let CenterTab::Scratch { view, .. } = &tab {
             view.update(cx, |s, cx| s.close(cx));
         }
@@ -2111,6 +2546,7 @@ impl Workspace {
         }
         if self.tabs.is_empty() {
             cx.emit(WorkspaceEvent::TabsChanged);
+            cx.notify();
             return;
         }
         // Its pane shows its next tab (else the one before); a pane left
@@ -2429,6 +2865,19 @@ impl Workspace {
         self.activate(tabs[next], window, cx);
     }
 
+    /// `view`'s finished turn is seen: no longer news, here nor in its
+    /// daemon (a UI attaching later shows it seen too).
+    fn see_done(&self, view: &Entity<TerminalView>, cx: &mut App) {
+        let (done, id) = {
+            let v = view.read(cx);
+            (v.status() == ActivityStatus::Done, v.mux_id())
+        };
+        view.update(cx, |v, cx| v.clear_done_status(cx));
+        if let (true, Some(id)) = (done, id) {
+            self.services.mux.seen(id);
+        }
+    }
+
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix < self.tabs.len() {
             // A tab picked by number or from a menu opens its group.
@@ -2439,8 +2888,10 @@ impl Workspace {
             self.sync_panes();
             if let CenterTab::Term(t) = &mut self.tabs[ix] {
                 t.rang = false;
-                t.view.update(cx, |v, cx| v.clear_done_status(cx));
+                let view = t.view.clone();
+                self.see_done(&view, cx);
             }
+            self.see_woken(cx);
             self.focus_active(window, cx);
             cx.emit(WorkspaceEvent::TabsChanged);
             cx.notify();
@@ -2455,15 +2906,6 @@ impl Workspace {
         }
     }
 
-    /// Show `path`'s diff in a popup centered on the window, with a button
-    /// to move it into a center tab.
-    fn preview_diff(&mut self, path: PathBuf, status: GitStatus, window: &mut Window, cx: &mut Context<Self>) {
-        let rel = path.strip_prefix(&self.root).unwrap_or(&path).display().to_string();
-        let title: SharedString = format!("{rel}  {}", status.letter()).into();
-        let pane = cx.new(|cx| DiffPane::new(path, cx));
-        self.show_diff_preview(pane, title, window, cx);
-    }
-
     /// Show `file`'s diff in commit `hash` of `repo` in the preview popup.
     fn preview_commit_diff(&mut self, repo: PathBuf, hash: String, file: CommitFile, window: &mut Window, cx: &mut Context<Self>) {
         let short: String = hash.chars().take(8).collect();
@@ -2471,30 +2913,6 @@ impl Workspace {
         let commit = InCommit { repo, hash, rel: file.path, from: file.from };
         let pane = cx.new(|cx| DiffPane::in_commit(commit, cx));
         self.show_diff_preview(pane, title, window, cx);
-    }
-
-    /// The changes list beside the selected file's diff, in a dialog as
-    /// large as the window.
-    fn review_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.close_all_dialogs(cx);
-        let changes = self.changes.clone();
-        let review = cx.new(|cx| ChangesReview::new(changes, cx));
-        self.review = Some(review.downgrade());
-        let first = std::cell::Cell::new(true);
-        window.open_dialog(cx, move |dialog, window, cx| {
-            if first.replace(false) {
-                review.focus_handle(cx).focus(window, cx);
-            }
-            let vp = window.viewport_size();
-            let margin = cx.theme().spacing_tokens().lg;
-            let body = review.clone();
-            dialog
-                .w(vp.width)
-                .h(vp.height - margin * 2.)
-                .margin_top(margin)
-                .title("Review Changes")
-                .content(move |c, _, _| c.min_h_0().child(body.clone()))
-        });
     }
 
     /// Open the Git Log tab, or switch to it.
@@ -2515,7 +2933,6 @@ impl Workspace {
     /// into a center tab.
     fn show_diff_preview(&mut self, pane: Entity<DiffPane>, title: SharedString, window: &mut Window, cx: &mut Context<Self>) {
         window.close_all_dialogs(cx);
-        self.preview = Some(pane.downgrade());
         let ws = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, window, cx| {
             let vp = window.viewport_size();
@@ -2593,19 +3010,34 @@ impl Workspace {
         });
     }
 
-    /// Show `pane` as a center tab; a tab already showing that file is
+    /// The tab showing the diff of `path` (in `commit`, or against HEAD).
+    fn diff_ix(&self, path: &Path, commit: Option<&InCommit>, cx: &App) -> Option<usize> {
+        self.tabs.iter().position(|t| matches!(t, CenterTab::Diff(d) if d.read(cx).path() == path && d.read(cx).commit() == commit))
+    }
+
+    /// Show `path`'s diff against HEAD in a center tab, or switch to the tab
+    /// already showing it. `pin` as [`Self::open_file`]'s.
+    fn open_diff(&mut self, path: PathBuf, pin: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.diff_ix(&path, None, cx) else {
+            let pane = cx.new(|cx| DiffPane::new(path, cx));
+            return self.place_tab(CenterTab::Diff(pane), pin, window, cx);
+        };
+        if pin {
+            self.pin_tab(ix, cx);
+        }
+        self.activate(ix, window, cx);
+    }
+
+    /// Show `pane` as a center tab that stays; a tab already showing that file is
     /// reused instead.
     fn open_diff_tab(&mut self, pane: Entity<DiffPane>, window: &mut Window, cx: &mut Context<Self>) {
-        let (path, commit) = (pane.read(cx).path().to_owned(), pane.read(cx).commit().cloned());
-        let existing = self
-            .tabs
-            .iter()
-            .position(|t| matches!(t, CenterTab::Diff(d) if d.read(cx).path() == path && d.read(cx).commit() == commit.as_ref()));
+        let existing = self.diff_ix(pane.read(cx).path(), pane.read(cx).commit(), cx);
         match existing {
             Some(ix) => {
                 if let CenterTab::Diff(d) = &self.tabs[ix] {
                     d.update(cx, |d, cx| d.reload(cx));
                 }
+                self.pin_tab(ix, cx);
                 self.activate(ix, window, cx);
             },
             None => {
@@ -2653,25 +3085,32 @@ impl Workspace {
         }
     }
 
-    /// Reload open files and diffs (tabs and the preview popup) affected by `batch`.
+    /// Reload open files and diffs affected by `batch`.
     fn files_changed(&mut self, batch: &ChangeBatch, window: &mut Window, cx: &mut Context<Self>) {
         self.symbols.changed(&batch.paths);
         self.lsp.files_changed(&batch.paths);
-        let preview = self.preview.as_ref().and_then(|p| p.upgrade());
-        let mut diffs = vec![];
         for t in &self.tabs {
             match t {
                 CenterTab::File { view, .. } => view.update(cx, |v, cx| v.files_changed(&batch.paths, window, cx)),
-                CenterTab::Diff(d) => diffs.push(d.clone()),
+                // Below.
+                CenterTab::Diff(_) => {},
                 CenterTab::Log { view, .. } => view.update(cx, |v, cx| v.files_changed(batch, cx)),
-                CenterTab::Term(_) | CenterTab::Scratch { .. } | CenterTab::Chat { .. } => {},
+                CenterTab::Term(_)
+                | CenterTab::Scratch { .. }
+                | CenterTab::Chat { .. }
+                | CenterTab::Browser { .. }
+                | CenterTab::Panel { .. } => {},
             }
         }
-        for d in diffs.into_iter().chain(preview) {
-            d.update(cx, |d, cx| d.files_changed(batch, cx));
-        }
-        if let Some(r) = self.review.as_ref().and_then(|r| r.upgrade()) {
-            r.update(cx, |r, cx| r.files_changed(batch, cx));
+        self.diffs_changed(batch, cx);
+    }
+
+    /// Reload the diff tabs affected by `batch`.
+    fn diffs_changed(&self, batch: &ChangeBatch, cx: &mut Context<Self>) {
+        for t in &self.tabs {
+            if let CenterTab::Diff(d) = t {
+                d.update(cx, |d, cx| d.files_changed(batch, cx));
+            }
         }
     }
 
@@ -2709,7 +3148,9 @@ impl Workspace {
     fn open_file(&mut self, path: PathBuf, pin: bool, window: &mut Window, cx: &mut Context<Self>) {
         let existing =
             self.tabs.iter().position(|t| matches!(t, CenterTab::File { view, .. } if view.read(cx).path() == Some(path.as_path())));
-        let reuse = existing.or_else(|| self.preview_ix(cx));
+        let preview = self.preview_ix(cx);
+        // A file previewed already takes the new one; a diff gives its place.
+        let reuse = existing.or_else(|| preview.filter(|&ix| matches!(self.tabs[ix], CenterTab::File { .. })));
         if let Some(ix) = reuse {
             if let CenterTab::File { view, .. } = &self.tabs[ix] {
                 view.update(cx, |v, cx| v.open(path, window, cx));
@@ -2726,18 +3167,32 @@ impl Workspace {
             v
         });
         let _subs = Self::subscribe_viewer(&view, window, cx);
-        if !pin {
-            self.preview_tab = Some(view.entity_id());
+        self.place_tab(CenterTab::File { view, _subs }, pin, window, cx);
+    }
+
+    /// Show new file or diff tab `tab`: in the preview tab's place if there
+    /// is one, else at the end. Unless `pin`, it is the preview tab then.
+    fn place_tab(&mut self, tab: CenterTab, pin: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let preview = self.preview_ix(cx);
+        if !pin || preview.is_some() {
+            self.preview_tab = (!pin).then(|| tab.entity_id());
         }
-        let ix = self.push_tab(CenterTab::File { view, _subs });
+        let ix = match preview {
+            Some(ix) => {
+                self.replace_tab(ix, tab);
+                ix
+            },
+            None => self.push_tab(tab),
+        };
         self.activate(ix, window, cx);
     }
 
-    /// The preview tab's index, while it still shows an unedited file.
+    /// The preview tab's index, while it still shows a diff or an unedited file.
     fn preview_ix(&self, cx: &App) -> Option<usize> {
         let id = self.preview_tab?;
         self.tabs.iter().position(|t| match t {
             CenterTab::File { view, .. } => view.entity_id() == id && !view.read(cx).is_dirty(),
+            CenterTab::Diff(d) => d.entity_id() == id,
             _ => false,
         })
     }
@@ -2779,13 +3234,7 @@ impl Workspace {
     /// The shown Claude tab keeps its context window in bounds as `guard` says.
     fn set_guard(&mut self, guard: crate::agents::ContextGuard, cx: &mut Context<Self>) {
         if let Some(view) = self.shown_chat() {
-            view.update(cx, |v, _| v.set_guard(guard));
-            if let Some(id) = view.read(cx).chat_id() {
-                self.services.mux.set_context_guard(id, guard.sent_limit(), guard.auto_switch);
-            }
-            cx.emit(WorkspaceEvent::TabsChanged);
-            cx.notify();
-            return;
+            return self.chat_context(&view, ContextAsk::Guard(guard), cx);
         }
         let Some(CenterTab::Term(t)) = self.tabs.get_mut(self.active).filter(|t| t.term().is_some_and(|t| t.kind.has(Capability::Steer)))
         else {
@@ -2821,11 +3270,7 @@ impl Workspace {
     fn hand_off(&mut self, cx: &mut Context<Self>) {
         let mux = self.services.mux.clone();
         if let Some(view) = self.shown_chat() {
-            match view.read(cx).chat_id() {
-                Some(id) => self.chat_hand_off(&view, id, cx),
-                None => view.update(cx, |v, cx| v.start_for(Waiting::HandOff, cx)),
-            }
-            return;
+            return self.chat_context(&view, ContextAsk::HandOff, cx);
         }
         let Some((t, id)) = self.shown_claude_mut(cx) else { return };
         t.handoff = crate::agents::Handoff::Asked;
@@ -2837,17 +3282,33 @@ impl Workspace {
     fn resume_handoff(&mut self, cx: &mut Context<Self>) {
         let mux = self.services.mux.clone();
         if let Some(view) = self.shown_chat() {
-            match view.read(cx).chat_id() {
-                Some(id) => self.chat_resume(&view, id, cx),
-                None => view.update(cx, |v, cx| v.start_for(Waiting::Resume, cx)),
-            }
-            return;
+            return self.chat_context(&view, ContextAsk::Resume, cx);
         }
         let Some((t, id)) = self.shown_claude_mut(cx) else { return };
         let crate::agents::Handoff::Written(path) = std::mem::take(&mut t.handoff) else { return };
         mux.resume_handoff(id, Some(path));
         cx.emit(WorkspaceEvent::TabsChanged);
         cx.notify();
+    }
+
+    /// Do what chat `view`'s context card asks.
+    fn chat_context(&mut self, view: &Entity<ChatView>, ask: ContextAsk, cx: &mut Context<Self>) {
+        let id = view.read(cx).chat_id();
+        match (ask, id) {
+            (ContextAsk::Guard(guard), id) => {
+                view.update(cx, |v, _| v.set_guard(guard));
+                if let Some(id) = id {
+                    self.services.mux.set_context_guard(id, guard.sent_limit(), guard.auto_switch);
+                }
+                cx.emit(WorkspaceEvent::TabsChanged);
+                cx.notify();
+            },
+            (ContextAsk::HandOff, Some(id)) => self.chat_hand_off(view, id, cx),
+            (ContextAsk::HandOff, None) => view.update(cx, |v, cx| v.start_for(Waiting::HandOff, cx)),
+            (ContextAsk::Resume, Some(id)) => self.chat_resume(view, id, cx),
+            (ContextAsk::Resume, None) => view.update(cx, |v, cx| v.start_for(Waiting::Resume, cx)),
+        }
+        view.update(cx, |_, cx| cx.notify());
     }
 
     /// Ask chat `id`'s conversation for a handoff.
@@ -2957,7 +3418,7 @@ impl Workspace {
                     t.session = None;
                     t.resuming = false;
                     let account = t.account.clone();
-                    let (cfg, _) = self.spawn_config(&TabKind::Shell, None, &account, cx);
+                    let (cfg, _) = self.spawn_config(&TabKind::Shell, None, &account, "", cx);
                     view.update(cx, |v, cx| {
                         v.set_spawn_config(cfg);
                         v.set_hook(false);
@@ -2982,7 +3443,7 @@ impl Workspace {
                     None => None,
                 };
                 if let Some((kind, account)) = restart {
-                    let (cfg, _) = self.spawn_config(&kind, None, &account, cx);
+                    let (cfg, _) = self.spawn_config(&kind, None, &account, "", cx);
                     view.update(cx, |v, cx| {
                         v.set_spawn_config(cfg);
                         v.start(cx);
@@ -2993,21 +3454,26 @@ impl Workspace {
                 {
                     // Enter restarts it: resume the conversation it had.
                     let (kind, session, account) = (t.kind.clone(), t.session.clone(), t.account.clone());
-                    let (cfg, _) = self.spawn_config(&kind, session.as_deref(), &account, cx);
+                    let (cfg, _) = self.spawn_config(&kind, session.as_deref(), &account, "", cx);
                     view.update(cx, |v, _| v.set_spawn_config(cfg));
                 }
                 cx.notify();
             },
             TerminalEvent::StatusChanged(status) => {
-                crate::dock_badge::status_changed(view, *status, window, cx);
+                self.was_active(view.entity_id(), *status, cx);
+                // A snoozed thread's finished turns are no news.
+                let asleep = *status == ActivityStatus::Done && self.is_snoozed(view.entity_id());
+                if !asleep {
+                    crate::dock_badge::status_changed(view, *status, window, cx);
+                }
                 crate::caffeine::settle(cx);
                 // Finished in front of you: seen, so not left as done.
                 if *status == ActivityStatus::Done && window.is_window_active() && self.is_shown(view) {
-                    view.update(cx, |v, cx| v.clear_done_status(cx));
+                    self.see_done(view, cx);
                 }
                 // A turn told finished as it ended (`TurnFinished`): its
                 // work draining is not news.
-                if (!window.is_window_active() || !self.is_shown(view)) && !view.read(cx).done_told() {
+                if !asleep && (!window.is_window_active() || !self.is_shown(view)) && !view.read(cx).done_told() {
                     let (agent, task) = self.task_of(view, cx);
                     if let Some((title, body)) = tern_term::status::status_notification(*status, &agent, task.as_deref()) {
                         self.notify_for(view, &title, &body, cx);
@@ -3016,6 +3482,9 @@ impl Workspace {
                 cx.notify();
             },
             TerminalEvent::TurnFinished => {
+                if self.is_snoozed(view.entity_id()) {
+                    return;
+                }
                 if !window.is_window_active() || !self.is_shown(view) {
                     let (agent, task) = self.task_of(view, cx);
                     if let Some((title, body)) = tern_term::status::status_notification(ActivityStatus::Done, &agent, task.as_deref()) {
@@ -3051,16 +3520,17 @@ impl Workspace {
             },
             TerminalEvent::PreviewImage(path) => self.preview_image(path.clone(), window, cx),
             TerminalEvent::OpenPath { path, line, col } => {
-                // No explorer to show a folder in: the system's.
+                // No explorer to show a folder in, or a file no tab can show
+                // (an archive, a binary, ...): the system's file manager.
                 if path.is_dir() && (!path.starts_with(&self.root) || !project_features(self.floating)) {
                     return cx.reveal_path(path);
                 }
+                if !path.is_dir() && !crate::viewer::can_show(path) {
+                    return cx.reveal_path(path);
+                }
                 if path.is_dir() {
-                    if !self.show_explorer {
-                        self.show_explorer = true;
-                        self.panels_changed(cx);
-                    }
-                    self.tree.update(cx, |t, cx| t.reveal(path, cx));
+                    self.reveal_part("explorer", window, cx);
+                    self.tree.update(cx, |t, cx| t.reveal(path, window, cx));
                     return cx.notify();
                 }
                 match *line {
@@ -3071,7 +3541,248 @@ impl Workspace {
         }
     }
 
+    /// What a Changes panel (the folder's or a worktree's) asks for; `own`:
+    /// the folder's, whose statuses the explorer shows.
+    fn on_changes(&mut self, ev: &ChangesEvent, own: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            ChangesEvent::OpenDiff { path, pin } => {
+                if own {
+                    self.tree.update(cx, |t, cx| t.reveal(path, window, cx));
+                }
+                self.open_diff(path.clone(), *pin, window, cx);
+                // As a file previewed from the explorer.
+                if !pin {
+                    window.focus(&self.shown_changes(cx).focus_handle(cx), cx);
+                }
+            },
+            ChangesEvent::Updated(map) if own => {
+                let map = map.clone();
+                self.tree.update(cx, |t, cx| t.set_git(map, cx));
+                cx.notify();
+            },
+            // The details card tells of them.
+            ChangesEvent::Updated(_) => cx.notify(),
+            ChangesEvent::Hide => {
+                self.hide_part("changes", cx);
+            },
+            ChangesEvent::OpenLog => self.open_git_log(window, cx),
+        }
+    }
+
+    /// What the Changes panel shows now: what was picked for the active
+    /// tab, else the worktree its agent works in (or its diff is from),
+    /// else the folder.
+    fn changes_shown(&self, cx: &App) -> ChangesPick {
+        let tab = self.tabs.get(self.active);
+        let active = tab.map(CenterTab::entity_id);
+        if let Some((tab, pick)) = &self.changes_pick
+            && *tab == active
+        {
+            return pick.clone();
+        }
+        let worktree = match tab {
+            // The list a diff was opened from stays when it opens.
+            Some(CenterTab::Diff(d)) => {
+                let d = d.read(cx);
+                self.wt_changes.iter().map(|c| &c.root).find(|w| d.commit().is_none() && d.path().starts_with(w)).cloned()
+            },
+            _ => tab.and_then(CenterTab::works).and_then(|w| w.worktree.clone()),
+        };
+        match worktree {
+            Some(w) => ChangesPick::Worktree(w),
+            None => ChangesPick::Folder,
+        }
+    }
+
+    /// The Changes panel as drawn: [`Self::changes_shown`].
+    fn changes_panel(&self, cx: &App) -> AnyView {
+        self.shown_changes(cx).into()
+    }
+
+    /// Show `pick` in the Changes panel, for the active tab.
+    fn pick_changes(&mut self, pick: ChangesPick, window: &mut Window, cx: &mut Context<Self>) {
+        match &pick {
+            ChangesPick::Worktree(w) if !self.wt_changes.iter().any(|c| c.root == *w) => {
+                let changes = Self::worktree_changes(w.clone(), window, cx);
+                self.wt_changes.push(changes);
+            },
+            _ => {},
+        }
+        self.changes_pick = Some((self.tabs.get(self.active).map(CenterTab::entity_id), pick));
+        self.prune_worktree_changes();
+        cx.notify();
+    }
+
+    /// Show worktree `w`'s changes in the Changes panel (None: the
+    /// folder's), for the active tab: its card in the agents panel was picked.
+    pub fn show_changes_of(&mut self, w: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_changes(w.map_or(ChangesPick::Folder, ChangesPick::Worktree), window, cx);
+    }
+
+    /// Read the worktrees below the folder again, off the window: the
+    /// agents panel's cards follow.
+    fn read_below(&mut self, cx: &mut Context<Self>) {
+        if !project_features(self.floating) || self.worktree.is_some() {
+            return;
+        }
+        let root = self.root.clone();
+        self._below_read = Some(cx.spawn(async move |this, cx| {
+            let below = cx.background_spawn(async move { tern_fs::root_worktree::below(&root) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.below != below {
+                    this.below = below;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// The Changes panel shown: the worktree's the active tab's agent works
+    /// in, else the folder's.
+    fn shown_changes(&self, cx: &App) -> Entity<ChangesView> {
+        match self.changes_shown(cx) {
+            ChangesPick::Worktree(w) => {
+                self.wt_changes.iter().find(|c| c.root == w).map_or_else(|| self.changes.clone(), |c| c.view.clone())
+            },
+            _ => self.changes.clone(),
+        }
+    }
+
+    /// Follow the worktree below the folder the agent of the tab hook `ev`
+    /// came from works in. Its tab stays in the folder it was opened in (its
+    /// program runs there), but an agent moves: Claude's hooks name the
+    /// folder its Bash tool's `cd` took it to, and the files it writes say
+    /// where it works. Only a worktree or a main checkout below the folder
+    /// tells ([`tern_fs::root_worktree::place`]): the folder itself is where
+    /// a resumed agent starts again, still on its worktree's work.
+    fn track_worktree(&mut self, ev: &HookEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.tabs.iter().position(|t| matches!(t, CenterTab::Term(t) if t.token.as_deref() == Some(ev.token.as_str())));
+        if let Some(ix) = ix {
+            self.follow_work(ix, ev.cwd.as_ref(), &ev.paths, window, cx);
+        }
+    }
+
+    /// The agent of tab `ix` (a terminal or a chat) is in folder `cwd`, when
+    /// told, and wrote `paths` (see [`Self::track_worktree`]).
+    fn follow_work(&mut self, ix: usize, cwd: Option<&PathBuf>, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        if !project_features(self.floating) {
+            return;
+        }
+        let root = self.root.clone();
+        let Some(works) = self.tabs.get_mut(ix).and_then(CenterTab::works_mut).filter(|w| !w.said) else { return };
+        use tern_fs::root_worktree::{Place, place};
+        let mut works_in = works.worktree.clone();
+        let mut moved = |p: Place| match p {
+            Place::Worktree(w) => works_in = Some(w),
+            Place::Checkout => works_in = None,
+            Place::Neither => {},
+        };
+        // Looked up only when it changes: most hooks name the same one.
+        if let Some(cwd) = cwd.filter(|c| works.cwd.as_ref() != Some(*c)) {
+            works.cwd = Some(cwd.clone());
+            moved(place(&root, cwd));
+        }
+        // A file written in a worktree tells more than one written outside.
+        let wrote: Vec<Place> = paths.iter().map(|p| place(&root, p)).collect();
+        if let Some(p) = wrote.iter().find(|p| matches!(p, Place::Worktree(_))).or_else(|| wrote.iter().find(|p| **p == Place::Checkout)) {
+            moved(p.clone());
+        }
+        self.set_works_in(ix, works_in, false, window, cx);
+    }
+
+    /// The agent tab of session `mux`, when here, works in worktree `path`
+    /// below this folder (None: in the folder), as its agent said: this
+    /// folder, or why not.
+    pub fn tab_works_in(
+        &mut self,
+        mux: u64,
+        path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Result<PathBuf, String>> {
+        let ix = self.tabs.iter().position(|t| t.mux_id(cx) == Some(mux))?;
+        if let Some(p) = &path
+            && tern_fs::root_worktree::containing(&self.root, p).as_ref() != Some(p)
+        {
+            return Some(Err(format!("{} is no worktree Tern made below your tab's folder {}", p.display(), self.root.display())));
+        }
+        self.set_works_in(ix, path, true, window, cx);
+        Some(Ok(self.root.clone()))
+    }
+
+    /// Tab `ix`'s agent works in worktree `works_in` (None: the folder);
+    /// `said`: as it said ([`WorksIn::said`]).
+    fn set_works_in(&mut self, ix: usize, works_in: Option<PathBuf>, said: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(works) = self.tabs.get_mut(ix).and_then(CenterTab::works_mut) else { return };
+        let changed = works.said != said;
+        works.said = said;
+        if works.worktree == works_in {
+            if changed {
+                cx.emit(WorkspaceEvent::TabsChanged);
+            }
+            return;
+        }
+        works.worktree = works_in.clone();
+        if let Some(w) = works_in
+            && !self.wt_changes.iter().any(|c| c.root == w)
+        {
+            let changes = Self::worktree_changes(w, window, cx);
+            self.wt_changes.push(changes);
+        }
+        self.prune_worktree_changes();
+        // Saved with the session: it reopens there.
+        cx.emit(WorkspaceEvent::TabsChanged);
+        cx.notify();
+    }
+
+    /// Tab `ix` works again where the session kept it (the worktree, and
+    /// whether its agent said so), when that is still a worktree of this
+    /// folder's: it may have been removed meanwhile.
+    fn restore_works_in(&mut self, ix: usize, saved: Option<(PathBuf, bool)>, window: &mut Window, cx: &mut Context<Self>) {
+        let (worktree, said) = saved.map_or((None, false), |(w, said)| (Some(w), said));
+        let worktree = worktree.filter(|w| tern_fs::root_worktree::containing(&self.root, w).as_ref() == Some(w));
+        self.set_works_in(ix, worktree, said, window, cx);
+    }
+
+    /// The Changes panel of worktree `root`, kept up to date by a watcher.
+    fn worktree_changes(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> WorktreeChanges {
+        let name = root.file_name().map(|n| SharedString::from(n.to_string_lossy().into_owned()));
+        let view = cx.new(|cx| {
+            let mut c = ChangesView::new(root.clone(), window, cx);
+            c.set_worktree(name, cx);
+            c
+        });
+        let (tx, rx) = flume::unbounded::<ChangeBatch>();
+        let watcher = tern_fs::FsWatcher::new(&root, Duration::from_millis(40), move |b| {
+            let _ = tx.send(b);
+        })
+        .map_err(|e| log::warn!("worktree watcher failed: {e}"))
+        .ok();
+        let weak = view.downgrade();
+        let pump = cx.spawn(async move |this, cx| {
+            while let Ok(batch) = rx.recv_async().await {
+                if weak.update(cx, |c, cx| c.files_changed(&batch, cx)).is_err() {
+                    break;
+                }
+                // The folder's watcher doesn't tell of them.
+                let _ = this.update(cx, |this, cx| this.diffs_changed(&batch, cx));
+            }
+        });
+        let sub = cx.subscribe_in(&view, window, |this, _, ev: &ChangesEvent, window, cx| this.on_changes(ev, false, window, cx));
+        WorktreeChanges { root, view, _watcher: watcher, _pump: pump, _sub: sub }
+    }
+
+    /// Drop the worktree Changes panels no agent here works in any more.
+    fn prune_worktree_changes(&mut self) {
+        let mut used: HashSet<&PathBuf> = self.tabs.iter().filter_map(CenterTab::works).filter_map(|w| w.worktree.as_ref()).collect();
+        if let Some((_, ChangesPick::Worktree(w))) = &self.changes_pick {
+            used.insert(w);
+        }
+        self.wt_changes.retain(|c| used.contains(&c.root));
+    }
+
     pub fn on_hook(&mut self, ev: HookEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.track_worktree(&ev, window, cx);
         // Only events from this window's tabs.
         let Some(tab) = self.tabs.iter_mut().find_map(|t| match t {
             CenterTab::Term(t) if t.token.as_deref() == Some(ev.token.as_str()) => Some(t),
@@ -3111,7 +3822,7 @@ impl Workspace {
             // restarted), it resumes this conversation.
             if tab.kind.has(Capability::Session) {
                 let (view, kind, account) = (tab.view.clone(), tab.kind.clone(), tab.account.clone());
-                let (cfg, _) = self.spawn_config(&kind, ev.session_id.as_deref(), &account, cx);
+                let (cfg, _) = self.spawn_config(&kind, ev.session_id.as_deref(), &account, "", cx);
                 view.update(cx, |v, _| v.set_spawn_config(cfg));
             }
             cx.emit(WorkspaceEvent::TabsChanged);
@@ -3122,11 +3833,16 @@ impl Workspace {
         if let Some(path) = ev.raw.get("transcript_path").and_then(|p| p.as_str()).map(PathBuf::from)
             && let Some(agent) = transcript_agent
         {
-            let read = Self::read_recent(agent, ev.token.clone(), path, ev.cwd.clone(), cx);
-            if let Some(CenterTab::Term(t)) =
-                self.tabs.iter_mut().find(|t| matches!(t, CenterTab::Term(t) if t.token.as_deref() == Some(ev.token.as_str())))
-            {
-                t.recent_read = Some(read);
+            let tab = self.tabs.iter().find_map(|t| match t {
+                CenterTab::Term(t) if t.token.as_deref() == Some(ev.token.as_str()) => Some(t.view.entity_id()),
+                _ => None,
+            });
+            if let Some(tab) = tab {
+                let read = Self::read_recent(agent, tab, path.clone(), ev.cwd.clone(), cx);
+                if let Some(CenterTab::Term(t)) = self.tabs.iter_mut().find(|t| t.entity_id() == tab) {
+                    t.transcript = Some(path);
+                    t.recent_read = Some(read);
+                }
             }
         }
         let paths: Vec<PathBuf> = ev.paths.into_iter().filter(|p| p.starts_with(&self.root)).collect();
@@ -3143,11 +3859,11 @@ impl Workspace {
         self.files_changed(&batch, window, cx);
     }
 
-    /// Read what the conversation of the tab with hook `token` is doing from
+    /// Read what the conversation of the tab whose terminal is `tab` is doing from
     /// its transcript at `path`, off the UI thread, once its hooks pause:
     /// a turn sends several at once, and Claude may not have written the
     /// latest lines yet.
-    fn read_recent(agent: AgentId, token: String, path: PathBuf, cwd: Option<PathBuf>, cx: &mut Context<Self>) -> Task<()> {
+    fn read_recent(agent: AgentId, tab: EntityId, path: PathBuf, cwd: Option<PathBuf>, cx: &mut Context<Self>) -> Task<()> {
         const SETTLE: Duration = Duration::from_millis(250);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SETTLE).await;
@@ -3161,7 +3877,7 @@ impl Workspace {
             };
             let _ = this.update(cx, |this, cx| {
                 let tab = this.tabs.iter_mut().find_map(|t| match t {
-                    CenterTab::Term(t) if t.token.as_deref() == Some(token.as_str()) => Some(t),
+                    CenterTab::Term(t) if t.view.entity_id() == tab => Some(t),
                     _ => None,
                 });
                 if let Some(tab) = tab
@@ -3185,7 +3901,7 @@ impl Workspace {
             true => accounts::store(cx).read(cx).active().first().map_or_else(|| accounts::DEFAULT.to_owned(), |a| a.id.clone()),
             false => accounts::DEFAULT.to_owned(),
         };
-        let ix = self.push_term(kind, None, None, None, &account, window, cx);
+        let ix = self.push_term(kind, None, None, None, &account, "", window, cx);
         self.sync_panes();
         let CenterTab::Term(t) = &mut self.tabs[ix] else { unreachable!("push_term pushes a terminal") };
         t.task.starting(by);
@@ -3201,31 +3917,37 @@ impl Workspace {
 
     /// Agent tab `id` and its task as `agent_tasks` tells it.
     pub fn task_report(&self, id: u64, cx: &App) -> Option<crate::agent_tasks::Report> {
-        let t = self.task_tab(id)?;
-        Some(self.report_of(t, cx))
+        let tab = self.tabs.iter().find(|t| t.entity_id().as_u64() == id)?;
+        self.report_of(tab, cx)
     }
 
     /// Every agent tab and its task, in tab order.
     pub fn task_reports(&self, cx: &App) -> Vec<crate::agent_tasks::Report> {
-        self.tabs
-            .iter()
-            .filter_map(CenterTab::term)
-            .filter(|t| t.kind.agent().is_some() || t.view.read(cx).agent().is_some())
-            .map(|t| self.report_of(t, cx))
-            .collect()
+        (0..self.tabs.len()).filter(|&i| self.agent_tab(i, cx)).filter_map(|i| self.report_of(&self.tabs[i], cx)).collect()
     }
 
-    fn report_of(&self, t: &TermTab, cx: &App) -> crate::agent_tasks::Report {
+    /// `None` for a tab that holds no terminal or chat.
+    fn report_of(&self, tab: &CenterTab, cx: &App) -> Option<crate::agent_tasks::Report> {
+        let t = match tab {
+            CenterTab::Term(t) => t,
+            CenterTab::Chat { view, .. } => {
+                return Some(crate::agent_tasks::chat_report(view.entity_id().as_u64(), self.root.clone(), view.read(cx)));
+            },
+            _ => return None,
+        };
         let v = t.view.read(cx);
         let agent = v.agent().or_else(|| t.kind.agent().cloned());
         let title = t.rename.as_ref().map_or_else(|| v.title().to_string(), ToString::to_string);
-        t.task.report(t.view.entity_id().as_u64(), agent, title, self.root.clone(), v)
+        Some(t.task.report(t.view.entity_id().as_u64(), agent, title, self.root.clone(), v))
     }
 
     /// Agent tab `id` is handed a new prompt now (see [`Self::start_task`]):
     /// its terminal, or why not.
     pub fn ask_task(&mut self, id: u64, by: Option<u64>, cx: &mut Context<Self>) -> Result<Entity<TerminalView>, String> {
         let report = self.task_report(id, cx).ok_or_else(|| format!("no agent tab {id}"))?;
+        if self.task_tab(id).is_none() {
+            return Err(format!("agent tab {id} is the user's chat: only the user writes to it"));
+        }
         report.can_ask()?;
         // A dialog it shows (one it asked as it started, say) would take the
         // prompt's Enter as its answer: the user answers it.
@@ -3284,11 +4006,10 @@ impl Workspace {
         let reports: Vec<_> = self
             .tabs
             .iter()
-            .filter_map(CenterTab::term)
             // Only a task with a giver has someone to tell: no screen read
             // for the others, each second.
-            .filter(|t| t.task.giver().is_some())
-            .map(|t| self.report_of(t, cx))
+            .filter(|t| t.term().is_some_and(|t| t.task.giver().is_some()))
+            .filter_map(|t| self.report_of(t, cx))
             .collect();
         let mut news = Vec::new();
         for report in reports {
@@ -3302,6 +4023,14 @@ impl Workspace {
             }
         }
         news
+    }
+
+    /// The chat tab of chat `chat` in the daemon.
+    pub fn chat_view(&self, chat: u64, cx: &App) -> Option<Entity<ChatView>> {
+        self.tabs.iter().find_map(|t| match t {
+            CenterTab::Chat { view, .. } if view.read(cx).chat_id() == Some(chat) => Some(view.clone()),
+            _ => None,
+        })
     }
 
     /// The terminal of the tab running background session `mux`.
@@ -3339,6 +4068,36 @@ impl Workspace {
             .collect()
     }
 
+    /// Where the agents panel's Search reads what each agent tab's
+    /// conversation said.
+    pub fn thread_sources(&self) -> Vec<(EntityId, ThreadSource)> {
+        self.tabs
+            .iter()
+            .filter_map(|tab| {
+                let source = match tab {
+                    CenterTab::Chat { view, .. } => ThreadSource::Chat(view.clone()),
+                    CenterTab::Term(t) => {
+                        let agent = t.kind.agent().filter(|_| t.kind.has(Capability::Transcript))?.clone();
+                        let config = crate::chat_view::agent_config(agent.as_str(), &t.account);
+                        let (known, session, root) = (t.transcript.clone(), t.session.clone(), self.root.clone());
+                        ThreadSource::Saved { agent, known, config, root, session }
+                    },
+                    _ => return None,
+                };
+                Some((tab.entity_id(), source))
+            })
+            .collect()
+    }
+
+    /// Open find on `text` in agent tab `id`: where Search found it.
+    pub fn find_in_tab(&mut self, id: EntityId, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tabs.iter().find(|t| t.entity_id() == id) {
+            Some(CenterTab::Chat { view, .. }) => view.clone().update(cx, |v, cx| v.find_text(text, window, cx)),
+            Some(CenterTab::Term(t)) => t.view.clone().update(cx, |v, cx| v.find_text(text, window, cx)),
+            _ => {},
+        }
+    }
+
     /// The tabs running an agent (terminals and chats), as the window's
     /// agents panel lists them under this workspace's folder, in tab order:
     /// each one's entity and its `sidebar.tab` values. `here` is whether
@@ -3363,12 +4122,19 @@ impl Workspace {
                     CenterTab::Term(t) if t.kind.agent().is_some() || t.view.read(cx).agent().is_some() => {
                         let v = t.view.read(cx);
                         let (now, agent) = (v.status(), tab_agent(v.agent(), &t.kind));
-                        let scope = crate::agents::recent_vars(row(crate::agents::display_name(&label, &agent)), &t.recent, cx);
+                        let row = row(crate::agents::display_name(&label, &agent));
+                        let scope = crate::agents::recent_vars(row, &t.recent, cx);
                         Some((id, crate::agents::ring_vars(scope, v, t.rang, t.context, cx.theme()), now))
                     },
                     CenterTab::Chat { view, .. } => {
                         let v = view.read(cx);
-                        let scope = crate::agents::recent_vars(row(label), &v.recent(), cx);
+                        // A draft lists while it shows or holds words, named by them.
+                        let draft = v.is_draft();
+                        if draft && !v.typed(cx) && !(here && i == self.active) {
+                            return None;
+                        }
+                        let label = if draft { v.draft_title(cx) } else { label };
+                        let scope = crate::agents::recent_vars(row(label).var("draft", draft), &v.recent(), cx);
                         Some((id, crate::agents::chat_ring_vars(scope, v, cx.theme()), v.status()))
                     },
                     _ => None,
@@ -3378,8 +4144,15 @@ impl Workspace {
     }
 
     /// `d`, the agents panel row of tab `id`: dragged into a pane, the tab moves
-    /// there; a right click opens the tab's menu.
-    pub fn sidebar_tab_row(ws: &WeakEntity<Self>, id: EntityId, d: Stateful<Div>, cx: &App) -> AnyElement {
+    /// there; a right click opens the tab's menu. `ghost` makes what the
+    /// pointer drags, given where in the row it was pressed.
+    pub fn sidebar_tab_row<G: Render>(
+        ws: &WeakEntity<Self>,
+        id: EntityId,
+        d: Stateful<Div>,
+        ghost: impl Fn(SharedString, Point<Pixels>, &mut Window, &mut App) -> Entity<G> + 'static,
+        cx: &App,
+    ) -> AnyElement {
         let name = ws
             .upgrade()
             .and_then(|w| {
@@ -3389,15 +4162,19 @@ impl Workspace {
             })
             .unwrap_or_default();
         let menu_ws = ws.clone();
-        d.on_drag(DraggedTab { tab: id, name }, Self::drag_start(ws.clone()))
-            .context_menu(move |menu, window, cx| {
-                let Some(this) = menu_ws.upgrade() else { return menu };
-                let this = this.read(cx);
-                let Some(ix) = this.tabs.iter().position(|t| t.entity_id() == id) else { return menu };
-                let (name, scope, items) = Self::tab_menu(&menu_ws, ix, this, cx);
-                template::menu(name, scope, menu, items, window, cx)
-            })
-            .into_any_element()
+        let start = Self::drag_start(ws.clone());
+        d.on_drag(DraggedTab { tab: id, name }, move |d, at, window, cx| {
+            start(d, at, window, cx);
+            ghost(d.name.clone(), at, window, cx)
+        })
+        .context_menu(move |menu, window, cx| {
+            let Some(this) = menu_ws.upgrade() else { return menu };
+            let this = this.read(cx);
+            let Some(ix) = this.tabs.iter().position(|t| t.entity_id() == id) else { return menu };
+            let (name, scope, items) = Self::tab_menu(&menu_ws, ix, this, cx);
+            template::menu(name, scope, menu, items, window, cx)
+        })
+        .into_any_element()
     }
 
     /// Close the tab with entity `id`, asking first when that ends a running program.
@@ -3407,9 +4184,356 @@ impl Workspace {
         }
     }
 
-    /// `b` with the new-tab menu (Claude, shell, agents, scratch).
-    pub fn new_tab_button(b: Button, ws: WeakEntity<Self>) -> AnyElement {
-        Self::new_tab_menu(b, ws).into_any_element()
+    /// Whether tab `id` is pinned atop the agents panel's threads view.
+    pub fn is_pinned(&self, id: EntityId) -> bool {
+        self.pinned.contains(&id)
+    }
+
+    /// Pin tab `id` atop the threads view, or unpin it; kept in the session.
+    pub fn toggle_pin(&mut self, id: EntityId, cx: &mut Context<Self>) {
+        if !self.pinned.remove(&id) {
+            self.pinned.insert(id);
+            self.wake(id, cx);
+        }
+        cx.emit(WorkspaceEvent::TabsChanged);
+        cx.notify();
+    }
+
+    /// Tab `id`'s place in the threads view (see `thread_order`); None for
+    /// a draft, above them all.
+    pub fn rank(&self, id: EntityId) -> Option<u64> {
+        self.ranks.get(&id).copied()
+    }
+
+    /// Move tab `id` in the threads view. Kept in the session by what follows.
+    pub fn set_rank(&mut self, id: EntityId, rank: u64) {
+        self.ranks.insert(id, rank);
+    }
+
+    /// Rank the threads that began since: first in the threads view.
+    pub fn rank_new(&mut self, cx: &App) {
+        let now = now_rank();
+        for ix in 0..self.tabs.len() {
+            let id = self.tabs[ix].entity_id();
+            if !self.ranks.contains_key(&id) && self.agent_tab(ix, cx) {
+                // Of several, the last tab is the newest.
+                self.ranks.insert(id, now + ix as u64);
+            }
+        }
+    }
+
+    /// Put tab `id` in `section` of the threads view (Pinned, Active or
+    /// Settled), at `rank`: what a drop there does.
+    pub fn place_thread(&mut self, id: EntityId, section: u8, rank: u64, cx: &mut Context<Self>) {
+        use crate::thread_order::{PINNED, SETTLED};
+        if section == SETTLED {
+            self.settled.insert(id);
+            self.pinned.remove(&id);
+            self.snoozed.remove(&id);
+        } else {
+            let away = self.is_settled(id, cx) || self.snoozed.contains_key(&id);
+            self.settled.remove(&id);
+            self.snoozed.remove(&id);
+            if away {
+                // Its days to settle by itself start again.
+                self.last_active.insert(id, now_secs());
+            }
+            if section == PINNED {
+                self.pinned.insert(id);
+            } else {
+                self.pinned.remove(&id);
+            }
+            self.ranks.insert(id, rank);
+        }
+        cx.emit(WorkspaceEvent::TabsChanged);
+        cx.notify();
+    }
+
+    /// The icon of tab `id`'s agent.
+    pub fn icon_of(&self, id: EntityId, cx: &App) -> Option<AnyElement> {
+        self.tab_icon(self.tabs.iter().position(|t| t.entity_id() == id)?, None, cx)
+    }
+
+    /// Whether tab `id` is settled (T3 Code's Settled section).
+    pub fn is_settled(&self, id: EntityId, cx: &App) -> bool {
+        self.settled.contains(&id) || self.auto_settled(id, cx)
+    }
+
+    /// Tab `id` was idle for `agents.auto_settle_days` and isn't pinned.
+    fn auto_settled(&self, id: EntityId, cx: &App) -> bool {
+        let days = cx.try_global::<crate::settings::AgentsConfig>().map_or(7, |c| c.auto_settle_days);
+        !self.pinned.contains(&id)
+            && !self.snoozed.contains_key(&id)
+            && self.last_active.get(&id).is_some_and(|at| idle_past(*at, now_secs(), days))
+    }
+
+    /// How long ago tab `id` was last at work, when known.
+    pub fn idle_for(&self, id: EntityId) -> Option<Duration> {
+        self.last_active.get(&id).map(|at| Duration::from_secs(now_secs().saturating_sub(*at)))
+    }
+
+    /// Tab `id` went to `status`: a turn that starts, asks or ends is
+    /// activity, which brings a settled thread back (T3 Code's rule).
+    fn was_active(&mut self, id: EntityId, status: ActivityStatus, cx: &App) {
+        let idle = self.auto_settled(id, cx);
+        if status != ActivityStatus::None {
+            self.last_active.insert(id, now_secs());
+        }
+        if status == ActivityStatus::Working && (self.settled.remove(&id) || idle) {
+            self.ranks.insert(id, now_rank());
+        }
+        // A question ends a snooze, as a turn the user starts does. One that
+        // goes on by itself, out of sight, doesn't (T3 Code's rules).
+        if self.is_snoozed(id) {
+            match status {
+                ActivityStatus::Working | ActivityStatus::Blocked if self.tab_shown(id) => {
+                    self.snoozed.remove(&id);
+                },
+                ActivityStatus::Blocked => {
+                    self.snoozed.insert(id, now_secs());
+                },
+                _ => {},
+            }
+        }
+    }
+
+    /// Whether tab `ix` is a thread: an agent's, or a chat begun.
+    fn agent_tab(&self, ix: usize, cx: &App) -> bool {
+        match self.tabs.get(ix) {
+            Some(CenterTab::Term(t)) => t.kind.agent().is_some() || t.view.read(cx).agent().is_some(),
+            Some(CenterTab::Chat { view, .. }) => !view.read(cx).is_draft(),
+            _ => false,
+        }
+    }
+
+    /// Tab `ix` can be snoozed: a thread that doesn't wait for the user (that
+    /// would wake it at once).
+    fn can_snooze(&self, ix: usize, cx: &App) -> bool {
+        let status = match self.tabs.get(ix) {
+            Some(CenterTab::Term(t)) => t.view.read(cx).status(),
+            Some(CenterTab::Chat { view, .. }) => view.read(cx).status(),
+            _ => return false,
+        };
+        self.agent_tab(ix, cx) && status != ActivityStatus::Blocked
+    }
+
+    /// Until when tab `id` is snoozed, its time not yet come.
+    pub fn snoozed_until(&self, id: EntityId) -> Option<u64> {
+        self.snoozed.get(&id).copied().filter(|until| *until > now_secs())
+    }
+
+    fn is_snoozed(&self, id: EntityId) -> bool {
+        self.snoozed_until(id).is_some()
+    }
+
+    /// Tab `id` woke from its snooze and wasn't seen since.
+    pub fn woke(&self, id: EntityId) -> bool {
+        self.snoozed.contains_key(&id) && !self.is_snoozed(id)
+    }
+
+    /// Put tab `id` away until `until` (Unix seconds).
+    pub fn snooze(&mut self, id: EntityId, until: u64, cx: &mut Context<Self>) {
+        self.snoozed.insert(id, until);
+        self.settled.remove(&id);
+        cx.emit(WorkspaceEvent::TabsChanged);
+        cx.notify();
+    }
+
+    /// End tab `id`'s snooze, or its "Woke" mark. Its days to settle by
+    /// itself start again.
+    pub fn wake(&mut self, id: EntityId, cx: &mut Context<Self>) {
+        if self.snoozed.remove(&id).is_some() {
+            self.last_active.insert(id, now_secs());
+            cx.emit(WorkspaceEvent::TabsChanged);
+            cx.notify();
+        }
+    }
+
+    /// The tabs shown that woke are seen.
+    pub fn see_woken(&mut self, cx: &mut Context<Self>) {
+        let seen: Vec<EntityId> = self.snoozed.keys().copied().filter(|id| self.woke(*id) && self.tab_shown(*id)).collect();
+        for id in seen {
+            self.wake(id, cx);
+        }
+    }
+
+    /// `b` opening the snooze times of tab `id`.
+    pub fn snooze_button(b: Button, ws: WeakEntity<Self>, id: EntityId) -> AnyElement {
+        b.dropdown_menu(move |menu, window, cx| {
+            let (presets, rows) = Self::snooze_rows();
+            let ws = ws.clone();
+            let items: template::MenuItems = Rc::new(move |name, entry| Self::snooze_item(&ws, id, &presets, name, entry));
+            template::menu("menu.snooze", template::Scope::new("snooze-menu").list("snoozes", rows), menu, items, window, cx)
+        })
+        .into_any_element()
+    }
+
+    /// The snooze menu's times now, and their rows.
+    fn snooze_rows() -> (Vec<crate::snooze::Preset>, Vec<template::Scope>) {
+        let presets = crate::snooze::presets(chrono::Local::now());
+        let rows = presets.iter().map(|p| template::Scope::default().var("label", p.label).var("time", p.when.clone())).collect();
+        (presets, rows)
+    }
+
+    /// What item `name` of the snooze menu does to tab `id`.
+    fn snooze_item(
+        ws: &WeakEntity<Self>,
+        id: EntityId,
+        presets: &[crate::snooze::Preset],
+        name: &str,
+        entry: Option<usize>,
+    ) -> Option<template::MenuHandler> {
+        match name {
+            "snooze" => {
+                let preset = presets.get(entry?)?.clone();
+                on_ws(ws, move |this, _, cx| {
+                    if let Some(until) = preset.wake(now_secs()) {
+                        this.snooze(id, until, cx);
+                    }
+                })
+            },
+            "snooze_custom" => {
+                let ws = ws.clone();
+                Some(Rc::new(move |_, window, cx| {
+                    let ws = ws.clone();
+                    let apply = Rc::new(move |until, _: &mut Window, cx: &mut App| {
+                        let _ = ws.update(cx, |this, cx| this.snooze(id, until, cx));
+                    });
+                    crate::snooze::ask_custom(apply, window, cx);
+                }))
+            },
+            _ => None,
+        }
+    }
+
+    /// The tab shown.
+    pub fn active_tab(&self) -> Option<EntityId> {
+        self.tabs.get(self.active).map(CenterTab::entity_id)
+    }
+
+    /// Whether tab `id` is one of its tabs.
+    pub fn has_tab(&self, id: EntityId) -> bool {
+        self.tabs.iter().any(|t| t.entity_id() == id)
+    }
+
+    /// A chat with nothing sent yet: the one shown, else the first.
+    fn draft(&self, cx: &App) -> Option<EntityId> {
+        let is = |t: &CenterTab| matches!(t, CenterTab::Chat { view, .. } if view.read(cx).is_draft());
+        self.tabs.get(self.active).filter(|t| is(t)).or_else(|| self.tabs.iter().find(|t| is(t))).map(CenterTab::entity_id)
+    }
+
+    /// New thread (⌘N): the draft there is (one per project, as in T3 Code),
+    /// else a new chat with the default agent (Claude when it has no chat).
+    pub fn new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.draft(cx) {
+            return self.show_tab(id, window, cx);
+        }
+        self.new_agent_chat(Self::draft_agent(cx), window, cx);
+    }
+
+    /// The agent a new thread begins with: the default one, Claude when that has no chat.
+    fn draft_agent(cx: &App) -> AgentId {
+        let kind = TabKind::default_tab(cx);
+        kind.agent().filter(|_| chats(&kind)).cloned().unwrap_or_else(|| AgentId::new(tern_agent::CLAUDE))
+    }
+
+    /// Shown with no tab at all, it begins a new thread by itself, as T3 Code
+    /// does. A layout of several empty panes was asked for: it stays.
+    fn fill_empty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tabs.is_empty() || self.layout.panes().len() > 1 {
+            return;
+        }
+        // After this draw, and after what else opens a tab now.
+        cx.defer_in(window, |this, window, cx| {
+            if !this.tabs.is_empty() || this.layout.panes().len() > 1 {
+                return;
+            }
+            // Not `new_agent_chat`, which may ask for the account.
+            let account = accounts::on(cx);
+            let dialog = window.focused(cx).filter(|_| window.has_active_dialog(cx));
+            this.add_chat(&Self::draft_agent(cx), &account, None, None, window, cx);
+            if let Some(focus) = dialog {
+                window.focus(&focus, cx);
+            }
+        });
+    }
+
+    /// Tab `ix` is a new thread nothing was typed in, and the only tab: closing
+    /// it would only make another.
+    fn is_lone_draft(&self, ix: usize, cx: &App) -> bool {
+        let empty = |t: &CenterTab| matches!(t, CenterTab::Chat { view, .. } if view.read(cx).is_draft() && !view.read(cx).typed(cx));
+        self.tabs.len() == 1 && self.layout.panes().len() == 1 && self.tabs.get(ix).is_some_and(empty)
+    }
+
+    /// A chat with `agent` as `account` holding `draft`, shown. It takes the
+    /// place of an empty draft here.
+    pub fn add_draft(
+        &mut self,
+        agent: &AgentId,
+        account: &str,
+        draft: Draft,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ChatView>> {
+        let old = self.tabs.iter().find_map(|t| match t {
+            CenterTab::Chat { view, .. } if view.read(cx).is_draft() && !view.read(cx).typed(cx) => Some(t.entity_id()),
+            _ => None,
+        });
+        self.add_chat(agent, account, None, None, window, cx);
+        let Some(CenterTab::Chat { view, .. }) = self.tabs.get(self.active) else { return None };
+        let view = view.clone();
+        view.update(cx, |v, cx| v.set_draft(draft, window, cx));
+        if let Some(old) = old {
+            self.drop_tab(old, window, cx);
+        }
+        Some(view)
+    }
+
+    /// Close tab `id` without asking (a draft that moved elsewhere).
+    pub fn drop_tab(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.tabs.iter().position(|t| t.entity_id() == id) {
+            self.close_tab(ix, window, cx);
+        }
+    }
+
+    /// Settle tab `id`, or bring it back to Active; kept in the session.
+    /// A settled tab is no longer pinned.
+    pub fn toggle_settle(&mut self, id: EntityId, cx: &mut Context<Self>) {
+        if self.is_settled(id, cx) {
+            self.settled.remove(&id);
+            // One that settled by itself starts its days again.
+            self.last_active.insert(id, now_secs());
+            // Back, it is first, as a new one.
+            self.ranks.insert(id, now_rank());
+        } else {
+            self.settled.insert(id);
+            self.pinned.remove(&id);
+            self.snoozed.remove(&id);
+        }
+        cx.emit(WorkspaceEvent::TabsChanged);
+        cx.notify();
+    }
+
+    /// Open what the new chat dialog picked: a chat begun with its choice,
+    /// or a terminal running the agent so (or a shell).
+    pub fn launch(&mut self, launch: Launch, window: &mut Window, cx: &mut Context<Self>) {
+        let Launch { choice, account, chat } = launch;
+        let Some(agent) = choice.agent.clone() else { return self.add_tab(TabKind::Shell, window, cx) };
+        let kind = TabKind::Agent(agent.clone());
+        let account = account.unwrap_or_else(|| accounts::on(cx));
+        if chat && chats(&kind) {
+            self.add_draft(&agent, &account, Draft::begin(agent.clone(), &choice), window, cx);
+            return;
+        }
+        let args = crate::agents::model_args(&agent, choice.model.as_deref(), choice.effort.as_deref());
+        let account = if kind.is_claude() { account } else { accounts::DEFAULT.to_owned() };
+        let ix = self.push_term(kind, None, None, None, &account, &args, window, cx);
+        self.activate(ix, window, cx);
+    }
+
+    /// Open the default tab (see `TabKind::default_tab`).
+    pub fn new_default_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_tab(TabKind::default_tab(cx), window, cx);
     }
 
     /// Show the tab with entity `id` and give it focus.
@@ -3432,7 +4556,8 @@ impl Workspace {
     }
 
     /// What tab `i` shows: its label, its name for drags, and a terminal's
-    /// activity badge.
+    /// activity badge. Whole: the tab strip cuts them (`short_label`), the
+    /// agents panel to its width.
     fn tab_info(&self, i: usize, cx: &App) -> (String, SharedString, Option<(&'static str, Hsla)>) {
         let theme = cx.theme();
         let t = match &self.tabs[i] {
@@ -3454,34 +4579,31 @@ impl Workspace {
                 return (format!("{}{dot}", s.title()), s.title().to_string().into(), None);
             },
             CenterTab::Log { .. } => return ("Git Log".into(), "Git Log".into(), None),
+            CenterTab::Panel { part, .. } => {
+                let title = crate::dock::part_title(part);
+                return (title.to_string(), title, None);
+            },
+            CenterTab::Browser { view, .. } => {
+                let title = view.read(cx).title().to_string();
+                return (title.clone(), title.into(), None);
+            },
             CenterTab::Chat { view, .. } => {
                 let v = view.read(cx);
-                let mut label = v.title().to_owned();
-                if label.chars().count() > 28 {
-                    label = label.chars().take(27).collect::<String>() + "…";
-                }
-                let badge = if v.waiting() {
-                    Some(("! ", theme.danger))
-                } else if v.busy() {
-                    Some(("● ", theme.warning))
-                } else {
-                    None
-                };
+                let label = v.title().to_owned();
+                let badge = if v.waiting() { Some(("! ", theme.danger)) } else { None };
                 return (label.clone(), format!("✦ {label}").into(), badge);
             },
         };
         let v = t.view.read(cx);
         let badge = match v.status() {
-            ActivityStatus::Working => ("● ", theme.warning),
+            // At work shows on its card in the agents panel, not on the tab.
+            ActivityStatus::Working => ("", theme.warning),
             ActivityStatus::Blocked => ("! ", theme.danger),
             ActivityStatus::Done => ("✓ ", theme.success),
             ActivityStatus::None if t.rang => ("🔔 ", theme.warning),
             ActivityStatus::None => ("", theme.success),
         };
-        let mut label = t.rename.as_ref().map_or_else(|| v.title().to_string(), |r| r.to_string());
-        if label.chars().count() > 28 {
-            label = label.chars().take(27).collect::<String>() + "…";
-        }
+        let label = t.rename.as_ref().map_or_else(|| v.title().to_string(), |r| r.to_string());
         let prefix = if t.kind.agent().is_some() { "✦ " } else { "" };
         let name = format!("{prefix}{label}").into();
         (label, name, Some(badge))
@@ -3510,6 +4632,8 @@ impl Workspace {
             CenterTab::Diff(_) => "diff",
             CenterTab::Log { .. } => "log",
             CenterTab::Chat { .. } => "chat",
+            CenterTab::Browser { .. } => "browser",
+            CenterTab::Panel { .. } => "panel",
         }
     }
 
@@ -3534,6 +4658,13 @@ impl Workspace {
                 return Some(Icon::new(AssetIcon::GitCommitHorizontal).text_color(mono).small().flex_shrink_0().into_any_element());
             },
             CenterTab::Chat { view, .. } => return Some(crate::agents::agent_icon(&view.read(cx).agent(), theme)),
+            CenterTab::Browser { .. } => {
+                return Some(Icon::new(AssetIcon::Globe).text_color(mono).small().flex_shrink_0().into_any_element());
+            },
+            CenterTab::Panel { part, .. } => {
+                let icon = Icon::default().path(template::icon_path(crate::dock::part_icon(part)));
+                return Some(icon.text_color(mono).small().flex_shrink_0().into_any_element());
+            },
         };
         let agent = t.view.read(cx).agent().or_else(|| t.kind.agent().cloned());
         Some(match agent {
@@ -3546,17 +4677,19 @@ impl Workspace {
     /// its tooltip.
     fn part_button(&self, part: &str) -> Option<(&'static str, bool, String)> {
         let shortcut = crate::platform::shortcut;
-        Some(match part {
-            "explorer" => ("folder", self.show_explorer, format!("Explorer ({})", shortcut("⌘B"))),
-            "scratches" => ("sticky-note", self.show_scratches, format!("Scratches ({})", shortcut("⌘⇧S"))),
-            "changes" => ("git-branch", self.show_changes, format!("Changes ({})", shortcut("⌘⇧G"))),
-            "shells" => ("square-terminal", self.show_shells, "Shells".to_owned()),
-            "services" => ("server", self.show_services, "Services".to_owned()),
-            "system" => ("cpu", self.show_system, "System".to_owned()),
-            "usage" => ("chart-pie", self.show_usage, "Usage".to_owned()),
-            "agents" => ("bot", self.show_agents, "Agents".to_owned()),
+        let (on, tooltip) = match part {
+            "explorer" => (self.show_explorer, format!("Explorer ({})", shortcut("⌘B"))),
+            "scratches" => (self.show_scratches, format!("Scratches ({})", shortcut("⌘⇧S"))),
+            "changes" => (self.show_changes, format!("Changes ({})", shortcut("⌘⇧G"))),
+            "shells" => (self.show_shells, "Shells".to_owned()),
+            "services" => (self.show_services, "Services".to_owned()),
+            "system" => (self.show_system, "System".to_owned()),
+            "usage" => (self.show_usage, "Usage".to_owned()),
+            "workspace_status" => (self.show_workspace_status, "Workspace Status".to_owned()),
+            "agents" => (self.show_agents, "Agents".to_owned()),
             _ => return None,
-        })
+        };
+        Some((crate::dock::part_icon(part), on, tooltip))
     }
 
     /// This workspace's values for every template: `<part>_on` says a panel
@@ -3568,6 +4701,8 @@ impl Workspace {
             ("background_status", background.into()),
             ("settings_error", settings_error.into()),
             on("explorer_on", "explorer"),
+            ("right_panel_on", self.right_panel_on(cx).into()),
+            ("right_panel_key", crate::platform::shortcut("⌘⌥B").to_string().into()),
             on("scratches_on", "scratches"),
             on("changes_on", "changes"),
             on("shells_on", "shells"),
@@ -3625,6 +4760,58 @@ impl Workspace {
         (background, settings_error.join("; "))
     }
 
+    /// Hide the panels on the right side, or show again those it hid (the
+    /// first there when none): T3 Code's right panel toggle (⌘⌥B).
+    fn toggle_right_panel(&mut self, _: &ToggleRightPanel, window: &mut Window, cx: &mut Context<Self>) {
+        let arrangement = self.arrangement(cx);
+        if self.tabs_dock.is_some() {
+            self.right_open = !self.right_open && project_features(self.floating);
+            // With no tab it lists the panels, each opened by its letter.
+            if self.right_open && self.right_tabs().0.is_empty() {
+                window.focus(&self.launcher, cx);
+            } else if !self.right_open && self.launcher.is_focused(window) {
+                self.focus_active(window, cx);
+            }
+            return self.panels_changed(cx);
+        }
+        let parts = self.right_dock_parts(arrangement.as_deref(), cx);
+        let shown: Vec<String> = parts.iter().filter(|(_, (_, on, _))| *on).map(|(p, _)| p.clone()).collect();
+        let flip = if shown.is_empty() {
+            let back: Vec<String> =
+                std::mem::take(&mut self.right_hidden).into_iter().filter(|p| parts.iter().any(|(q, _)| q == p)).collect();
+            if back.is_empty() { parts.first().map(|(p, _)| vec![p.clone()]).unwrap_or_default() } else { back }
+        } else {
+            self.right_hidden = shown.clone();
+            shown
+        };
+        for p in flip {
+            Self::strip_toggle(&p)(self, window, cx);
+        }
+    }
+
+    /// Whether a panel on the right side shows (as last laid out).
+    fn right_panel_on(&self, cx: &App) -> bool {
+        if self.tabs_dock.is_some() {
+            return self.right_open;
+        }
+        self.right_dock_parts(self.arranged.as_deref(), cx).iter().any(|(_, (_, on, _))| *on)
+    }
+
+    /// The parts in the dock named `right` (the built-in one's without an
+    /// arrangement), with their buttons.
+    fn right_dock_parts(&self, arrangement: Option<&Arrangement>, cx: &App) -> Vec<(String, (&'static str, bool, String))> {
+        let parts: Vec<String> = match arrangement {
+            Some(a) => {
+                let docked = a.docks.get("right").cloned().flatten();
+                let parts: Vec<String> = docked.iter().flat_map(|t| t.parts()).map(str::to_owned).collect();
+                a.with_group_parts(parts)
+            },
+            None => ["explorer", "changes", "scratches", "shells", "services"].map(String::from).to_vec(),
+        };
+        let widget = |p: &str| cx.try_global::<template::Templates>().is_some_and(|t| t.is_widget(p));
+        parts.into_iter().filter(|p| !widget(p)).filter_map(|p| self.part_button(&p).map(|b| (p, b))).collect()
+    }
+
     /// What the strip button of `part` does: toggle its panel.
     fn strip_toggle(part: &str) -> fn(&mut Self, &mut Window, &mut Context<Self>) {
         match part {
@@ -3634,6 +4821,7 @@ impl Workspace {
             "services" => |this, w, cx| this.toggle_services(&ToggleServices, w, cx),
             "system" => |this, w, cx| this.toggle_system(&ToggleSystem, w, cx),
             "usage" => |this, w, cx| this.toggle_usage(&ToggleUsage, w, cx),
+            "workspace_status" => |this, w, cx| this.toggle_workspace_status(&ToggleWorkspaceStatus, w, cx),
             "agents" => |this, w, cx| this.toggle_agents(&ToggleAgents, w, cx),
             _ => |this, w, cx| this.toggle_changes(&ToggleChanges, w, cx),
         }
@@ -3661,7 +4849,9 @@ impl Workspace {
             _ if side == "left" => vec!["explorer".into(), "scratches".into()],
             _ => vec!["changes".into(), "shells".into(), "services".into()],
         };
-        parts.into_iter().filter_map(|p| self.part_button(&p).map(|b| (p, b))).collect()
+        // Widgets are shown and hidden from the Widgets list, not the strips.
+        let widget = |p: &str| cx.try_global::<template::Templates>().is_some_and(|t| t.is_widget(p));
+        parts.into_iter().filter(|p| !widget(p)).filter_map(|p| self.part_button(&p).map(|b| (p, b))).collect()
     }
 
     /// The `left` tool strip, IntelliJ style (template `tool_strip.left`):
@@ -3693,21 +4883,53 @@ impl Workspace {
     }
 
     /// The values `pane.buttons` reads for pane `pane`, on `scope`.
-    fn pane_vars(&self, pane: PaneId, scope: template::Scope) -> template::Scope {
+    fn pane_vars(&self, pane: PaneId, scope: template::Scope, cx: &App) -> template::Scope {
         let shortcut = |k| crate::platform::shortcut(k).to_string();
+        let merged = crate::main_window::title_merged(cx);
         // The Claude tab it shows can switch terminal ⇄ chat.
         let switch = self.pane_active_ix(pane).and_then(|ix| self.agent_view_switch(ix));
+        // The top left pane has the button that brings the agents panel back.
+        let top_left = self.zoomed.unwrap_or_else(|| self.layout.top_left()) == pane;
+        let sidebar_hidden = !self.show_agents && project_features(self.floating) && top_left;
         scope
             .var("panes", self.layout.panes().len())
             .var("to_chat", switch == Some(true))
             .var("to_terminal", switch == Some(false))
             .var("zoomed", self.zoomed == Some(pane))
-            // The pane layout menu sits on the top right pane.
+            // The pane layout menu sits on the top right pane; with the title bar
+            // merged (macOS), the window menu too, and the top left one keeps the
+            // traffic lights' corner free when no agents panel is left of it.
             .var("corner", self.zoomed.unwrap_or_else(|| self.layout.top_right()) == pane)
+            .var("window_top", merged && (self.zoomed == Some(pane) || self.layout.rects().iter().any(|(p, r)| *p == pane && r[1] <= 0.)))
+            .var("traffic_lights", merged && sidebar_hidden)
+            .var("sidebar_hidden", sidebar_hidden)
+            .var("can_panel", project_features(self.floating))
+            .var("details_key", shortcut("⌘⇧B"))
+            .var("details_on", self.details_shown(cx).is_some())
             .var("split_key", shortcut("⌘\\"))
             .var("zoom_key", shortcut("⌘⇧↩"))
             .var("close_key", shortcut("⌘W"))
             .var("borders", self.borders())
+    }
+
+    /// The values that name the project shown (its mark, color and name), on
+    /// `scope`; none in the floating workspace, which is no project.
+    fn project_vars(&self, scope: template::Scope, cx: &App) -> template::Scope {
+        let project = if project_features(self.floating) { self.name() } else { String::new() };
+        let color = project_color(&project, cx.theme().is_dark());
+        scope
+            .var("has_project", !project.is_empty())
+            .var("project_bg", color.opacity(0.14))
+            .var("project_text", color)
+            .var("mark", monogram(&project))
+            .var("project", project)
+    }
+
+    /// The button that opens the details card; the card knows where it is.
+    fn details_button(&self, b: Button, cx: &Context<Self>) -> AnyElement {
+        let at = self.details.read(cx).button();
+        let b = b.on_click(cx.listener(|this, _, window, cx| this.toggle_details(window, cx)));
+        div().relative().child(b).child(details_card::spot(move |r| *at.borrow_mut() = r)).into_any_element()
     }
 
     /// What pane `pane`'s buttons do (`pane.buttons`, `pane.new_tab`,
@@ -3747,7 +4969,7 @@ impl Workspace {
                 this.add_tab(TabKind::Shell, window, cx);
             })),
             "pane_layout" => return Ok(Self::pane_layout_menu(b, ws.clone()).into_any_element()),
-            "new_tab" => return Ok(Self::new_tab_menu(b, ws.clone()).into_any_element()),
+            "new_tab" => return Ok(NewTabButton::new(b, ws.clone(), Some(pane)).into_any_element()),
             _ => return Err(Framed::Button(b)),
         }
         .into_any_element())
@@ -3763,66 +4985,88 @@ impl Workspace {
         })
     }
 
-    /// The new-tab button's menu on `b`.
-    pub fn new_tab_menu(b: Button, ws: WeakEntity<Self>) -> impl IntoElement {
-        b.dropdown_menu(move |menu, window, cx| {
-            let Some(this) = ws.upgrade() else { return menu };
-            let args = window_state::claude_args();
-            let flags = CLAUDE_FLAGS
-                .iter()
-                .map(|(label, flag)| {
-                    template::Scope::default().var("label", *label).var("flag", *flag).var("on", window_state::has_flag(&args, flag))
-                })
-                .collect();
-            // Claude's has its own entry, which user templates may name.
-            let chats: Vec<AgentId> = chat_agents().into_iter().filter(|a| !a.is(tern_agent::CLAUDE)).collect();
-            let chat_scopes: Vec<_> =
-                chats.iter().map(|a| template::Scope::default().var("agent", crate::agents::agent_short_name(a))).collect();
-            let files: Vec<PathBuf> = scratch::list(&scratch::dir()).into_iter().take(30).collect();
-            let names = files
-                .iter()
-                .map(|p| {
-                    template::Scope::default().var("name", p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
-                })
-                .collect();
-            let scope = this
-                .read(cx)
-                .layout_menus(template::Scope::new("new-tab"))
-                .list("flags", flags)
-                .list("chats", chat_scopes)
-                .list("kinds", scratch::kind_entries())
-                .var("scratch_count", files.len())
-                .list("scratch_files", names);
-            let ws = ws.clone();
-            let items: template::MenuItems = Rc::new(move |name, entry| match name {
-                // The menu of a folder that isn't the shown one: the action
-                // would reach the shown workspace, so open the tab in this one.
-                "workspace::NewClaudeTab" => on_ws_shown(&ws, |this, window, cx| this.add_tab(TabKind::claude(), window, cx)),
-                "workspace::NewShellTab" => on_ws_shown(&ws, |this, window, cx| this.add_tab(TabKind::Shell, window, cx)),
-                "workspace::NewScratch" => on_ws_shown(&ws, |this, window, cx| this.new_scratch("txt", window, cx)),
-                "flag" => {
-                    let (_, flag) = *CLAUDE_FLAGS.get(entry?)?;
-                    Some(Rc::new(move |_, _, _| {
-                        window_state::set_claude_args(&window_state::toggle_flag(&window_state::claude_args(), flag));
-                    }))
-                },
-                "edit_args" => on_ws(&ws, |this, window, cx| this.edit_claude_args(window, cx)),
-                "new_chat" => {
-                    let agent = chats.get(entry?)?.clone();
-                    on_ws_shown(&ws, move |this, window, cx| this.new_agent_chat(agent.clone(), window, cx))
-                },
-                "new" => {
-                    let (_, ext) = *scratch::KINDS.get(entry?)?;
-                    on_ws(&ws, move |this, window, cx| this.new_scratch(ext, window, cx))
-                },
-                "open_scratch" => {
-                    let path = files.get(entry?)?.clone();
-                    on_ws(&ws, move |this, window, cx| this.open_scratch(path.clone(), window, cx))
-                },
-                _ => Self::layout_item(&ws, name, entry),
-            });
-            template::menu("menu.new_tab", scope, menu, items, window, cx)
-        })
+    /// The menu of a tab bar's empty space (`menu.tab_bar`): the layouts,
+    /// the widgets, Claude's options.
+    fn bar_menu(ws: &WeakEntity<Self>, this: &Self, cx: &App) -> (&'static str, template::Scope, template::MenuItems) {
+        let rows = this.widget_rows(cx);
+        let widgets = rows.iter().map(|(_, _, label, on)| template::Scope::default().var("label", label.as_str()).var("on", *on)).collect();
+        let scope = this
+            .layout_menus(template::Scope::new("tab-bar"))
+            .var("has_widgets", !rows.is_empty())
+            .list("widgets", widgets)
+            .list("flags", claude_flags());
+        let ws = ws.clone();
+        let items: template::MenuItems = Rc::new(move |name, entry| match name {
+            "widget" => {
+                let part = rows.get(entry?)?.0;
+                on_ws(&ws, move |this, _, cx| this.toggle_widget(part, cx))
+            },
+            _ => Self::claude_item(&ws, name, entry).or_else(|| Self::layout_item(&ws, name, entry)),
+        });
+        ("menu.tab_bar", scope, items)
+    }
+
+    /// What the items of Claude's options in a menu do.
+    fn claude_item(ws: &WeakEntity<Self>, name: &str, entry: Option<usize>) -> Option<template::MenuHandler> {
+        match name {
+            "flag" => {
+                let (_, flag) = *CLAUDE_FLAGS.get(entry?)?;
+                Some(Rc::new(move |_, _, _| {
+                    window_state::set_claude_args(&window_state::toggle_flag(&window_state::claude_args(), flag));
+                }))
+            },
+            "edit_args" => on_ws(ws, |this, window, cx| this.edit_claude_args(window, cx)),
+            _ => None,
+        }
+    }
+
+    /// The tabs but the shown one, for the + menu's search.
+    pub fn other_tabs(&self, cx: &App) -> Vec<(EntityId, String)> {
+        let tabs = self.tabs.iter().enumerate().filter(|(i, _)| *i != self.active);
+        tabs.map(|(i, t)| (t.entity_id(), self.full_title(i, cx))).collect()
+    }
+
+    /// Tab `id`'s icon.
+    pub fn tab_mark(&self, id: EntityId, cx: &App) -> Option<AnyElement> {
+        let i = self.tabs.iter().position(|t| t.entity_id() == id)?;
+        self.tab_icon(i, None, cx)
+    }
+
+    /// Open what the + menu picked, in pane `pane` (None: the focused one).
+    pub fn open_from_menu(&mut self, open: Open, pane: Option<PaneId>, window: &mut Window, cx: &mut Context<Self>) {
+        // A tab there is shows where it is.
+        if let (Some(pane), false) = (pane, matches!(open, Open::Tab(_))) {
+            self.focus_pane_state(pane);
+        }
+        match open {
+            Open::Tab(id) => self.show_tab(id, window, cx),
+            Open::Tool(Tool::Terminal) => self.add_tab(TabKind::Shell, window, cx),
+            Open::Tool(Tool::Scratch) => self.new_scratch("txt", window, cx),
+            Open::Tool(Tool::Markdown) => self.new_scratch("md", window, cx),
+            Open::Tool(Tool::GitLog) => self.open_git_log(window, cx),
+            Open::Tool(Tool::NewChat) => window.defer(cx, |window, cx| window.dispatch_action(Box::new(crate::main_window::NewThread), cx)),
+            Open::Tool(Tool::Browser) => self.new_browser_tab(window, cx),
+            Open::Chat(agent) => self.new_agent_chat(agent, window, cx),
+            Open::Terminal(agent) => self.add_term_tab(TabKind::Agent(agent), window, cx),
+            Open::Options(agent) => {
+                let ask = crate::main_window::NewThreadWith(agent.to_string().into());
+                window.defer(cx, move |window, cx| window.dispatch_action(Box::new(ask), cx));
+            },
+            Open::Session(id) => {
+                let shown = self.tabs.iter().position(|t| matches!(t, CenterTab::Chat { view, .. } if view.read(cx).session() == id));
+                match shown {
+                    Some(ix) => self.activate(ix, window, cx),
+                    None => {
+                        let account = accounts::on(cx);
+                        self.add_chat(&AgentId::new(tern_agent::CLAUDE), &account, Some(id), None, window, cx);
+                    },
+                }
+            },
+            Open::File(path) => self.open_file(path, false, window, cx),
+            Open::Scratch(path) => self.open_scratch(path, window, cx),
+            Open::Url(url) if crate::browser::in_tab(&url, false, cx) => self.open_browser(url, window, cx),
+            Open::Url(url) => cx.open_url(&url),
+        }
     }
 
     /// The entries of a tab list for `slots`: what each is, and its values
@@ -3859,6 +5103,7 @@ impl Workspace {
                 },
                 Slot::Tab(i) => {
                     let (label, name, badge) = self.tab_info(i, cx);
+                    let (label, name) = (short_label(label), short_label(name.to_string()).into());
                     let active = self.pane_active_ix(self.pane_of(i)) == Some(i);
                     let group = self.group_of(i).and_then(|g| Some((self.group(g)?, self.group_tabs(g)?)));
                     let mut scope = template::Scope::new(format!("tab-{}", self.tabs[i].entity_id().as_u64()))
@@ -3868,6 +5113,7 @@ impl Workspace {
                         .var("grouped", group.is_some())
                         .var("close_key", close_key.clone())
                         .var("kind", self.tab_kind(i, cx))
+                        .var("lone_draft", self.is_lone_draft(i, cx))
                         .slot_opt("icon", self.tab_icon(i, mono(active), cx));
                     if let Some((b, color)) = badge.filter(|(b, _)| !b.is_empty()) {
                         scope = scope.var("badge", b.trim()).var("badge_color", color);
@@ -3894,6 +5140,7 @@ impl Workspace {
         pane: PaneId,
         entries: &[TabEntry],
         handle: &Option<DraggedPart>,
+        move_window: bool,
         (name, ix, f): (&str, Option<usize>, Framed),
     ) -> Result<AnyElement, Framed> {
         let drop_bg = |cx: &App| cx.theme().list_hover;
@@ -3902,8 +5149,16 @@ impl Workspace {
             ("root", Framed::Box(d), _) => Self::tab_menu_frame(d, pane, ws).into_any_element(),
             ("end", Framed::Box(d), _) => {
                 let d = d.id(("tabs-end", pane as usize));
-                // Its empty space drags the whole pane.
                 match handle.clone() {
+                    // With no title bar, its empty space moves the window, as a title bar's does.
+                    _ if move_window => d.on_mouse_down(MouseButton::Left, |ev, window, _| {
+                        if ev.click_count == 2 {
+                            window.titlebar_double_click();
+                        } else {
+                            window.start_window_move();
+                        }
+                    }),
+                    // Else it drags the whole pane.
                     Some(p) => d.on_drag(p, crate::dock::start_drag),
                     None => d,
                 }
@@ -3985,17 +5240,90 @@ impl Workspace {
                 } else if let Some(ix) = this.menu_tab.filter(|&ix| ix < this.tabs.len()) {
                     Self::tab_menu(ws, ix, this, cx)
                 } else {
-                    let ws = ws.clone();
-                    let items: template::MenuItems = Rc::new(move |n, e| Self::layout_item(&ws, n, e));
-                    ("menu.tab_bar", this.layout_menus(template::Scope::new("tab-bar")), items)
+                    Self::bar_menu(ws, this, cx)
                 };
                 template::menu(name, scope, menu, items, window, cx)
             })
     }
 
+    /// Pane `pane`'s header in the Title Only layout (`pane_header`, T3
+    /// Code's): the project, its tab's title (a menu of the pane's tabs and
+    /// the tab's own items), the pane's buttons.
+    fn render_pane_header(&self, pane: PaneId, cx: &mut Context<Self>) -> AnyElement {
+        let slots = self.slots_in(pane);
+        let shown = self.pane_active_ix(pane);
+        let (entries, _) = self.tab_entries(&slots, |_| None, cx);
+        let title = shown.and_then(|ix| entries.iter().find(|e| e.slot == Slot::Tab(ix))).map(|e| e.label.clone()).unwrap_or_default();
+        let scope = self.pane_vars(pane, template::Scope::new(format!("pane-header-{pane}")), cx);
+        let scope = self.project_vars(scope, cx).var("title", title);
+        let ws = cx.entity().downgrade();
+        let handle = self.pane_handle(pane, cx);
+        let merged = crate::main_window::title_merged(cx);
+        template::render(
+            "pane_header",
+            scope,
+            &mut |name, ix, f| match (name, f) {
+                ("bar", Framed::Box(d)) => Self::tab_menu_frame(d, pane, &ws).into_any_element(),
+                ("project", Framed::Box(d)) => d
+                    .id(("pane-header-project", pane as usize))
+                    .cursor_pointer()
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::main_window::NewThread), cx))
+                    .into_any_element(),
+                ("title_menu", Framed::Button(b)) => {
+                    let ws = ws.clone();
+                    let menu: Vec<(Slot, SharedString)> = entries.iter().map(|e| (e.slot, e.label.clone())).collect();
+                    b.dropdown_caret(true)
+                        .dropdown_menu(move |m, window, cx| {
+                            let tabs = menu
+                                .iter()
+                                .map(|(slot, label)| {
+                                    template::Scope::default().var("label", label.clone()).var("on", shown.map(Slot::Tab) == Some(*slot))
+                                })
+                                .collect();
+                            let slots: Vec<Slot> = menu.iter().map(|(slot, _)| *slot).collect();
+                            let (scope, inner) = match ws.upgrade() {
+                                Some(this) => {
+                                    let this = this.read(cx);
+                                    match shown.filter(|&ix| ix < this.tabs.len()) {
+                                        Some(ix) => {
+                                            let (_, scope, inner) = Self::tab_menu(&ws, ix, this, cx);
+                                            (scope.var("has_tab", true), Some(inner))
+                                        },
+                                        None => (template::Scope::new("pane-header-menu"), None),
+                                    }
+                                },
+                                None => (template::Scope::new("pane-header-menu"), None),
+                            };
+                            let ws = ws.clone();
+                            let items: template::MenuItems = Rc::new(move |name, entry| {
+                                if name == "show" {
+                                    let slot = *slots.get(entry?)?;
+                                    return on_ws(&ws, move |this, window, cx| match slot {
+                                        Slot::Group(g) => this.toggle_group(g, window, cx),
+                                        Slot::Tab(i) => this.activate(i, window, cx),
+                                    });
+                                }
+                                inner.as_ref().and_then(|f| f(name, entry))
+                            });
+                            template::menu("menu.pane_header", scope.list("tabs", tabs), m.scrollable(true), items, window, cx)
+                        })
+                        .into_any_element()
+                },
+                ("details", Framed::Button(b)) => self.details_button(b, cx),
+                (name, f) => {
+                    Self::tab_list_frame(&ws, pane, &entries, &handle, merged, (name, ix, f)).unwrap_or_else(Framed::into_any_element)
+                },
+            },
+            cx,
+        )
+    }
+
     /// Pane `pane`'s horizontal tab bar (`pane_tab_bar`): one scrolling row,
     /// or rows that wrap.
     fn render_tab_bar(&self, pane: PaneId, cx: &mut Context<Self>) -> AnyElement {
+        if window_state::tab_layout() == TabLayout::Header {
+            return self.render_pane_header(pane, cx);
+        }
         let slots = self.slots_in(pane);
         let shown = self.pane_active_ix(pane);
         let active_slot = slots.iter().position(|s| Some(*s) == shown.map(Slot::Tab)).unwrap_or(0);
@@ -4025,18 +5353,27 @@ impl Workspace {
             })
         });
         let scope = self
-            .pane_vars(pane, template::Scope::new(format!("tab-bar-{pane}")))
+            .project_vars(self.pane_vars(pane, template::Scope::new(format!("tab-bar-{pane}")), cx), cx)
+            .var("lead", project_features(self.floating) && self.zoomed.unwrap_or_else(|| self.layout.top_left()) == pane)
             .var("wrap", wrap)
             .var("overflows", overflows)
+            // With tabs, wrapped rows hold the project as their first tab's head.
+            .var("tabs", !items.is_empty())
             .list("items", items)
             .slot_opt("scrollbar", scrollbar);
         let ws = cx.entity().downgrade();
         let handle = self.pane_handle(pane, cx);
+        let merged = crate::main_window::title_merged(cx);
         template::render(
             "pane_tab_bar",
             scope,
             &mut |name, ix, f| match (name, f) {
                 ("bar", Framed::Box(d)) => Self::tab_menu_frame(d, pane, &ws).into_any_element(),
+                ("project", Framed::Box(d)) => d
+                    .id(("tab-bar-project", pane as usize))
+                    .cursor_pointer()
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(crate::main_window::NewThread), cx))
+                    .into_any_element(),
                 ("tabs", Framed::Box(d)) => {
                     // The strip only takes sideways scrolls; let a mouse wheel move it too.
                     let wheel = scroll.clone();
@@ -4082,10 +5419,328 @@ impl Workspace {
                         .anchor(Anchor::TopRight)
                         .into_any_element()
                 },
-                (name, f) => Self::tab_list_frame(&ws, pane, &entries, &handle, (name, ix, f)).unwrap_or_else(Framed::into_any_element),
+                ("details", Framed::Button(b)) => self.details_button(b, cx),
+                (name, f) => {
+                    Self::tab_list_frame(&ws, pane, &entries, &handle, merged, (name, ix, f)).unwrap_or_else(Framed::into_any_element)
+                },
             },
             cx,
         )
+    }
+
+    /// The widgets the Widgets list shows (none in the floating workspace):
+    /// each one's name, icon, label and whether it shows.
+    fn widget_rows(&self, cx: &App) -> Vec<(&'static str, &'static str, String, bool)> {
+        if self.floating {
+            return vec![];
+        }
+        let names = cx.try_global::<template::Templates>().map(|t| t.widgets()).unwrap_or_default();
+        names
+            .into_iter()
+            .filter_map(|p| {
+                let (icon, on, tooltip) = self.part_button(p)?;
+                Some((p, icon, tooltip.split(" (").next().unwrap_or_default().to_owned(), on))
+            })
+            .collect()
+    }
+
+    /// Whether there are widgets to list here.
+    pub fn has_widgets(&self, cx: &App) -> bool {
+        !self.widget_rows(cx).is_empty()
+    }
+
+    /// Shows widget `part`, or puts it away. Shown again, it is where it
+    /// was; one never placed goes next to the usage or system widget, else
+    /// at the end of the main dock.
+    pub fn toggle_widget(&mut self, part: &str, cx: &mut Context<Self>) {
+        if self.part_shown(part) {
+            self.set_shown(part, false);
+            self.panels_changed(cx);
+            return;
+        }
+        let placed = self.arrangement(cx).is_none_or(|a| a.dock_of(part).is_some() || a.floating.contains_key(part));
+        if placed {
+            self.set_shown(part, true);
+            self.panels_changed(cx);
+            return;
+        }
+        let a = self.arrangement(cx);
+        let near = ["usage", "system"].into_iter().find_map(|n| a.as_ref()?.dock_of(n).map(|d| (d.to_owned(), n)));
+        let (dock, at) = match near {
+            Some((dock, n)) => (dock, arrange::Drop::After(n.to_owned())),
+            None => ("main".to_owned(), arrange::Drop::End),
+        };
+        let kind = cx.try_global::<template::Templates>().and_then(|t| t.kind_of(part)).unwrap_or(arrange::GROUP_KIND).to_owned();
+        self.arrangement_changed(Change::Move { part: part.to_owned().into(), kind: kind.into(), dock: dock.into(), at }, cx);
+    }
+
+    /// The Widgets list (template `widgets.list`): a row per widget, whose
+    /// click shows it or puts it away and which drags it into the layout.
+    /// `pop`: the popover it is in, closed when a drag starts.
+    pub fn widgets_list(
+        ws: &WeakEntity<Self>,
+        pop: Option<WeakEntity<gpui_kit::component::popover::PopoverState>>,
+        cx: &mut App,
+    ) -> AnyElement {
+        let Some(this) = ws.upgrade() else { return div().into_any_element() };
+        let rows = this.read(cx).widget_rows(cx);
+        let locked = cx.try_global::<crate::dock::LayoutLock>().is_some_and(|l| l.0);
+        let items: Vec<template::Scope> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (part, icon, label, on))| {
+                template::Scope::new(format!("widget-{part}"))
+                    .var("part", *part)
+                    .var("icon", *icon)
+                    .var("label", label.as_str())
+                    .var("on", *on)
+                    .at(i)
+            })
+            .collect();
+        let scope = template::Scope::new("widgets.list").numbered("widgets", items);
+        template::render(
+            "widgets.list",
+            scope,
+            &mut |name, ix, f| match (name, f, ix.and_then(|i| rows.get(i))) {
+                ("widget", Framed::Box(d), Some((part, _, label, _))) => {
+                    let (ws, part_name) = (ws.clone(), *part);
+                    let d = d.id(SharedString::from(format!("widgets-list-{part}"))).cursor_pointer().on_click(move |_, _, cx| {
+                        let _ = ws.update(cx, |w, cx| w.toggle_widget(part_name, cx));
+                    });
+                    if locked {
+                        return d.into_any_element();
+                    }
+                    let kind =
+                        cx.try_global::<template::Templates>().and_then(|t| t.kind_of(part)).unwrap_or(arrange::GROUP_KIND).to_owned();
+                    let dragged = DraggedPart {
+                        part: (*part).into(),
+                        kind: kind.into(),
+                        title: label.clone().into(),
+                        floating: false,
+                        popped: false,
+                    };
+                    let pop = pop.clone();
+                    d.on_drag(dragged, move |p, at, window, cx| {
+                        // The list is over the layout: out of the way of the drop.
+                        if let Some(pop) = pop.as_ref() {
+                            let _ = pop.update(cx, |p, cx| p.dismiss(window, cx));
+                        }
+                        crate::dock::start_drag(p, at, window, cx)
+                    })
+                    .into_any_element()
+                },
+                (_, f, _) => f.into_any_element(),
+            },
+            cx,
+        )
+    }
+
+    /// The pane whose corner has the details card, and the chat it shows.
+    fn details_pane(&self) -> (PaneId, Option<&Entity<ChatView>>) {
+        let pane = self.zoomed.unwrap_or_else(|| self.layout.top_right());
+        let chat = self.pane_active_ix(pane).and_then(|ix| match &self.tabs[ix] {
+            CenterTab::Chat { view, .. } => Some(view),
+            _ => None,
+        });
+        (pane, chat)
+    }
+
+    /// Whether the details card, if open, lies over what its pane shows: a
+    /// chat with room for it makes that.
+    fn details_lies_over(&self, cx: &App) -> bool {
+        let room = details_card::room(cx);
+        !self.details_pane().1.is_some_and(|c| c.read(cx).width().is_none_or(|w| details_card::fits(w, room)))
+    }
+
+    /// The tab the details card's pane shows.
+    fn details_tab(&self) -> Option<EntityId> {
+        self.pane_active_ix(self.details_pane().0).map(|ix| self.tabs[ix].entity_id())
+    }
+
+    /// How the details card shows: over what its pane shows (true), or
+    /// beside a chat; None while it is closed.
+    fn details_shown(&self, cx: &App) -> Option<bool> {
+        if !project_features(self.floating) {
+            return None;
+        }
+        let over = self.details_lies_over(cx);
+        let on = if over { self.details_over == Some(self.details_tab()) } else { self.details_beside };
+        on.then_some(over)
+    }
+
+    /// Open or close the details card (⌘⇧B).
+    fn toggle_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !project_features(self.floating) {
+            return;
+        }
+        let (open, over) = (self.details_shown(cx).is_none(), self.details_lies_over(cx));
+        self.details.update(cx, |d, cx| if open { d.opened(over, window, cx) } else { d.closed(window, cx) });
+        if over {
+            self.details_over = open.then(|| self.details_tab());
+            cx.notify();
+        } else {
+            self.details_beside = open;
+            self.panels_changed(cx);
+        }
+    }
+
+    /// Tell the details card what it shows, and the chat beside it how much
+    /// room to leave.
+    fn sync_details(&mut self, cx: &mut Context<Self>) {
+        let shown = self.details_shown(cx);
+        if let Some(over) = shown {
+            let repos = self.shown_changes(cx).read(cx).repos().iter().map(details_card::Repo::of).collect();
+            let facts = details_card::Facts { dir: self.details_dir(cx), repos };
+            self.details.update(cx, |d, cx| d.show(facts, over, cx));
+        }
+        let beside = if shown == Some(false) { self.details_pane().1.map(Entity::entity_id) } else { None };
+        let (room, end) = (details_card::room(cx), self.details.read(cx).end());
+        for t in &self.tabs {
+            if let CenterTab::Chat { view, .. } = t {
+                let (room, end) = if beside == Some(view.entity_id()) { (room, end) } else { Default::default() };
+                view.update(cx, |v, cx| v.set_room(room, end, cx));
+            }
+        }
+    }
+
+    /// The folder the details card tells of: the worktree the Changes panel
+    /// shows (the active tab's agent works there), else the workspace's.
+    fn details_dir(&self, cx: &App) -> PathBuf {
+        match self.changes_shown(cx) {
+            ChangesPick::Worktree(w) if self.wt_changes.iter().any(|c| c.root == w) => w,
+            _ => self.root.clone(),
+        }
+    }
+
+    /// What the details card asks.
+    fn on_details(&mut self, act: &details_card::Act, window: &mut Window, cx: &mut Context<Self>) {
+        use details_card::Act;
+        self.details_over = None;
+        cx.notify();
+        match act {
+            Act::Close => {},
+            Act::Changes(root) => {
+                self.reveal_part("changes", window, cx);
+                self.shown_changes(cx).update(cx, |c, cx| c.show_repo(root, cx));
+            },
+            Act::Commit(root) => {
+                self.reveal_part("changes", window, cx);
+                let changes = self.shown_changes(cx);
+                changes.update(cx, |c, cx| c.check_only(root, cx));
+                let message = changes.read(cx).message().clone();
+                // Once it is drawn, if the panel was closed.
+                window.on_next_frame(move |window, cx| message.update(cx, |m, cx| m.focus(window, cx)));
+            },
+            Act::Log(root) => {
+                self.open_git_log(window, cx);
+                if let Some(CenterTab::Log { view, .. }) = self.tabs.get(self.active) {
+                    view.update(cx, |v, cx| v.show_repo(root, cx));
+                }
+            },
+            Act::NewBranch(git) => {
+                let git = git.clone();
+                let apply = move |this: &mut Self, name: &str, window: &mut Window, cx: &mut Context<Self>| {
+                    let name = name.trim().replace(' ', "-");
+                    if name.is_empty() {
+                        return;
+                    }
+                    this._rename = None;
+                    window.close_dialog(cx);
+                    this.focus_active(window, cx);
+                    git.update(cx, |g, cx| g.new_branch(&name, window, cx));
+                };
+                self.ask_name("New Branch", SharedString::default(), Rc::new(apply), window, cx);
+            },
+            Act::ConfirmPush(git) => self.confirm_push(git.clone(), window, cx),
+            Act::Open(row) => match row.ports.first() {
+                Some(port) => crate::browser::open(&format!("http://localhost:{port}"), false, window, cx),
+                None => self.open_service(row, window, cx),
+            },
+            Act::Services => self.reveal_part("services", window, cx),
+            Act::Run(script) => self.run_script(script.clone(), window, cx),
+        }
+    }
+
+    /// The user's scripts for the project shown.
+    fn scripts(&self, cx: &mut App) -> Vec<Script> {
+        let project = crate::new_chat::project_of(self.details_dir(cx)).0;
+        scripts::store(cx).read(cx).of(&project)
+    }
+
+    /// Run the user's `script` where the details card says: a command as a
+    /// service of its name, shown in its tab; a prompt in a new chat.
+    fn run_script(&mut self, script: Script, window: &mut Window, cx: &mut Context<Self>) {
+        let dir = self.details_dir(cx);
+        let project = crate::new_chat::project_of(dir.clone()).0;
+        scripts::store(cx).update(cx, |s, cx| s.ran(&project, script.id, cx));
+        let command = match script.does {
+            Does::Run(command) => command,
+            Does::Ask { agent, prompt } => {
+                // A chat runs in the workspace's folder, whatever worktree below it is shown.
+                let prompt = if dir == self.root { prompt } else { format!("{prompt}\n\nWork in the worktree {}.", dir.display()) };
+                let account = accounts::on(cx);
+                if let Some(chat) = self.add_chat_view(&AgentId::new(&agent), &account, None, None, window, cx) {
+                    chat.update(cx, |c, cx| c.ask(prompt, window, cx));
+                }
+                return;
+            },
+        };
+        let name = script.name;
+        self.services_view.update(cx, |s, _| s.expect(name.clone(), dir.clone()));
+        let spec = tern_mux::proto::ServiceSpec { name: name.clone(), command, cwd: dir, by: None, started: 0 };
+        cx.spawn_in(window, async move |this, cx| {
+            let ran = cx.background_spawn(async move { crate::agent_cli::run_script(spec) }).await;
+            let _ = this.update_in(cx, |this, window, cx| match ran {
+                Ok((id, ended)) => {
+                    // The tab that showed how it ended last time gives way.
+                    if let Some(ix) = ended.and_then(|old| this.mux_ids(cx).iter().position(|i| *i == Some(old))) {
+                        let old = this.tabs[ix].entity_id();
+                        this.show_session(id, name, window, cx);
+                        this.drop_tab(old, window, cx);
+                    } else {
+                        this.show_session(id, name, window, cx);
+                    }
+                },
+                Err(e) => {
+                    window.push_notification(Notification::error(e).title(format!("Could not run {name}")).autohide(false), cx);
+                },
+            });
+        })
+        .detach();
+    }
+
+    /// Ask before pushing to the default branch.
+    fn confirm_push(&mut self, row: Entity<GitRow>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((branch, remote, ahead)) = row.read(cx).to_push() else { return };
+        let commits = if ahead == 1 { "1 commit".to_owned() } else { format!("{ahead} commits") };
+        let scope = move || {
+            template::Scope::new("push-default").var("branch", branch.clone()).var("remote", remote.clone()).var("commits", commits.clone())
+        };
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let footer = template::render(
+                "dialog.push_default.footer",
+                scope(),
+                &mut |n, _, f| match (n, f) {
+                    ("cancel", Framed::Button(b)) => b.on_click(|_, window, cx| window.close_dialog(cx)).into_any_element(),
+                    ("ok", Framed::Button(b)) => {
+                        let row = row.clone();
+                        b.on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            row.update(cx, |g, cx| g.run(git_row::Act::Push, window, cx));
+                        })
+                        .into_any_element()
+                    },
+                    (_, f) => f.into_any_element(),
+                },
+                cx,
+            );
+            let scope = scope.clone();
+            dialog
+                .w(style::dialog_width(false, cx))
+                .title("Push to the Default Branch")
+                .content(move |c, _, cx| c.child(template::render_plain("dialog.push_default", scope(), cx)))
+                .footer(footer)
+        });
     }
 
     /// Pane `pane`'s tabs as a list down its left (`vertical_tabs`), like
@@ -4099,7 +5754,7 @@ impl Workspace {
             scroll.scroll_to_item(active_slot);
         }
         let (entries, items) = self.tab_entries(&slots, |_| None, cx);
-        let scope = self.pane_vars(pane, template::Scope::new(format!("vertical-tabs-{pane}"))).list("items", items);
+        let scope = self.pane_vars(pane, template::Scope::new(format!("vertical-tabs-{pane}")), cx).list("items", items);
         let ws = cx.entity().downgrade();
         let handle = self.pane_handle(pane, cx);
         template::render(
@@ -4107,7 +5762,10 @@ impl Workspace {
             scope,
             &mut |name, ix, f| match (name, f) {
                 ("list", Framed::Box(d)) => d.id(("vtabs", pane as usize)).overflow_y_scroll().track_scroll(&scroll).into_any_element(),
-                (name, f) => Self::tab_list_frame(&ws, pane, &entries, &handle, (name, ix, f)).unwrap_or_else(Framed::into_any_element),
+                ("details", Framed::Button(b)) => self.details_button(b, cx),
+                (name, f) => {
+                    Self::tab_list_frame(&ws, pane, &entries, &handle, false, (name, ix, f)).unwrap_or_else(Framed::into_any_element)
+                },
             },
             cx,
         )
@@ -4122,6 +5780,9 @@ impl Workspace {
         let own = this.group_of(ix);
         let others: Vec<&TabGroup> = this.groups.iter().filter(|g| Some(g.id) != own).collect();
         let ids: Vec<u64> = others.iter().map(|g| g.id).collect();
+        let id = tab.entity_id();
+        let thread = this.agent_tab(ix, cx);
+        let (presets, snooze_rows) = if thread { Self::snooze_rows() } else { Default::default() };
         let groups = others.iter().map(|g| template::Scope::default().var("title", g.title()).var("color", group_color(g.color))).collect();
         let scope = template::Scope::new("tab-menu")
             .var("others", siblings.len() >= 2)
@@ -4138,6 +5799,12 @@ impl Workspace {
             .var("diff_file", matches!(tab, CenterTab::Diff(_)) && path.as_ref().is_some_and(|p| p.is_file()))
             .var("has_path", path.is_some())
             .var("reveal", crate::platform::REVEAL)
+            .var("thread", thread)
+            .var("pinned", this.pinned.contains(&id))
+            .var("settled", this.is_settled(id, cx))
+            .var("snoozed", this.is_snoozed(id))
+            .var("can_snooze", this.can_snooze(ix, cx))
+            .list("snoozes", snooze_rows)
             .list("groups", groups)
             .list("layouts", tab_layout_entries());
         let ws = ws.clone();
@@ -4154,6 +5821,10 @@ impl Workspace {
                     return on_ws(&ws, move |this, _, cx| this.add_to_group(ix, id, cx));
                 },
                 "remove_from_group" => Self::remove_from_group,
+                "snooze" | "snooze_custom" => return Self::snooze_item(&ws, id, &presets, name, entry),
+                "wake" => return on_ws(&ws, move |this, _, cx| this.wake(id, cx)),
+                "pin" => return on_ws(&ws, move |this, _, cx| this.toggle_pin(id, cx)),
+                "settle" => return on_ws(&ws, move |this, _, cx| this.toggle_settle(id, cx)),
                 "rename" => Self::rename_tab,
                 "mute" => Self::toggle_mute,
                 "switch_view" => Self::switch_agent_view,
@@ -4425,6 +6096,7 @@ impl Workspace {
             let parts: Vec<(&str, &str)> = parts.iter().map(|(n, k)| (*n, k.as_str())).collect();
             let center = templates.pane_dock(PANES).parts;
             self.arrange_problems = self.arrangements.fit(&key, &docks, &parts, &center);
+            self.tabs_dock = docks.iter().find(|d| d.tabbed).map(|d| d.name.clone());
             self.docks_epoch += 1;
         }
         if self.arranged.is_none() {
@@ -4448,19 +6120,12 @@ impl Workspace {
                 // The splits' sizes were the old parts'.
                 self.docks_epoch += 1;
                 // A part moved by hand is one the user wants to see.
-                match &*part {
-                    "explorer" => self.show_explorer = true,
-                    "scratches" => self.show_scratches = true,
-                    "changes" => self.show_changes = true,
-                    "shells" => self.show_shells = true,
-                    "services" => self.show_services = true,
-                    "system" => self.show_system = true,
-                    "usage" => self.show_usage = true,
-                    "agents" => self.show_agents = true,
-                    _ => {},
-                }
+                self.set_shown(&part, true);
             },
             Change::Resize { dock, path, sizes } => a.set_sizes(&dock, &path, &sizes),
+            Change::Hide { part } => self.set_shown(&part, false),
+            // `layout_changed`'s.
+            Change::Show { .. } | Change::ToEditor { .. } => return,
             Change::Activate { dock, path, part } => {
                 if !a.set_active(&dock, &path, &part) {
                     return;
@@ -4539,17 +6204,7 @@ impl Workspace {
                 self.layout.split_leaf(&target, leaf, edge);
                 self.layout_epoch += 1;
                 self.zoomed = None;
-                match &*part {
-                    "explorer" => self.show_explorer = true,
-                    "scratches" => self.show_scratches = true,
-                    "changes" => self.show_changes = true,
-                    "shells" => self.show_shells = true,
-                    "services" => self.show_services = true,
-                    "system" => self.show_system = true,
-                    "usage" => self.show_usage = true,
-                    "agents" => self.show_agents = true,
-                    _ => {},
-                }
+                self.set_shown(&part, true);
             },
         }
         self.arrangements.touch(&key);
@@ -4583,7 +6238,8 @@ impl Workspace {
         }
     }
 
-    /// Starts or ends editing the layout: only then do panels drag.
+    /// Starts or ends editing the layout: only then are panel groups added
+    /// and whole panels drag (their headers and tabs drag any time).
     pub fn toggle_edit_layout(&mut self, _: &ToggleEditLayout, _: &mut Window, cx: &mut Context<Self>) {
         let on = !crate::dock::editing(cx);
         cx.set_global(crate::dock::LayoutEdit(on));
@@ -4724,8 +6380,24 @@ impl Workspace {
         }
     }
 
+    /// Shows or hides `part` (a panel or a widget; it keeps its place).
+    pub(crate) fn set_shown(&mut self, part: &str, on: bool) {
+        match part {
+            "explorer" => self.show_explorer = on,
+            "scratches" => self.show_scratches = on,
+            "changes" => self.show_changes = on,
+            "shells" => self.show_shells = on,
+            "services" => self.show_services = on,
+            "system" => self.show_system = on,
+            "usage" => self.show_usage = on,
+            "workspace_status" => self.show_workspace_status = on && !self.floating,
+            "agents" => self.show_agents = on,
+            _ => {},
+        }
+    }
+
     /// Whether `part` shows (its strip button is on).
-    fn part_shown(&self, part: &str) -> bool {
+    pub(crate) fn part_shown(&self, part: &str) -> bool {
         match part {
             "explorer" => self.show_explorer,
             "scratches" => self.show_scratches,
@@ -4734,30 +6406,36 @@ impl Workspace {
             "services" => self.show_services,
             "system" => self.show_system,
             "usage" => self.show_usage,
+            "workspace_status" => self.show_workspace_status,
             "agents" => self.show_agents,
             _ => true,
         }
     }
 
     /// The values and slots the parts are drawn with, here or in windows of their own.
-    pub fn part_scope(&self) -> template::Scope {
+    pub fn part_scope(&self, cx: &App) -> template::Scope {
+        // One in a tab of the editor is there, and nowhere else.
+        let shows = |part: &str| self.part_shown(part) && self.panel_tab(part).is_none();
         template::Scope::new(format!("workspace-{}", self.docks_epoch))
-            .var("explorer", self.show_explorer)
-            .var("scratches", self.show_scratches)
-            .var("changes", self.show_changes)
-            .var("shells", self.show_shells)
-            .var("services", self.show_services)
+            .var("explorer", shows("explorer"))
+            .var("scratches", shows("scratches"))
+            .var("changes", shows("changes"))
+            .var("shells", shows("shells"))
+            .var("services", shows("services"))
+            .var("right_panel", self.right_open)
             .var("system", self.show_system)
             .var("usage", self.show_usage)
-            .var("agents", self.show_agents)
+            .var("workspace_status", self.show_workspace_status)
+            .var("agents", shows("agents"))
             .var("path", self.root.display().to_string())
             .slot("explorer", self.tree.clone().cached(cache_layout()))
             .slot("scratches", self.scratches.clone().cached(cache_layout()))
-            .slot("changes", self.changes.clone().cached(cache_layout()))
+            .slot("changes", self.changes_panel(cx).cached(cache_layout()))
             .slot("shells", self.shells.clone().cached(cache_layout()))
             .slot("services", self.services_view.clone().cached(cache_layout()))
             .slot("system", self.system.clone().cached(cache_layout()))
             .slot("usage", self.usage.clone().cached(cache_layout()))
+            .slot("workspace_status", self.status_widget.clone().cached(cache_layout()))
             // Cached like the others: drawn again when its window or a
             // workspace changes (`AgentsView` observes them), not with every
             // frame a terminal draws.
@@ -4767,17 +6445,17 @@ impl Workspace {
     /// `part_scope` with the arrangement, for drawing a part outside the
     /// docks (among the panes, in a window of its own): a panel group draws
     /// the panels in it, and takes drops, as in a dock.
-    pub fn arranged_scope(&self, me: WeakEntity<Self>) -> template::Scope {
-        let scope = self.part_scope();
+    pub fn arranged_scope(&self, me: WeakEntity<Self>, cx: &App) -> template::Scope {
+        let scope = self.part_scope(cx);
         let Some(a) = self.arranged.clone() else { return scope };
-        let on_change: OnChange = Rc::new(move |change, _, cx| {
-            let _ = me.update(cx, |this, cx| this.arrangement_changed(change, cx));
+        let on_change: OnChange = Rc::new(move |change, window, cx| {
+            let _ = me.update(cx, |this, cx| this.layout_changed(change, window, cx));
         });
         scope.docks(a, on_change)
     }
 
     /// The agents panel to draw: its window's.
-    pub fn set_agents(&mut self, agents: AnyView) {
+    pub fn set_agents(&mut self, agents: Entity<AgentsView>) {
         self.agents = Some(agents);
     }
 
@@ -4807,19 +6485,123 @@ impl Workspace {
         cx.notify();
     }
 
-    fn toggle_explorer(&mut self, _: &ToggleExplorer, _: &mut Window, cx: &mut Context<Self>) {
-        self.show_explorer = !self.show_explorer;
+    /// The tab of the editor that holds panel `part`.
+    fn panel_tab(&self, part: &str) -> Option<usize> {
+        self.tabs.iter().position(|t| matches!(t, CenterTab::Panel { part: p, .. } if *p == part))
+    }
+
+    /// Whether `part` is one of the right panel's tabs (put away or not).
+    fn in_tabs(&mut self, part: &str, cx: &App) -> bool {
+        let Some(a) = self.arrangement(cx) else { return false };
+        self.tabs_dock.as_ref().and_then(|d| a.docks.get(d)).is_some_and(|t| t.as_ref().is_some_and(|t| t.has(part)))
+    }
+
+    /// The right panel's tabs that show here, and which of them is on top.
+    fn right_tabs(&self) -> (Vec<String>, usize) {
+        let tree = self.tabs_dock.as_ref().and_then(|d| self.arranged.as_ref()?.docks.get(d)?.clone());
+        let shown = |p: &str| self.part_shown(p) && self.panel_tab(p).is_none();
+        match tree.and_then(|t| arrange::shown(&t, &shown)) {
+            Some(arrange::Shown::Stack { parts, active, .. }) => (parts, active),
+            Some(arrange::Shown::Part(p)) => (vec![p], 0),
+            _ => (vec![], 0),
+        }
+    }
+
+    /// Shows panel `part` wherever it is: its tab in the right panel, which
+    /// opens, or its tab in the editor.
+    fn reveal_part(&mut self, part: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let was = self.part_shown(part);
+        self.set_shown(part, true);
+        if let Some(ix) = self.panel_tab(part) {
+            return self.activate(ix, window, cx);
+        }
+        let open = self.right_open;
+        if self.in_tabs(part, cx)
+            && let Some(dock) = self.tabs_dock.clone()
+        {
+            self.right_open = true;
+            self.arrangement_changed(Change::Activate { dock: dock.into(), path: vec![], part: part.to_owned().into() }, cx);
+        }
+        if !was || open != self.right_open {
+            self.panels_changed(cx);
+        }
+    }
+
+    /// Puts panel `part` away; the right panel closes after its last tab.
+    fn hide_part(&mut self, part: &str, cx: &mut Context<Self>) {
+        self.set_shown(part, false);
+        if self.in_tabs(part, cx) && self.right_tabs().0.is_empty() {
+            self.right_open = false;
+        }
         self.panels_changed(cx);
     }
 
-    fn toggle_changes(&mut self, _: &ToggleChanges, _: &mut Window, cx: &mut Context<Self>) {
-        self.show_changes = !self.show_changes;
-        self.panels_changed(cx);
+    /// What `part`'s key and buttons do: show it, or put it away when it
+    /// shows. In the right panel that closes the panel, which keeps its tabs.
+    fn toggle_part(&mut self, part: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.panel_tab(part) {
+            if self.active == ix {
+                self.close_tab(ix, window, cx);
+                return self.reveal_part(part, window, cx);
+            }
+            return self.activate(ix, window, cx);
+        }
+        if !self.in_tabs(part, cx) {
+            self.set_shown(part, !self.part_shown(part));
+            return self.panels_changed(cx);
+        }
+        let (tabs, active) = self.right_tabs();
+        if self.right_open && tabs.get(active).is_some_and(|p| p == part) {
+            self.right_open = false;
+            return self.panels_changed(cx);
+        }
+        self.reveal_part(part, window, cx);
     }
 
-    fn toggle_scratches(&mut self, _: &ToggleScratches, _: &mut Window, cx: &mut Context<Self>) {
-        self.show_scratches = !self.show_scratches;
-        self.panels_changed(cx);
+    /// Opens panel `part` as a tab of the editor, or shows the one there is.
+    fn open_panel_tab(&mut self, part: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ix) = self.panel_tab(part) {
+            return self.activate(ix, window, cx);
+        }
+        let Some(part) = crate::panel_tab::named(part).filter(|_| project_features(self.floating)) else { return };
+        let view = cx.new(PanelTab::new);
+        let ix = self.push_tab(CenterTab::Panel { part, view });
+        self.activate(ix, window, cx);
+    }
+
+    /// What the user did to the docks, with a window to do it in.
+    fn layout_changed(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
+        match change {
+            Change::Show { part } => {
+                // Picked in the right panel: there it goes, from the editor too.
+                if let Some(ix) = self.panel_tab(&part) {
+                    self.close_tab(ix, window, cx);
+                }
+                self.reveal_part(&part, window, cx);
+            },
+            Change::ToEditor { part } => {
+                self.open_panel_tab(&part, window, cx);
+                // Nothing left beside it.
+                if self.right_tabs().0.is_empty() {
+                    self.right_open = false;
+                }
+                self.panels_changed(cx);
+            },
+            Change::Hide { part } => self.hide_part(&part, cx),
+            change => self.arrangement_changed(change, cx),
+        }
+    }
+
+    fn toggle_explorer(&mut self, _: &ToggleExplorer, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_part("explorer", window, cx);
+    }
+
+    fn toggle_changes(&mut self, _: &ToggleChanges, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_part("changes", window, cx);
+    }
+
+    fn toggle_scratches(&mut self, _: &ToggleScratches, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_part("scratches", window, cx);
     }
 
     /// Show the command palette, or Search in Files.
@@ -4829,6 +6611,8 @@ impl Workspace {
             return;
         }
         let p = self.palette(window, cx);
+        let scripts = self.scripts(cx).into_iter().map(|s| s.name).collect();
+        p.update(cx, |p, _| p.set_scripts(scripts));
         palette::open(&p, mode, window, cx);
     }
 
@@ -4874,14 +6658,12 @@ impl Workspace {
         }
     }
 
-    fn toggle_shells(&mut self, _: &ToggleShells, _: &mut Window, cx: &mut Context<Self>) {
-        self.show_shells = !self.show_shells;
-        self.panels_changed(cx);
+    fn toggle_shells(&mut self, _: &ToggleShells, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_part("shells", window, cx);
     }
 
-    fn toggle_services(&mut self, _: &ToggleServices, _: &mut Window, cx: &mut Context<Self>) {
-        self.show_services = !self.show_services;
-        self.panels_changed(cx);
+    fn toggle_services(&mut self, _: &ToggleServices, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_part("services", window, cx);
     }
 
     fn toggle_system(&mut self, _: &ToggleSystem, _: &mut Window, cx: &mut Context<Self>) {
@@ -4889,13 +6671,25 @@ impl Workspace {
         self.panels_changed(cx);
     }
 
-    /// Show the system panel with its Resources card open.
+    /// Open the Resources card over the agents panel's foot; without that
+    /// panel (the floating workspace), over the System widget.
     fn show_resources(&mut self, _: &ShowResources, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(agents) = self.agents.clone() {
+            if !self.show_agents {
+                self.show_agents = true;
+                self.panels_changed(cx);
+            }
+            return agents.read(cx).system().update(cx, |s, cx| s.open_card(cx));
+        }
         if !self.show_system {
             self.show_system = true;
             self.panels_changed(cx);
         }
         self.system.update(cx, |s, cx| s.open_card(cx));
+    }
+
+    fn toggle_workspace_status(&mut self, _: &ToggleWorkspaceStatus, _: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_widget("workspace_status", cx);
     }
 
     fn toggle_usage(&mut self, _: &ToggleUsage, _: &mut Window, cx: &mut Context<Self>) {
@@ -4949,6 +6743,97 @@ impl Workspace {
     }
 
     /// Add `tab` at the end, in the focused pane; its index.
+    /// Opens `url` in a browser tab: the one already showing it, else a
+    /// new one in the focused pane.
+    pub fn open_browser(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self.tabs.iter().position(|t| matches!(t, CenterTab::Browser { view, .. } if view.read(cx).url() == url));
+        match existing {
+            Some(ix) => self.activate(ix, window, cx),
+            None => self.add_browser(url, window, cx),
+        }
+    }
+
+    fn on_open_browser(&mut self, action: &crate::browser::OpenBrowser, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_browser(action.0.to_string(), window, cx);
+    }
+
+    /// A new blank browser tab, shown, its address field taking the keys.
+    fn new_browser_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.new(|cx| crate::browser::BrowserView::new(crate::browser::BLANK.to_owned(), window, cx));
+        self.push_browser(view.clone(), window, cx);
+        // After the tab takes focus, which hands the keys to its page.
+        window.defer(cx, move |window, cx| view.update(cx, |v, cx| v.type_address(window, cx)));
+    }
+
+    /// A new browser tab loading `url`, shown.
+    fn add_browser(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.new(|cx| crate::browser::BrowserView::new(url, window, cx));
+        self.push_browser(view, window, cx);
+    }
+
+    fn push_browser(&mut self, view: Entity<crate::browser::BrowserView>, window: &mut Window, cx: &mut Context<Self>) {
+        let _sub = cx.subscribe_in(&view, window, Self::on_browser_event);
+        let ix = self.push_tab(CenterTab::Browser { view, _sub });
+        self.activate(ix, window, cx);
+    }
+
+    fn on_browser_event(
+        &mut self,
+        view: &Entity<crate::browser::BrowserView>,
+        ev: &crate::browser::BrowserEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::browser::BrowserEvent;
+        match ev {
+            BrowserEvent::Changed => cx.notify(),
+            #[cfg(target_os = "macos")]
+            BrowserEvent::Pressed => {
+                if let Some(ix) = self.tabs.iter().position(|t| t.entity_id() == view.entity_id()) {
+                    let pane = self.pane_of(ix);
+                    self.focus_pane(pane, window, cx);
+                }
+            },
+            BrowserEvent::OpenTab(url) => self.add_browser(url.clone(), window, cx),
+            #[cfg(target_os = "macos")]
+            BrowserEvent::Popup(popup) => {
+                if let Some((url, popup, inbox)) = popup.borrow_mut().take() {
+                    let view = cx.new(|cx| crate::browser::BrowserView::adopt(url, popup, inbox, window, cx));
+                    self.push_browser(view, window, cx);
+                }
+            },
+            BrowserEvent::Close => {
+                if let Some(ix) = self.tabs.iter().position(|t| t.entity_id() == view.entity_id()) {
+                    self.close_tab(ix, window, cx);
+                }
+            },
+        }
+    }
+
+    /// Shows the pages of the browser tabs the panes show, and hides every
+    /// other one: all of them when the workspace is not drawn (`drawn`
+    /// false, or [`Self::hide_pages`]). A page is a native view, which
+    /// does not go away with the element that laid it out.
+    fn present_pages(&mut self, drawn: bool, cx: &mut Context<Self>) {
+        let shown: Vec<_> = self
+            .tabs
+            .iter()
+            .filter_map(|t| match t {
+                CenterTab::Browser { view, .. } => Some((view.clone(), drawn && self.tab_shown(view.entity_id()))),
+                _ => None,
+            })
+            .collect();
+        for (view, shown) in shown {
+            view.update(cx, |v, cx| v.set_shown(shown, cx));
+        }
+    }
+
+    /// Hides every browser tab's page: the window no longer draws this
+    /// workspace.
+    pub fn hide_pages(&mut self, cx: &mut Context<Self>) {
+        self.present_pages(false, cx);
+    }
+
     fn push_tab(&mut self, tab: CenterTab) -> usize {
         self.tab_pane.insert(tab.entity_id(), self.focused);
         self.tabs.push(tab);
@@ -5297,6 +7182,8 @@ impl Workspace {
             Some(CenterTab::Scratch { view: s, .. }) => s.clone().cached(cache_layout()).into_any_element(),
             Some(CenterTab::Log { view, .. }) => view.clone().cached(cache_layout()).into_any_element(),
             Some(CenterTab::Chat { view, .. }) => view.clone().into_any_element(),
+            Some(CenterTab::Browser { view, .. }) => view.clone().into_any_element(),
+            Some(CenterTab::Panel { part, view }) => self.render_panel_tab(part, view, cx),
             None => self.empty_pane(pane, cx).into_any_element(),
         };
         let scope = template::Scope::new(format!("pane-{pane}"))
@@ -5307,6 +7194,7 @@ impl Workspace {
             .var("tabs", self.pane_tabs(pane).len())
             .var("borders", self.borders())
             .slot("content", content)
+            .slot_opt("details", (pane == self.details_pane().0 && self.details_shown(cx).is_some()).then(|| self.details.clone()))
             .slot_opt("drop_overlay", self.drops_on_panes(cx).map(|dock| self.drop_overlay(pane, dock, cx)));
         let scope = if vertical {
             scope.slot("vertical_tabs", self.render_vertical_tabs(pane, cx))
@@ -5362,10 +7250,17 @@ impl Workspace {
         cx.try_global::<ActiveDrag>().and_then(|d| d.0.as_ref()).is_some_and(|p| p.kind != "pane")
     }
 
+    /// Panel `part` in a tab of the editor.
+    fn render_panel_tab(&self, part: &'static str, view: &Entity<PanelTab>, cx: &mut Context<Self>) -> AnyElement {
+        let body = template::render_part(part, self.arranged_scope(cx.entity().downgrade(), cx).var(part, true), cx);
+        let focus = view.focus_handle(cx);
+        div().track_focus(&focus).size_full().flex().flex_col().min_w_0().min_h_0().child(body).into_any_element()
+    }
+
     /// Part `name` among the panes, drawn as in a dock, with drop zones on
     /// its sides while a tab, a pane or a panel the pane dock takes is dragged.
     fn render_center_part(&self, name: &str, cx: &mut Context<Self>) -> AnyElement {
-        let body = template::render_part(name, self.arranged_scope(cx.entity().downgrade()), cx);
+        let body = template::render_part(name, self.arranged_scope(cx.entity().downgrade(), cx), cx);
         let d = div().relative().size_full().flex().flex_col().min_w_0().min_h_0().child(body);
         let Some(dock) = self.drops_on_panes(cx).filter(|d| d.edges) else { return d.into_any_element() };
         let own = cx.try_global::<ActiveDrag>().and_then(|d| d.0.as_ref()).is_some_and(|p| *p.part == *name);
@@ -5564,6 +7459,8 @@ impl Workspace {
                             CenterTab::Diff(d) => format!("diff:{}", d.read(cx).path().display()),
                             CenterTab::Log { view, .. } => format!("git_log:{}", view.read(cx).root().display()),
                             CenterTab::Chat { view, .. } => format!("chat:{}", view.read(cx).session()),
+                            CenterTab::Browser { view, .. } => format!("browser:{}", view.read(cx).url()),
+                            CenterTab::Panel { part, .. } => format!("panel:{part}"),
                             CenterTab::Scratch { view: s, .. } => {
                                 let s = s.read(cx);
                                 format!("scratch:{}{}", s.path().display(), if s.is_dirty() { "*" } else { "" })
@@ -5877,12 +7774,18 @@ impl Workspace {
                         view.update(cx, |v, cx| v.debug_send(arg, window, cx));
                         "ok".into()
                     },
+                    "chat-type" => {
+                        view.update(cx, |v, cx| v.debug_type(arg, window, cx));
+                        "ok".into()
+                    },
                     "chat-state" => view.read(cx).debug_state(cx),
                     "chat-trust" => {
                         view.update(cx, |v, cx| v.debug_trust(cx));
                         "ok".into()
                     },
                     "chat-mode" => view.update(cx, |v, cx| v.debug_mode(arg, cx)),
+                    "chat-effort" => view.update(cx, |v, cx| v.debug_effort(arg, cx)),
+                    "chat-rewind" => view.update(cx, |v, cx| v.debug_rewind(arg, window, cx)),
                     // Click button NAME on the last open request (`allow`, `deny`, ...).
                     "chat-answer" => view.update(cx, |v, cx| v.debug_answer(arg, cx)),
                     _ => format!("error: unknown command {name:?}"),
@@ -5940,7 +7843,10 @@ impl Workspace {
                     _ => "error: file-at REL LINE COL".into(),
                 }
             },
-            "context-state" => format!("{:?}", self.usage.read(cx).context()),
+            "context-state" => match self.shown_chat() {
+                Some(chat) => format!("{:?}", chat.read(cx).context_shown()),
+                None => format!("{:?}", self.usage.read(cx).context()),
+            },
             "context-hand-off" => {
                 self.hand_off(cx);
                 "ok".into()
@@ -5960,6 +7866,12 @@ impl Workspace {
                 self.open_file(path, true, window, cx);
                 "ok".into()
             },
+            // What a click on web link URL does (`browser::open`).
+            cmd if cmd.starts_with("browser-open ") => {
+                let url = cmd["browser-open ".len()..].trim().to_owned();
+                crate::browser::open(&url, false, window, cx);
+                "ok".into()
+            },
             other => format!("error: unknown command {other:?}"),
         }
     }
@@ -5974,20 +7886,25 @@ impl Workspace {
         self.worktree.as_ref().map(|(main, branch)| (main.as_path(), branch.as_deref()))
     }
 
-    /// When the folder is a repository's main checkout, or a root: the
-    /// worktrees Tern made of it, by folder name.
-    pub fn tern_worktrees(&self) -> &[KnownWorktree] {
-        &self.tern_worktrees
+    /// The worktrees Tern made below the folder, as last read.
+    pub fn worktrees_below(&self) -> &[tern_fs::root_worktree::Below] {
+        &self.below
     }
 
-    /// When the folder is a root worktree: its repositories.
-    pub fn worktree_repos(&self) -> &[PathBuf] {
-        &self.worktree_repos
+    /// The worktree below the folder the agent of tab `id` works in.
+    pub fn tab_worktree(&self, id: EntityId) -> Option<&Path> {
+        self.tabs.iter().find(|t| t.entity_id() == id)?.works()?.worktree.as_deref()
     }
 
     /// When the folder is a root: its repositories.
     pub fn repos_below(&self) -> &[PathBuf] {
         &self.repos_below
+    }
+
+    /// Whether worktrees can be made of the folder: a repository's
+    /// checkout, or a folder of repositories (not a worktree itself).
+    pub fn makes_worktrees(&self) -> bool {
+        self.worktree.is_none() && (self.in_repo || !self.repos_below.is_empty())
     }
 
     /// Read what the folder is a worktree of, and of what repositories.
@@ -6006,9 +7923,28 @@ impl Workspace {
 
     /// Read [`Self::tern_worktrees`] again (one was made or removed).
     pub fn refresh_worktrees(&mut self, cx: &mut Context<Self>) {
+        // A worktree removed: its agents work in the folder again.
+        let mut gone = false;
+        for works in self.tabs.iter_mut().filter_map(CenterTab::works_mut) {
+            if works.worktree.as_ref().is_some_and(|w| !w.exists()) {
+                *works = WorksIn::default();
+                gone = true;
+            }
+        }
+        if gone {
+            self.prune_worktree_changes();
+            cx.emit(WorkspaceEvent::TabsChanged);
+        }
+        if let Some((_, ChangesPick::Worktree(w))) = &self.changes_pick
+            && !w.exists()
+        {
+            self.changes_pick = None;
+        }
+        self.read_below(cx);
         if self.worktree.is_none() {
             self.tern_worktrees = tern_worktrees_of(&self.root);
             self.repos_below = repos_below(&self.root);
+            self.in_repo = tern_fs::git::repo_for(&self.root).is_some();
             cx.notify();
         } else {
             self.read_worktree();
@@ -6099,16 +8035,21 @@ pub type TitleClick = Rc<dyn Fn(&mut Window, &mut App)>;
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !project_features(self.floating) {
+            // Drawn: in a window's panes, or in its place.
+            self.present_pages(true, cx);
+            self.fill_empty(window, cx);
             return self.render_floating(cx).into_any_element();
         }
-        let _ = window;
+        // The floating workspace, shown here, takes the panes' place.
+        let guest_here = crate::floating::shown_here(window.window_handle(), cx).is_some_and(|f| f.entity_id() != cx.entity_id());
+        self.present_pages(!guest_here, cx);
+        if !guest_here {
+            self.fill_empty(window, cx);
+        }
         // Its agents' shells come and go with their tabs (a terminal tells
         // of a change by notifying this): the panel redraws only on a change.
         let shells = self.shell_rows(cx);
         self.shells.update(cx, |s, cx| s.set(shells, cx));
-        // The services name the agent that started each.
-        let agents = self.agent_names(cx);
-        self.services_view.update(cx, |s, cx| s.set_agents(agents, cx));
         // A drag that ended outside every drop target leaves these behind.
         if !cx.has_active_drag() {
             self.tab_drag = false;
@@ -6125,25 +8066,36 @@ impl Render for Workspace {
             }
         }
         self.sync_panes();
+        self.sync_details(cx);
         let arrangement = self.arrangement(cx);
         // The parts the arrangement puts among the panes, and no others.
         let centered: Vec<&str> = arrangement.iter().flat_map(|a| a.center.keys().map(String::as_str)).collect();
         if self.layout.fit_parts(&centered) {
             self.layout_epoch += 1;
         }
-        let center = match self.zoomed.filter(|z| self.layout.contains(*z)) {
-            Some(z) => self.render_pane(z, cx),
-            None => {
+        // The floating workspace, while this window shows it, takes the
+        // place of the panes (the side panels stay).
+        let guest = crate::floating::shown_here(window.window_handle(), cx).filter(|f| f.entity_id() != cx.entity_id());
+        let center = match (&guest, self.zoomed.filter(|z| self.layout.contains(*z))) {
+            (Some(_), _) => None,
+            (None, Some(z)) => Some(self.render_pane(z, cx)),
+            (None, None) => {
                 let layout = self.layout.shown(&|p| self.part_shown(p)).unwrap_or_else(|| self.layout.clone());
-                self.render_layout(&layout, "0", cx)
+                Some(self.render_layout(&layout, "0", cx))
             },
         };
 
         let left_strip = self.strip("left", arrangement.as_deref(), cx);
-        let mut scope = self.part_scope();
+        let mut scope = self.part_scope(cx).launcher(self.launcher.clone());
+        if guest.is_some() {
+            // The panels of this folder say nothing of the floating workspace.
+            for part in ["explorer", "changes", "scratches", "shells", "services", "right_panel"] {
+                scope = scope.var(part, false);
+            }
+        }
         let ws = cx.entity().downgrade();
-        let on_change: OnChange = Rc::new(move |change, _, cx| {
-            let _ = ws.update(cx, |this, cx| this.arrangement_changed(change, cx));
+        let on_change: OnChange = Rc::new(move |change, window, cx| {
+            let _ = ws.update(cx, |this, cx| this.layout_changed(change, window, cx));
         });
         let floats = crate::dock::Floats {
             floating: arrangement
@@ -6177,7 +8129,8 @@ impl Render for Workspace {
             let usage = self.usage.clone();
             cx.defer(move |cx| usage.update(cx, |u, cx| u.set_tab_agent(tab_agent, cx)));
         }
-        // And how full its context window is, with the limit it keeps.
+        // And how full its context window is, with the limit it keeps. A
+        // chat shows that itself, by its send button.
         let context = match self.tabs.get(self.active) {
             Some(CenterTab::Term(t)) if t.kind.has(Capability::Context) => Some(crate::usage_view::ContextShown {
                 agent: t.kind.agent().map(crate::agents::agent_short_name).unwrap_or_default(),
@@ -6187,19 +8140,6 @@ impl Render for Workspace {
                 guards: t.kind.agent().is_some_and(|a| crate::agents::guard_shown(a.as_str())),
                 takes_handoffs: self.services.mux.takes_handoffs(),
             }),
-            Some(CenterTab::Chat { view, .. }) if tern_agent::registry().has(view.read(cx).agent().as_str(), Capability::Context) => {
-                let v = view.read(cx);
-                let agent = v.agent();
-                Some(crate::usage_view::ContextShown {
-                    agent: crate::agents::agent_short_name(&agent),
-                    usage: v.context(),
-                    guard: v.guard(),
-                    handoff: v.handoff().clone(),
-                    guards: crate::agents::guard_shown(agent.as_str()),
-                    // Before Claude runs there may be no daemon to tell: asking starts it.
-                    takes_handoffs: v.chat_id().is_none() || self.services.mux.takes_chat_handoffs(),
-                })
-            },
             _ => None,
         };
         if self.usage.read(cx).context() != context.as_ref() {
@@ -6207,8 +8147,30 @@ impl Render for Workspace {
             cx.defer(move |cx| usage.update(cx, |u, cx| u.set_context(context, cx)));
         }
         // The panes are a panel of their own (template `panes`), so they move as the others do.
-        let panes = template::render(PANES, template::Scope::new(PANES).slot("center", center), &mut |_, _, d| d.into_any_element(), cx);
+        let panes = match (guest, center) {
+            (Some(guest), _) => guest.into_any_element(),
+            (None, center) => {
+                template::render(PANES, template::Scope::new(PANES).slot_opt("center", center), &mut |_, _, d| d.into_any_element(), cx)
+            },
+        };
         let scope = scope.slot("left_strip", left_strip).slot("panes", panes);
+        // A tab says the name of the panels in the right panel and the editor:
+        // their headers, drawn after this, only hold their buttons.
+        let mut tabbed: std::collections::BTreeSet<String> = arrangement
+            .iter()
+            .filter_map(|a| a.docks.get(self.tabs_dock.as_ref()?)?.as_ref())
+            .flat_map(|t| t.parts())
+            .map(str::to_owned)
+            .collect();
+        tabbed.extend(self.tabs.iter().filter_map(|t| match t {
+            CenterTab::Panel { part, .. } => Some((*part).to_owned()),
+            _ => None,
+        }));
+        if cx.try_global::<crate::dock::TabbedParts>().is_none_or(|p| p.0 != tabbed) {
+            cx.set_global(crate::dock::TabbedParts(tabbed));
+            // The panels are drawn from a cache until told.
+            cx.defer(|cx| cx.refresh_windows());
+        }
         // The panels draw their headers after this: a pinned part's header doesn't drag.
         let pinned = cx.try_global::<template::Templates>().map(|t| t.pinned(&scope)).unwrap_or_default();
         if cx.try_global::<crate::dock::PinnedParts>().is_none_or(|p| p.0 != pinned) {
@@ -6240,6 +8202,7 @@ impl Render for Workspace {
             .size_full()
             .relative()
             .on_action(cx.listener(Self::float_part))
+            .on_action(cx.listener(Self::on_open_browser))
             .on_action(cx.listener(Self::new_panel))
             .on_action(cx.listener(Self::toggle_edit_layout))
             .on_action(cx.listener(Self::dock_part))
@@ -6251,8 +8214,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, a: &NewFolder, w, cx| this.tree.update(cx, |t, cx| t.on_new_folder(a, w, cx))))
             .on_action(cx.listener(|this, a: &Refresh, w, cx| this.tree.update(cx, |t, cx| t.on_refresh(a, w, cx))))
             .on_action(cx.listener(|this, a: &CollapseAll, w, cx| this.tree.update(cx, |t, cx| t.on_collapse_all(a, w, cx))))
-            .on_action(cx.listener(|this, _: &RefreshChanges, _, cx| this.changes.update(cx, |c, cx| c.refresh(true, cx))))
-            .on_action(cx.listener(|this, _: &ReviewChanges, w, cx| this.review_changes(w, cx)))
+            .on_action(cx.listener(|this, _: &RefreshChanges, _, cx| this.shown_changes(cx).update(cx, |c, cx| c.refresh(true, cx))))
             .on_action(cx.listener(Self::toggle_changes))
             .on_action(cx.listener(|this, _: &OpenGitLog, window, cx| this.open_git_log(window, cx)))
             .on_action(cx.listener(Self::toggle_scratches))
@@ -6264,6 +8226,15 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_system))
             .on_action(cx.listener(Self::show_resources))
             .on_action(cx.listener(Self::toggle_usage))
+            .on_action(cx.listener(Self::toggle_right_panel))
+            .on_action(cx.listener(|this, _: &ToggleDetails, window, cx| this.toggle_details(window, cx)))
+            .on_action(cx.listener(|this, a: &RunScript, window, cx| {
+                let found = this.scripts(cx).into_iter().find(|s| s.name == *a.0);
+                if let Some(script) = found {
+                    this.run_script(script, window, cx);
+                }
+            }))
+            .on_action(cx.listener(Self::toggle_workspace_status))
             .on_action(cx.listener(Self::toggle_agents))
             .on_action(cx.listener(Self::reset_layout))
             .child(area)
@@ -6349,7 +8320,13 @@ impl Workspace {
             None => self.render_layout(&self.layout.clone(), "0", cx),
         };
         let panes = template::render(PANES, template::Scope::new(PANES).slot("center", center), &mut |_, _, d| d.into_any_element(), cx);
-        let el = div().id("floating-workspace").key_context("Workspace").track_focus(&self.focus).size_full().relative();
+        let el = div()
+            .id("floating-workspace")
+            .key_context("Workspace")
+            .track_focus(&self.focus)
+            .size_full()
+            .relative()
+            .on_action(cx.listener(Self::on_open_browser));
         self.tab_actions(el, cx).child(panes)
     }
 }
@@ -6375,9 +8352,14 @@ pub fn services(terminal: TerminalConfig) -> Services {
     Services { mux, hook_events: rx, ui_requests: ui_rx, terminal }
 }
 
+/// A tab's label as the tab strip shows it: at most 28 characters.
+fn short_label(label: String) -> String {
+    if label.chars().count() > 28 { label.chars().take(27).collect::<String>() + "…" } else { label }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ActivityStatus, TabKind, claude_bg_job, project_features, switch_blocker};
+    use super::{ActivityStatus, TabKind, claude_bg_job, idle_past, project_features, switch_blocker};
 
     #[test]
     fn floating_has_no_project_features() {
@@ -6434,8 +8416,35 @@ mod tests {
     }
 
     #[test]
+    fn projects_shown_together_look_apart() {
+        use super::{HUES, free_hue};
+        assert_eq!(free_hue(3, &[]), 3);
+        assert_eq!(free_hue(3, &[9]), 3);
+        // Amber is taken: neither it nor the yellow beside it.
+        assert!(free_hue(3, &[3]).abs_diff(3) >= 2);
+        assert!(free_hue(4, &[3]).abs_diff(3) >= 2);
+        // All alike by name: every hue is used before one comes twice.
+        let mut taken = vec![];
+        for _ in 0..HUES {
+            taken.push(free_hue(3, &taken));
+        }
+        taken.sort_unstable();
+        assert_eq!(taken, (0..HUES).collect::<Vec<_>>());
+        assert!(free_hue(3, &taken) < HUES);
+    }
+
+    #[test]
+    fn threads_settle_after_their_days_idle() {
+        let day = 24 * 60 * 60;
+        assert!(!idle_past(0, 7 * day - 1, 7));
+        assert!(idle_past(0, 7 * day, 7));
+        assert!(!idle_past(0, 900 * day, 0), "0 never settles");
+        assert!(!idle_past(5 * day, day, 1), "a clock set back");
+    }
+
+    #[test]
     fn new_agent_chat_lists_agents_with_chat() {
-        let ids: Vec<String> = super::chat_agents().iter().map(ToString::to_string).collect();
+        let ids: Vec<String> = crate::model_picker::chat_agents().iter().map(ToString::to_string).collect();
         assert_eq!(ids, ["claude", "codex", "opencode"]);
     }
 

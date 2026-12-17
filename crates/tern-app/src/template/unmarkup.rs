@@ -101,6 +101,14 @@ fn style_decls(map: &Map<String, Json>, out: &mut Vec<String>) -> Result<(), Str
             }
             continue;
         }
+        if key == "line_through" {
+            match v.as_f64() {
+                Some(n) if n != 0. => out.push("text-decoration: line-through;".into()),
+                Some(_) => out.push("text-decoration: none;".into()),
+                None => out.push(format!("{}: {};", css_name(key), val_text(key, kind, v)?)),
+            }
+            continue;
+        }
         out.push(format!("{}: {};", css_name(key), val_text(key, kind, v)?));
     }
     Ok(())
@@ -240,6 +248,7 @@ impl Writer {
             named("menu", "menu", &mut attrs, &mut take)?;
             named("variant", "variant", &mut attrs, &mut take)?;
             named("size", "size", &mut attrs, &mut take)?;
+            named("hint", "hint", &mut attrs, &mut take)?;
         }
         if tag == "button" || tag == "switch" || tag == "menu-item" {
             named("tooltip", "tooltip", &mut attrs, &mut take)?;
@@ -262,6 +271,7 @@ impl Writer {
             ("group", "data-group"),
             ("empty", "data-empty"),
             ("split", "data-split"),
+            ("shimmer", "data-shimmer"),
         ] {
             named(key, attr, &mut attrs, &mut take)?;
         }
@@ -284,9 +294,14 @@ impl Writer {
                 flag_attr(attr, &v, &mut attrs)?;
             }
         }
-        for (key, attr) in
-            [("handle", "data-handle"), ("overlay", "data-overlay"), ("border_under", "data-border-under"), ("grouped", "data-grouped")]
-        {
+        for (key, attr) in [
+            ("handle", "data-handle"),
+            ("overlay", "data-overlay"),
+            ("border_under", "data-border-under"),
+            ("grouped", "data-grouped"),
+            ("tabbed", "data-tabbed"),
+            ("widget", "data-widget"),
+        ] {
             match take(key) {
                 Some(Json::Bool(true)) => attrs.push(attr.to_owned()),
                 Some(Json::Bool(false)) | None => {},
