@@ -90,6 +90,11 @@ impl ClaudeFold {
                     f.apply(&v);
                 }
             }
+            // What came in while a turn ran (a message the user sent then, a
+            // background task's end) is saved as a queued command: the user
+            // message it was, live. It goes on with the turn.
+            let queued = queued_message(&v);
+            let v = queued.unwrap_or(v);
             // The rest are Claude's own records (titles, file snapshots,
             // requests made), not the conversation.
             if !matches!(v.get("type").and_then(Value::as_str), Some("user" | "assistant" | "system")) {
@@ -98,7 +103,7 @@ impl ClaudeFold {
             let users = f.t.entries.iter().filter(|e| matches!(e, Entry::User { .. })).count();
             let len = f.t.entries.len();
             f.apply(&v);
-            let started = f.t.entries.iter().filter(|e| matches!(e, Entry::User { .. })).count() > users;
+            let started = !queued_in_turn(&v) && f.t.entries.iter().filter(|e| matches!(e, Entry::User { .. })).count() > users;
             if started {
                 if let Some((from, to)) = turn.take() {
                     f.t.entries.insert(len, Entry::TurnEnd(TurnEnd { ms: to.saturating_sub(from), interrupted: false, error: None }));
@@ -121,6 +126,27 @@ impl ClaudeFold {
         load_agents(&dir, &mut t, &mut self.children, before);
         Ok(t)
     }
+}
+
+/// The user message a saved `queued_command` attachment `v` was, as the
+/// live stream replays it.
+fn queued_message(v: &Value) -> Option<Value> {
+    let a = v.get("attachment").filter(|_| v.get("type").and_then(Value::as_str) == Some("attachment"))?;
+    if a.get("type").and_then(Value::as_str) != Some("queued_command") {
+        return None;
+    }
+    let content = a.get("prompt").filter(|p| p.is_string() || p.is_array())?.clone();
+    let mut m = serde_json::json!({ "type": "user", "message": { "role": "user", "content": content }, "queued": true });
+    for k in ["timestamp", "uuid"] {
+        if let Some(x) = v.get(k) {
+            m[k] = x.clone();
+        }
+    }
+    Some(m)
+}
+
+fn queued_in_turn(v: &Value) -> bool {
+    v.get("queued").and_then(Value::as_bool) == Some(true)
 }
 
 /// Read the saved conversations of `t`'s subagents (and theirs) from `dir`,
@@ -1469,6 +1495,38 @@ mod tests {
         assert_eq!((title.as_str(), text.as_str()), ("Thinking, redacted", "Hi"));
         assert!(body.contains("redacted_thinking"));
         assert!(frame.contains("some_future_frame"));
+    }
+
+    #[test]
+    fn what_came_in_while_a_turn_ran_is_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let ts = |s: u32| format!("2026-12-17T15:00:{s:02}.000Z");
+        let queued = |s: u32, prompt: Value| json!({"type":"attachment","timestamp":ts(s),"attachment":{"type":"queued_command","prompt":prompt,"commandMode":"prompt"}});
+        let lines = [
+            json!({"type":"user","timestamp":ts(0),"message":{"role":"user","content":"look into it"}}),
+            json!({"type":"assistant","timestamp":ts(1),"message":{"id":"m1","content":[{"type":"tool_use","id":"a1","name":"Agent","input":{"description":"Research","prompt":"p","run_in_background":true}}]}}),
+            json!({"type":"user","timestamp":ts(2),"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"a1","content":[{"type":"text","text":"Async agent launched successfully."}]}]}}),
+            json!({"type":"assistant","timestamp":ts(3),"message":{"id":"m2","content":[{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"sleep 60"}}]}}),
+            // Both came while the command ran, saved as queued commands.
+            queued(4, json!("and this too")),
+            queued(
+                5,
+                json!(
+                    "<task-notification>\n<task-id>k1</task-id>\n<tool-use-id>a1</tool-use-id>\n<status>completed</status>\n<summary>Agent \"Research\" finished</summary>\n<result>Found it.</result>\n</task-notification>"
+                ),
+            ),
+            json!({"type":"user","timestamp":ts(6),"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"b1","content":"ok"}]}}),
+        ];
+        std::fs::write(&path, lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+        let t = Transcript::load(&path).unwrap();
+        let [a] = &t.agents[..] else { panic!("{:?}", t.agents) };
+        assert_eq!((a.state, a.result.as_deref()), (AgentState::Completed, Some("Found it.")));
+        let users: Vec<&str> =
+            t.entries.iter().filter_map(|e| if let Entry::User { text, .. } = e { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(users, ["look into it", "and this too"]);
+        // One turn: the message sent while it ran doesn't end it.
+        assert_eq!(t.entries.iter().filter(|e| matches!(e, Entry::TurnEnd(_))).count(), 1, "{:?}", t.entries);
     }
 
     #[test]
