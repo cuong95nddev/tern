@@ -8,6 +8,12 @@ use std::path::{Path, PathBuf};
 
 use crate::Recent;
 
+/// Whether agent `agent` saves its conversations where Tern reads them
+/// (see [`transcript_path`]); OpenCode's are in a database Tern doesn't.
+pub fn saves_transcripts(agent: &str) -> bool {
+    matches!(agent, tern_agent::CLAUDE | tern_agent::CODEX)
+}
+
 /// Where `agent` saved conversation `session` started in `cwd`, under its
 /// config folder `config`, if it did.
 pub fn transcript_path(agent: &str, config: &Path, cwd: &Path, session: &str) -> Option<PathBuf> {
@@ -36,13 +42,20 @@ pub const SAVED_MAX: usize = 200;
 pub fn saved(agent: &str, config: &Path, cwd: &Path) -> Vec<Saved> {
     match agent {
         tern_agent::CLAUDE => crate::claude::launch::saved_sessions(config, cwd),
+        tern_agent::CODEX => {
+            let source = crate::history::Source { agent: agent.to_owned(), config: config.to_owned() };
+            let scan = crate::history::scan(&[source], SAVED_MAX, Some(cwd));
+            // Only those started in `cwd` itself go on in it.
+            let here = scan.sessions.into_iter().filter(|s| s.cwd.as_deref() == Some(cwd));
+            here.map(|s| Saved { id: s.id, title: s.title, modified: s.updated }).collect()
+        },
         _ => Vec::new(),
     }
 }
 
 /// Whether [`saved`] can list `agent`'s conversations.
 pub fn lists_saved(agent: &str) -> bool {
-    agent == tern_agent::CLAUDE
+    agent == tern_agent::CLAUDE || agent == tern_agent::CODEX
 }
 
 /// What `agent`'s conversation saved at `path` is doing now (see

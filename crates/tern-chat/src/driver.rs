@@ -72,6 +72,13 @@ pub trait ChatDriver: Send {
     /// in folder `cwd`.
     fn start_lines(&mut self, session: &str, resume: bool, cwd: &Path) -> Vec<String>;
 
+    /// [`Self::start_lines`] for a conversation that starts as `fork`, for
+    /// an agent that copies one itself once it runs; `None`: the agent's
+    /// command does ([`Start::fork`]).
+    fn fork_lines(&mut self, _fork: &Fork, _cwd: &Path) -> Option<Vec<String>> {
+        None
+    }
+
     /// Fold one line the agent wrote into `t`; a reply line the chat must
     /// write back, if any.
     fn fold_line(&mut self, t: &mut Transcript, line: &str) -> Option<String>;
@@ -80,6 +87,21 @@ pub trait ChatDriver: Send {
     /// bytes) then `text`. Gives its id and the line; an empty line has
     /// nothing to write yet, it goes in by [`Self::fold_line`]'s reply.
     fn user_line(&mut self, session: &str, text: &str, images: &[(&str, &[u8])]) -> (String, String);
+
+    /// The user's message sent into the running turn (a steer), as the
+    /// agent's own CLI sends what is typed while it works: its id and the
+    /// lines to write. `running` are the tool calls of the turn still
+    /// running (their ids). [`Self::user_line`] unless the agent does more.
+    fn steer_lines(&mut self, session: &str, text: &str, images: &[(&str, &[u8])], _running: &[String]) -> (String, Vec<String>) {
+        let (id, line) = self.user_line(session, text, images);
+        (id, vec![line])
+    }
+
+    /// Enter sends into the running turn, as the agent's own CLI does with
+    /// what is typed while it works; else Enter queues it for the turn's end.
+    fn steers_on_enter(&self) -> bool {
+        false
+    }
 
     /// The line that goes on in a fresh conversation in place of `session`,
     /// in folder `cwd`.
@@ -140,6 +162,20 @@ pub trait ChatDriver: Send {
     /// each message, rather than by [`Self::model_line`].
     fn choose(&mut self, _model: Option<&str>, _effort: Option<&str>) {}
 
+    /// The permission mode the user picked: for an agent told it with each
+    /// message, rather than by [`Self::mode_line`].
+    fn choose_mode(&mut self, _mode: PermissionMode) {}
+
+    /// The fast mode the user turned on or off: for an agent told it with
+    /// each message, rather than by [`Self::fast_line`].
+    fn choose_fast(&mut self, _on: bool) {}
+
+    /// The permission modes the user picks from (Bypass for Claude only when
+    /// it started in it).
+    fn modes(&self) -> Vec<PermissionMode> {
+        PermissionMode::ALL.to_vec()
+    }
+
     /// The shell line that runs the agent only to ask what it offers, and
     /// the lines to write to it: folding its answers fills
     /// [`Transcript::models`]. `None` when it doesn't say.
@@ -149,6 +185,10 @@ pub trait ChatDriver: Send {
 
     /// Forget what was folded so far: the transcript it folded into starts over.
     fn reset(&mut self);
+
+    /// `by` entries were put before those it folded (an earlier agent's
+    /// part of the chat, see [`crate::carry`]): the entries it points at moved.
+    fn shift(&mut self, _by: usize) {}
 
     /// Replace `t` with the conversation saved at `path`, up to the lines
     /// saved at or after `before` (ms since the Unix epoch), with `extra`
@@ -235,6 +275,16 @@ pub fn replay(driver: &mut dyn ChatDriver, t: &mut Transcript, lines: &[String])
     replies
 }
 
+/// Whether `line`, written to agent `agent`'s chat, is one the daemon keeps
+/// for replay: an answer, or a line that comes back from nowhere else
+/// ([`Said::Settled`], [`Said::Keep`]).
+pub fn kept_written(agent: &str, line: &str) -> bool {
+    let (Some(mut follow), Ok(v)) = (chat_follower(agent), serde_json::from_str::<Value>(line)) else { return false };
+    let mut said = Vec::new();
+    follow.wrote(&v, &mut said);
+    said.iter().any(|s| matches!(s, Said::Keep | Said::Settled(_)))
+}
+
 /// The chat follower of agent `agent`, if it has a chat.
 pub fn chat_follower(agent: &str) -> Option<Box<dyn ChatFollow>> {
     match agent {
@@ -262,6 +312,7 @@ mod replay_tests {
     use serde_json::json;
 
     use super::*;
+    use crate::model::Entry;
 
     fn opencode_ask(id: u64) -> String {
         let call = json!({"toolCallId": "c", "kind": "edit", "title": "", "rawInput": {}});
@@ -290,6 +341,31 @@ mod replay_tests {
     }
 
     #[test]
+    fn an_opencode_part_kept_as_it_went_shows_again() {
+        let (mut live, mut t) = opencode();
+        let start = live.start_lines("new", false, Path::new("/w"));
+        let opened = json!({"id": "open", "result": {"sessionId": "s"}}).to_string();
+        live.fold_line(&mut t, &opened);
+        let (_, prompt) = live.user_line("s", "hi", &[]);
+        let update = |u: Value| json!({"method": "session/update", "params": {"sessionId": "s", "update": u}}).to_string();
+        let chunk = update(json!({"sessionUpdate": "agent_message_chunk", "messageId": "m", "content": {"type": "text", "text": "hello"}}));
+        let answer = json!({"id": 3, "result": {"outcome": {"outcome": "selected", "optionId": "once"}}}).to_string();
+        // As the chat sees them: what it writes and what it reads, in turn.
+        let mut seen: Vec<(bool, String)> = start.into_iter().map(|l| (true, l)).collect();
+        seen.push((false, opened));
+        seen.extend([(true, prompt), (false, opencode_ask(3)), (true, answer), (false, chunk)]);
+        seen.push((false, json!({"id": "p", "result": {"stopReason": "end_turn"}}).to_string()));
+        let kept: Vec<String> =
+            seen.into_iter().filter(|(wrote, l)| !wrote || kept_written(tern_agent::OPENCODE, l)).map(|(_, l)| l).collect();
+        assert_eq!(kept.len(), 6, "the prompt and the answer, not the start: {kept:?}");
+        let (mut fresh, mut again) = (chat_driver(tern_agent::OPENCODE).unwrap(), Transcript::default());
+        assert_eq!(replay(fresh.as_mut(), &mut again, &kept), Vec::<String>::new());
+        let user = again.entries.iter().any(|e| matches!(e, Entry::User { text, .. } if text == "hi"));
+        let text = again.entries.iter().any(|e| matches!(e, Entry::Text { text, .. } if text == "hello"));
+        assert!(user && text, "{:?}", again.entries);
+    }
+
+    #[test]
     fn a_codex_change_declined_with_no_one_there_is_answered_at_last() {
         let mut d = chat_driver(tern_agent::CODEX).unwrap();
         let mut t = Transcript::default();
@@ -300,13 +376,16 @@ mod replay_tests {
 
     #[test]
     fn a_claude_reply_kept_is_known_by_its_request() {
-        let mut d = chat_driver(tern_agent::CLAUDE).unwrap();
-        let mut t = Transcript::default();
+        // Besides the replies, Claude is asked its window's size, unknown yet.
+        fn replies(lines: &[String]) -> Vec<String> {
+            let mut d = chat_driver(tern_agent::CLAUDE).unwrap();
+            let all = replay(d.as_mut(), &mut Transcript::default(), lines);
+            all.into_iter().filter(|l| !l.contains("get_context_usage")).collect()
+        }
         let ask = json!({"type": "control_request", "request_id": "r", "request": {"subtype": "strange"}}).to_string();
-        assert_eq!(replay(d.as_mut(), &mut t, std::slice::from_ref(&ask)).len(), 1);
+        assert_eq!(replies(std::slice::from_ref(&ask)).len(), 1);
         let answer = json!({"type": "control_response", "response": {"subtype": "error", "request_id": "r"}}).to_string();
-        let mut d = chat_driver(tern_agent::CLAUDE).unwrap();
-        assert_eq!(replay(d.as_mut(), &mut Transcript::default(), &[ask, answer]), Vec::<String>::new());
+        assert_eq!(replies(&[ask, answer]), Vec::<String>::new());
     }
 }
 
@@ -320,15 +399,7 @@ mod tests {
         assert_eq!(d.agent(), "codex");
         assert_eq!(
             d.caps(),
-            ChatCaps {
-                permission_modes: false,
-                models: true,
-                elicitation: true,
-                images: false,
-                interrupt: true,
-                steer: true,
-                rewind: false
-            }
+            ChatCaps { permission_modes: true, models: true, elicitation: true, images: true, interrupt: true, steer: true, rewind: true }
         );
     }
 

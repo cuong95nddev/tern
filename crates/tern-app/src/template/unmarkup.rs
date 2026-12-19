@@ -192,6 +192,8 @@ impl Writer {
             "button"
         } else if has("switch") {
             "switch"
+        } else if has("checkbox") {
+            "checkbox"
         } else if has("slot") {
             "slot"
         } else if has("use") {
@@ -227,6 +229,7 @@ impl Writer {
         match tag {
             "button" => named("button", "name", &mut attrs, &mut take)?,
             "switch" => named("switch", "name", &mut attrs, &mut take)?,
+            "checkbox" => named("checkbox", "name", &mut attrs, &mut take)?,
             "slot" => named("slot", "name", &mut attrs, &mut take)?,
             "actor" => named("actor", "name", &mut attrs, &mut take)?,
             "icon" => named("icon", "name", &mut attrs, &mut take)?,
@@ -250,10 +253,10 @@ impl Writer {
             named("size", "size", &mut attrs, &mut take)?;
             named("hint", "hint", &mut attrs, &mut take)?;
         }
-        if tag == "button" || tag == "switch" || tag == "menu-item" {
+        if tag == "button" || tag == "switch" || tag == "checkbox" || tag == "menu-item" {
             named("tooltip", "tooltip", &mut attrs, &mut take)?;
         }
-        if tag == "button" || tag == "switch" || tag == "menu-item" {
+        if tag == "button" || tag == "switch" || tag == "checkbox" || tag == "menu-item" {
             for k in ["selected", "disabled", "loading"] {
                 if let Some(v) = take(k) {
                     flag_attr(k, &v, &mut attrs)?;
@@ -272,6 +275,7 @@ impl Writer {
             ("empty", "data-empty"),
             ("split", "data-split"),
             ("shimmer", "data-shimmer"),
+            ("key", "data-key"),
         ] {
             named(key, attr, &mut attrs, &mut take)?;
         }
@@ -380,6 +384,9 @@ impl Writer {
         if take("wrap") == Some(Json::Bool(true)) {
             decls.push("white-space: normal;".into());
         }
+        if take("select") == Some(Json::Bool(true)) {
+            decls.push("user-select: text;".into());
+        }
         if let Some(a) = take("animation") {
             animation_decls(&a, &mut decls)?;
         }
@@ -428,6 +435,7 @@ impl Writer {
         let content_text = match (tag, &text, &label) {
             ("button", _, Some(l)) if children.is_empty() => Some(text_of("label", l)?),
             ("menu-item", _, Some(l)) if children.is_empty() => Some(text_of("label", l)?),
+            ("checkbox", _, Some(l)) => Some(text_of("label", l)?),
             (_, Some(t), _) => Some(text_of("text", t)?),
             _ => None,
         };

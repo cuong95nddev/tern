@@ -165,6 +165,25 @@ impl MessageScrollerState {
         }
     }
 
+    /// Scroll by `pages` screens of the list (negative: up), as PageUp and
+    /// PageDown do; past the end it follows the tail again.
+    pub fn scroll_pages(&mut self, pages: f32, cx: &mut Context<Self>) {
+        let height = self.list_state.viewport_bounds().size.height;
+        self.list_state.scroll_by(height * pages * 0.9);
+        if pages > 0. && self.list_state.is_scrolled_to_end().unwrap_or(false) {
+            self.list_state.set_follow_mode(FollowMode::Tail);
+        }
+        cx.notify();
+    }
+
+    /// Scroll to the first row.
+    pub fn scroll_to_start(&mut self, cx: &mut Context<Self>) {
+        if self.list_state.item_count() > 0 {
+            self.list_state.scroll_to(ListOffset { item_ix: 0, offset_in_item: px(0.) });
+            cx.notify();
+        }
+    }
+
     /// Resume tail following and scroll to the latest row.
     pub fn scroll_to_end(&mut self, cx: &mut Context<Self>) {
         self.list_state.set_follow_mode(FollowMode::Tail);

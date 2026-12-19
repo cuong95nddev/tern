@@ -471,11 +471,11 @@ pub struct SavedPanels {
 /// (`usage`: a chat shows it in its message box; `system`: the agents panel's
 /// foot shows it): such a session starts with them put away. The `hidden`
 /// line marks each one shown with `+name`.
-const NEW_WIDGETS: &[&str] = &["workspace_status", "usage", "details", "system"];
+const NEW_WIDGETS: &[&str] = &["workspace_status", "usage", "details", "system", "history"];
 
 /// The panels hidden until the user shows them.
 const HIDDEN_AT_FIRST: &[&str] =
-    &["explorer", "changes", "scratches", "shells", "services", "usage", "details", "system", "workspace_status"];
+    &["explorer", "changes", "scratches", "shells", "services", "history", "usage", "details", "system", "workspace_status"];
 
 impl Default for SavedPanels {
     fn default() -> Self {
@@ -1240,26 +1240,26 @@ mod tests {
         assert!(a.groups.is_empty() && sub.groups[0].name == "api");
         assert_eq!((w.active, sub.active), (2, 0));
         assert!(w.workspaces.iter().all(|ws| ws.panes.is_empty()));
-        assert_eq!(panels.hidden, ["changes", "workspace_status", "usage", "details", "system"]);
+        assert_eq!(panels.hidden, ["changes", "workspace_status", "usage", "details", "system", "history"]);
     }
 
     #[test]
     fn new_widgets_start_hidden_in_older_sessions() {
         // Saved before the widget existed: it stays put away.
         let (_, panels) = dec("hidden\texplorer\n");
-        assert_eq!(panels.hidden, ["explorer", "workspace_status", "usage", "details", "system"]);
+        assert_eq!(panels.hidden, ["explorer", "workspace_status", "usage", "details", "system", "history"]);
         // Shown since: "+name" keeps it shown.
-        let (_, panels) = dec("hidden\texplorer +workspace_status +usage +details +system\n");
+        let (_, panels) = dec("hidden\texplorer +workspace_status +usage +details +system +history\n");
         assert_eq!(panels.hidden, ["explorer"]);
         // Shown in the bar that was under the panes: put away with it.
-        let (_, panels) = dec("hidden\texplorer +workspace_status +usage +details\n");
+        let (_, panels) = dec("hidden\texplorer +workspace_status +usage +details +history\n");
         assert_eq!(panels.hidden, ["explorer", "workspace_status", "system"]);
         // No bar at a fresh start.
         assert!(["system", "workspace_status"].iter().all(|w| SavedPanels::default().hidden.iter().any(|h| h == w)));
         // Hidden by the user: written plain, read back hidden.
         let p = SavedPanels { hidden: vec!["workspace_status".into()], arrangements: vec![] };
         let text = enc(&[], &p);
-        assert!(text.starts_with("hidden\tworkspace_status +usage +details +system\n"), "{text}");
+        assert!(text.starts_with("hidden\tworkspace_status +usage +details +system +history\n"), "{text}");
     }
 
     #[test]
@@ -1280,7 +1280,7 @@ mod tests {
             hidden: vec![],
         }];
         let text = enc(&windows, &panels);
-        assert!(text.starts_with("hidden\t+workspace_status +usage +details +system\narrange\t"));
+        assert!(text.starts_with("hidden\t+workspace_status +usage +details +system +history\narrange\t"));
         assert_eq!(dec(&text), (windows, panels));
     }
 
@@ -1292,7 +1292,14 @@ mod tests {
         assert_eq!(
             panels,
             SavedPanels {
-                hidden: vec!["changes".into(), "workspace_status".into(), "usage".into(), "details".into(), "system".into()],
+                hidden: vec![
+                    "changes".into(),
+                    "workspace_status".into(),
+                    "usage".into(),
+                    "details".into(),
+                    "system".into(),
+                    "history".into()
+                ],
                 arrangements: vec![("k".into(), "left=explorer".into())]
             }
         );

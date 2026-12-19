@@ -3,7 +3,8 @@ use std::ops::Range;
 use gpui::{
     App, BorderStyle, Bounds, Corners, Edges, Element, ElementId, GlobalElementId, Hitbox,
     HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, PaintQuad, Pixels, Point,
-    SharedString, StyledText, TextStyleRefinement, Window, transparent_black,
+    HighlightStyle, SharedString, StyledText, TextLayout, TextStyleRefinement, Window,
+    transparent_black,
 };
 
 use crate::{TextSelection, TextSelectionHandle, TextSelectionRegistration, TextSelectionRun};
@@ -57,6 +58,21 @@ impl SelectableText {
     pub fn document_order(mut self, order: u64) -> Self {
         self.document_order = order;
         self
+    }
+
+    /// Styles parts of the text (colors, underlines), by byte range.
+    pub fn with_highlights(
+        mut self,
+        highlights: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
+    ) -> Self {
+        self.styled_text = StyledText::new(self.text.clone()).with_highlights(highlights);
+        self
+    }
+
+    /// The run's layout, which holds where each char is drawn once the
+    /// run is laid out (`TextLayout::index_for_position`).
+    pub fn layout(&self) -> &TextLayout {
+        self.styled_text.layout()
     }
 
     /// Sets the text style the run is laid out and painted with.

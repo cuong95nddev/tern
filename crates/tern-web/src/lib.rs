@@ -48,6 +48,8 @@ const CERT_LOOK: Duration = Duration::from_secs(30);
 
 /// What the server needs of the app: where an agent saved a conversation,
 /// to show a chat's history.
+mod mermaid;
+
 #[derive(Clone, Copy)]
 pub struct Hooks {
     /// Where `agent`, running as `account`, saved conversation `session`

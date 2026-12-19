@@ -363,8 +363,35 @@ impl InputModeKind for InputMode {
 impl InputModeKind for TextareaMode {
     const MULTI_LINE: bool = true;
 
-    /// Ordinary multi-line text needs nothing beyond the shared engine.
-    type Extras = ();
+    /// Ordinary multi-line text needs nothing beyond the shared engine but
+    /// the decorations its owner sets (Tern).
+    type Extras = TextareaExtras;
+
+    fn reset_annotations(state: &mut InputBaseState<Self>) {
+        state.extras.decorations.clear();
+    }
+
+    fn adjust_annotations(
+        state: &mut InputBaseState<Self>,
+        range: &std::ops::Range<usize>,
+        new_len: usize,
+    ) {
+        state.extras.decorations.adjust_for_edit(range, new_len);
+    }
+}
+
+/// Tern: what a textarea adds: one set of decorations its owner replaces
+/// (see `InputBaseState::<TextareaMode>::set_decorations`).
+#[derive(Default)]
+pub struct TextareaExtras {
+    pub(crate) decorations: DecorationCollections,
+    pub(crate) collection: Option<super::decorations::DecorationCollectionId>,
+}
+
+impl InputExtras for TextareaExtras {
+    fn decoration_layers(&self) -> Vec<&[TextDecoration]> {
+        self.decorations.iter().collect()
+    }
 }
 // `EditorMode`'s implementation lives with the editor code, next to the
 // language features it dispatches to.

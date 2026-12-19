@@ -92,6 +92,61 @@ pub struct SettingsFile {
     pub floating: FloatingSettings,
     /// Browser tabs: where web links open.
     pub browser: crate::browser::BrowserConfig,
+    /// What Tern asks before doing.
+    pub confirm: ConfirmSettings,
+    /// Tern's git worktrees.
+    pub worktrees: WorktreesSettings,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorktreesSettings {
+    /// Worktrees deleted by themselves, as Orca's and T3 Code's rules
+    /// (Settings ▸ Cleanup). Never one open in Tern, with something
+    /// running, with uncommitted changes or with commits only it has that
+    /// aren't merged. A project can pause them or have its own.
+    pub cleanup: CleanupSettings,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct CleanupSettings {
+    /// Delete a worktree once its branch is merged into its repository's
+    /// (default false); the merged branch goes too.
+    pub merged: Option<bool>,
+    /// Delete a worktree not used for `inactive_days` (default false); its
+    /// branch stays when not merged.
+    pub inactive: Option<bool>,
+    /// How long a worktree goes unused before it is inactive (default 30).
+    pub inactive_days: Option<u32>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConfirmSettings {
+    /// Ask before closing a chat whose agent still works, or a terminal
+    /// that still runs an agent or a command: closing stops it (default
+    /// true). The dialog's "Don't ask again" turns it off.
+    pub close_running: Option<bool>,
+}
+
+/// `confirm.close_running`, as the settings make it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConfirmCloseRunning(pub bool);
+
+impl Global for ConfirmCloseRunning {}
+
+impl ConfirmCloseRunning {
+    /// Whether closing what still runs asks first.
+    pub fn on(cx: &App) -> bool {
+        cx.try_global::<Self>().is_none_or(|c| c.0)
+    }
+
+    /// Stop asking: saved in `settings.json` (the dialog's "Don't ask again").
+    pub fn turn_off(cx: &mut App) {
+        cx.set_global(Self(false));
+        set_value(&["confirm", "close_running"], Some(false.into()), cx);
+    }
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -181,6 +236,21 @@ pub struct AgentsSettings {
     /// A new agent tab opens as Tern's own chat instead of the agent in a
     /// terminal, for agents that have one (default false).
     pub open_as_chat: Option<bool>,
+    /// A chat's message box sends with ⌘Enter (Ctrl+Enter off macOS), Enter
+    /// adding a line, as T3 Code's `sendShortcut` mod-enter (default false:
+    /// Enter sends).
+    pub send_with_cmd_enter: Option<bool>,
+    /// Under a turn, the pull requests its commands opened, with their
+    /// titles and line counts (default true; Orca's
+    /// `nativeChatOpenedPullRequests`).
+    pub show_opened_prs: Option<bool>,
+    /// Hovering a link in a chat shows a card of what it is: a GitHub pull
+    /// request or issue, or what a web page says about itself, fetched from
+    /// it (default true; Orca's `nativeChatLinkPreviews`).
+    pub link_previews: Option<bool>,
+    /// Coming back to a chat, a "New" line marks where what came while away
+    /// starts (default true; Orca's `nativeChatMarkNewMessages`).
+    pub mark_new_messages: Option<bool>,
     /// Settle a thread by itself once idle this many days (default 7; 0:
     /// never). Pinned ones stay.
     pub auto_settle_days: Option<u32>,
@@ -260,6 +330,14 @@ pub struct AgentsConfig {
     pub chat_width: ChatWidth,
     /// `agents.chat_font_size`, when one is picked.
     pub chat_font_size: Option<f32>,
+    /// `agents.send_with_cmd_enter`.
+    pub send_with_cmd_enter: bool,
+    /// `agents.show_opened_prs`.
+    pub show_opened_prs: bool,
+    /// `agents.link_previews`.
+    pub link_previews: bool,
+    /// `agents.mark_new_messages`.
+    pub mark_new_messages: bool,
 }
 
 impl Global for AgentsConfig {}
@@ -281,6 +359,10 @@ pub fn agents_config(s: &AgentsSettings) -> AgentsConfig {
         args: s.args.clone().unwrap_or_default(),
         guard: crate::agents::ContextGuard::from_setting(s.context_limit, s.context_auto_switch),
         open_as_chat: s.open_as_chat.unwrap_or(false),
+        send_with_cmd_enter: s.send_with_cmd_enter.unwrap_or(false),
+        show_opened_prs: s.show_opened_prs.unwrap_or(true),
+        link_previews: s.link_previews.unwrap_or(true),
+        mark_new_messages: s.mark_new_messages.unwrap_or(true),
         auto_settle_days: s.auto_settle_days.unwrap_or(7),
         chat_width: s.chat_width.unwrap_or_default(),
         chat_font_size: s.chat_font_size.map(|n| n.clamp(crate::chat_settings::TEXT_SIZES.0, crate::chat_settings::TEXT_SIZES.1)),
@@ -887,6 +969,7 @@ fn load(cx: &mut App) {
         crate::menus::install(cx);
     }
     cx.set_global(settings.browser);
+    cx.set_global(ConfirmCloseRunning(settings.confirm.close_running.unwrap_or(true)));
     let home = crate::dirs::home().unwrap_or_default();
     let mut cwd = floating_root(settings.floating.cwd.as_deref(), &home);
     if !cwd.is_dir() && make_floating_dir(&cwd).is_err() {
@@ -1777,7 +1860,7 @@ the code gives is drawn with `\"each\"` and `\"item\"`; the `children` of an
 | Template | Values | Slots |
 |---|---|---|
 | `window` | `workspace`, `title_bar_border` (a line runs under the title bar: its button shows while the layout is edited) | `welcome`, `workspace` |
-| `workspace` | `explorer`, `scratches`, `changes`, `shells`, `system`, `usage`, `path` | `left_strip`, `agents`, `explorer`, `scratches`, `center`, `changes`, `shells`, `system`, `usage` |
+| `workspace` | `explorer`, `scratches`, `changes`, `shells`, `history`, `system`, `usage`, `path` | `left_strip`, `agents`, `explorer`, `scratches`, `center`, `changes`, `shells`, `history`, `system`, `usage` |
 | `title_bar` | `title`, `background`, `settings_error`, `settings_key`, `caffeine_icon`, `caffeine_tooltip`, `caffeine_on` (the keep-awake cup, lit unless Off; its menu is `menu.caffeine`), `update` (the offer's label, when a new version is offered), `installing`, `editing_layout` (the layout is edited: its Done button and the title bar line's button show), `title_bar_border` (a line runs under the title bar), `has_widgets` (its `widgets` button opens `widgets.popover`); list `parts` (`part`, `icon`, `on`, `tooltip`) | |
 | `workspace_status` | `has_repo`, `files`, `clean`, `added`, `removed`, `services`, `services_on`; list `ports` (`port`); frames `changes` (shows the Changes panel), `services` (the Services panel), `port` (opens it in the browser) | |
 | `widgets.list` | list `widgets` (`part`, `icon`, `label`, `on`; frame `widget`: a click shows the widget or puts it away, a drag drops it in the layout) | |
@@ -1809,6 +1892,13 @@ the code gives is drawn with `\"each\"` and `\"item\"`; the `children` of an
 | `git_log.file` | `selected`, `name`, `name_color`, `dir`, `status` | `icon` |
 | `scratches`, `scratches.empty` | `empty`, `new_key` | `header`, `list` |
 | `shells`, `shells.empty` | `empty` | `header`, `list` |
+| `history`, `history.empty` | `empty`, `empty_text` | `header`, `crumb`, `search`, `list` |
+| `history.header.buttons` | `filtered` (some agents are hidden), `reading`; frames `view` (its menu is `menu.history_view`), `refresh`, `hide` | |
+| `history.crumb` | `inside` (a folder is listed, not all of them), `label`, `worktree`, `path`; frame `back` (out to every folder) | |
+| `history.folder` | `label`, `count`, `age`, `worktree` (under its repository), `current` (where the active tab works), `indent`; frame `row` (lists its sessions) | |
+| `history.group` | `label`, `tip`, `count`, `open`; frame `row` (a click folds it) | |
+| `history.row` | `title`, `age`, `who`, `preview`, `agent`, `msgs`, `model`, `folder`, `branch`, `meta` (those joined), `path`, `first_prompt`, `selected` (it shows `history.details`); frames `row` (a click opens it, a double click resumes it in a chat), `resume_chat`, `resume_term`, `open_log`; its menu is `menu.history_session` | `icon` |
+| `history.more` | `label`; frame `row` (reads older sessions) | |
 | `panel_group` | `empty`, `edit` (the layout is edited; the header shows then, or while the group is empty so it can be closed) | `header`, `content` |
 | `widget.chrome` | `part`, `title`; frame `close` (puts the widget away), a `handle` box drags it | `content` |
 | `panel_group.header` | `part` (the group's name, `group-<n>`), `title` | `buttons` |

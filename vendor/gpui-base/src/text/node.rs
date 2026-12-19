@@ -2256,9 +2256,13 @@ impl CodeBlock {
                 )
                 .range_backgrounds(node_cx.range_backgrounds(leaf_key).to_vec())
                 .reveal(node_cx.reveal_at(leaf_key, 0, self.code().len()));
+        // The caller's own look for it (a diagram), in the text's place.
+        let body = node_cx.code_block_body.as_ref().and_then(|body| body(self, window, cx));
         // Only sideways wheel input scrolls it; vertical input goes on to
         // the scroller around the text.
-        let block = if nowrap {
+        let block = if let Some(body) = body {
+            block.child(body)
+        } else if nowrap {
             let scroll_handle = window
                 .use_keyed_state(
                     block_element_id("codeblock-hscroll", self.span, options.ix),
@@ -2348,6 +2352,7 @@ pub(crate) struct NodeContext {
     pub(crate) style: Arc<TextViewStyle>,
     pub(crate) code_block_actions: Option<Arc<CodeBlockActionsFn>>,
     pub(crate) code_block_wrap: Option<Arc<super::text_view::CodeBlockWrapFn>>,
+    pub(crate) code_block_body: Option<Arc<super::text_view::CodeBlockBodyFn>>,
     pub(crate) code_block_highlighter: Option<Arc<CodeBlockHighlighterFn>>,
     pub(crate) table_actions: Option<Arc<TableActionsFn>>,
     pub(crate) image_source: Option<Arc<super::text_view::ImageSourceFn>>,

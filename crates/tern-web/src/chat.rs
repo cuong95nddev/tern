@@ -146,12 +146,19 @@ impl ChatView {
         self.driver.ended(&mut self.t, why);
     }
 
-    /// The line that sends `text` as the user's message, shown at once.
-    pub fn say(&mut self, text: &str) -> String {
+    /// The lines that send `text` as the user's message, shown at once:
+    /// into the running turn, as the agent's CLI does, when it takes that.
+    pub fn say(&mut self, text: &str) -> Vec<String> {
         let session = self.t.session_id.clone().unwrap_or_else(|| self.session.clone());
-        let (id, line) = self.driver.user_line(&session, text, &[]);
+        let (id, lines) = if self.t.busy && self.driver.steers_on_enter() {
+            let running = self.t.running_calls();
+            self.driver.steer_lines(&session, text, &[], &running)
+        } else {
+            let (id, line) = self.driver.user_line(&session, text, &[]);
+            (id, vec![line])
+        };
         self.t.push_user(text, Vec::new(), Some(id));
-        line
+        lines
     }
 
     /// The line that answers request `request_id`: `choice` is `allow`,
@@ -461,6 +468,7 @@ impl ChatView {
                 let key = format!("{row:?}");
                 let elicit = match row {
                     Row::Elicit(i) => self.elicit_row(*i),
+                    Row::PullRequests(body) => self.prs_row(*body),
                     _ => None,
                 };
                 let Some((template, vars)) = elicit.or_else(|| look.row(row)) else {
@@ -505,6 +513,29 @@ impl ChatView {
             .unwrap_or_default()
     }
 
+    /// The pull requests the turn at `body` opened, as the chat tab's
+    /// `chat.prs` draws them: by name (the page reads no state of theirs).
+    fn prs_row(&self, body: usize) -> Option<(&'static str, Vars)> {
+        let prs = tern_chat::pull_requests::turn_prs(self.shown(), timeline::turn_range(self.shown(), body));
+        let one = prs.len() == 1;
+        let open = self.open.contains(&Open::PullRequests(body));
+        let items = prs
+            .iter()
+            .map(|pr| {
+                let name = if one { format!("Opened {}", pr.name()) } else { pr.name() };
+                Vars::default().var("icon", "git-pull-request").var("unknown", true).var("name", name).var("url", pr.url.as_str())
+            })
+            .collect();
+        let vars = Vars::default()
+            .var("one", one)
+            .var("open", open)
+            .var("many_open", !one && open)
+            .var("heading", format!("Opened {} pull requests", prs.len()))
+            .var("entry", body as f64)
+            .list("prs", items);
+        Some(("chat.prs", vars))
+    }
+
     /// Form `ix` as its row draws it: each text field's words as `value`,
     /// each entry's place among the fields (`field`) and value (`pick`).
     fn elicit_row(&self, ix: usize) -> Option<(&'static str, Vars)> {
@@ -531,9 +562,23 @@ impl ChatView {
     fn slots(&self, row: &Row, vars: &mut Map<String, Value>, slots: &mut Map<String, Value>) {
         let entries = &self.t.entries;
         match row {
+            // Their own words keep the lines they typed (Orca's remark-breaks).
+            Row::User(ix) => {
+                if let Some(text) = vars.get("text").and_then(Value::as_str).filter(|t| !t.trim().is_empty()) {
+                    slots.insert("markdown".into(), json!({ "markdown": text, "breaks": true }));
+                }
+                // The chats it attached, by their titles beside it, as the tab shows them.
+                if let Some(Entry::User { text, .. }) = entries.get(*ix) {
+                    let (_, chats) = tern_chat::attached::strip(text);
+                    vars.insert("has_chats".into(), json!(!chats.is_empty()));
+                    vars.insert("chats".into(), Value::Array(chats.iter().map(|t| json!({ "title": t })).collect()));
+                }
+            },
             Row::Text { ix, .. } => {
                 if let Some(Entry::Text { text, streaming, .. }) = entries.get(*ix) {
-                    slots.insert("markdown".into(), json!({ "markdown": text, "streaming": streaming }));
+                    // Its Mermaid blocks drawn, in order (None: one that isn't a diagram).
+                    let diagrams = crate::mermaid::diagrams(text);
+                    slots.insert("markdown".into(), json!({ "markdown": text, "streaming": streaming, "mermaid": diagrams }));
                 }
             },
             Row::Receipt(ix) if self.open.contains(&Open::Receipt(*ix)) => {
@@ -814,8 +859,8 @@ mod tests {
     fn a_message_shows_at_once() {
         let mut v = view();
         v.viewing(0, &[], None, &hooks());
-        let line = v.say("hello");
-        assert!(line.contains("hello"));
+        let lines = v.say("hello");
+        assert!(lines.concat().contains("hello"));
         let m = v.changes().unwrap();
         assert_eq!(m["entries"][0]["text"], "hello");
         assert_eq!(m["busy"], true);

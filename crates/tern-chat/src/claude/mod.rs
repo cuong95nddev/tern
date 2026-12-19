@@ -23,6 +23,9 @@ use crate::model::{Answer, Ask, Elicit, ElicitAnswer, PermissionMode, Transcript
 #[derive(Debug, Default)]
 pub struct ClaudeDriver {
     fold: ClaudeFold,
+    /// Claude was asked how big the context window is (see
+    /// [`crate::Control::ContextUsage`]), for the fold folding now.
+    size_asked: bool,
 }
 
 impl ChatDriver for ClaudeDriver {
@@ -53,7 +56,7 @@ impl ChatDriver for ClaudeDriver {
     }
 
     fn control_line(&mut self, control: &crate::Control) -> Option<String> {
-        let (id, line) = wire::control_request(control);
+        let (id, line) = wire::control_request(control)?;
         self.fold.controls.insert(id, control.clone());
         Some(line)
     }
@@ -67,7 +70,17 @@ impl ChatDriver for ClaudeDriver {
     }
 
     fn fold_line(&mut self, t: &mut Transcript, line: &str) -> Option<String> {
-        self.fold.apply_line(t, line).map(|v| v.to_string())
+        if let Some(answer) = self.fold.apply_line(t, line) {
+            return Some(answer.to_string());
+        }
+        // A saved conversation never names the window's size, a live one
+        // only as its turn ends: ask Claude now, as it runs, else the
+        // context line stays away all through a long turn.
+        if self.size_asked || self.fold.meter.knows_size() {
+            return None;
+        }
+        self.size_asked = true;
+        self.control_line(&crate::Control::ContextUsage)
     }
 
     fn user_line(&mut self, session: &str, text: &str, images: &[(&str, &[u8])]) -> (String, String) {
@@ -75,6 +88,25 @@ impl ChatDriver for ClaudeDriver {
         // Its replay is the message already shown.
         self.fold.sent.insert(uuid.clone());
         (uuid, line)
+    }
+
+    /// As Claude Code does with what is typed while it works: the commands
+    /// and subagents running in the foreground move to the background (they
+    /// go on, the turn doesn't wait for them), so the message, queued as
+    /// ever, goes into the turn as soon as the calls moved away end: Claude
+    /// answers it, and goes on as their ends come in. No `priority: now`:
+    /// that ends the running step as a Stop does (an `aborted_streaming`
+    /// result), which the CLI never shows.
+    fn steer_lines(&mut self, session: &str, text: &str, images: &[(&str, &[u8])], running: &[String]) -> (String, Vec<String>) {
+        let mut lines: Vec<String> = running.iter().map(|id| wire::background_task(id)).collect();
+        let (uuid, line) = wire::user(session, text, images);
+        self.fold.sent.insert(uuid.clone());
+        lines.push(line);
+        (uuid, lines)
+    }
+
+    fn steers_on_enter(&self) -> bool {
+        true
     }
 
     fn clear_line(&mut self, session: &str, _: &Path) -> String {
@@ -128,17 +160,73 @@ impl ChatDriver for ClaudeDriver {
 
     fn reset(&mut self) {
         self.fold = ClaudeFold::default();
+        self.size_asked = false;
+    }
+
+    fn shift(&mut self, by: usize) {
+        self.fold.shift(by);
     }
 
     fn load(&mut self, t: &mut Transcript, path: &Path, before: Option<u64>, extra: Vec<(u64, Value)>) -> io::Result<()> {
         let mut fold = ClaudeFold::default();
         *t = fold.load(path, before, extra)?;
         self.fold = fold;
+        self.size_asked = false;
         Ok(())
     }
 
     fn ended(&mut self, t: &mut Transcript, why: Option<String>) {
         self.fold.settle(t);
         t.ended(why);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Entry;
+
+    /// An earlier agent's part put before what it folded (an agent switch
+    /// read back): a call's result still finds its call.
+    #[test]
+    fn a_result_finds_its_call_after_entries_are_put_before() {
+        let mut d = ClaudeDriver::default();
+        let mut t = Transcript::default();
+        d.fold_line(
+            &mut t,
+            r#"{"type":"assistant","message":{"id":"m","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}"#,
+        );
+        let before = vec![Entry::Notice { text: "Switched from Codex to Claude".into(), error: false }; 2];
+        t.entries.splice(0..0, before);
+        d.shift(2);
+        d.fold_line(
+            &mut t,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"a.txt"}]}}"#,
+        );
+        let Some(Entry::Tool(tool)) = t.entries.get(2) else { panic!("{:?}", t.entries) };
+        assert_eq!(tool.result.as_deref(), Some("a.txt"));
+        assert_eq!(t.entries.len(), 3, "{:?}", t.entries);
+    }
+
+    /// Until Claude names the window's size, the chat asks it once, as soon
+    /// as it runs; its answer is no reply for the chat.
+    #[test]
+    fn it_asks_the_window_size_once_while_unknown() {
+        let mut d = ClaudeDriver::default();
+        let mut t = Transcript::default();
+        let ask = d.fold_line(&mut t, r#"{"type":"system","subtype":"status"}"#).expect("an ask");
+        let ask: Value = serde_json::from_str(&ask).unwrap();
+        assert_eq!(ask.pointer("/request/subtype").and_then(Value::as_str), Some("get_context_usage"));
+        assert_eq!(d.fold_line(&mut t, r#"{"type":"system","subtype":"status"}"#), None);
+        let id = ask["request_id"].as_str().unwrap();
+        let assistant = r#"{"type":"assistant","message":{"id":"m","model":"m","content":[],"usage":{"input_tokens":2500}}}"#;
+        d.fold_line(&mut t, assistant);
+        let answer = serde_json::json!({"type": "control_response", "response": {"subtype": "success", "request_id": id, "response": {"totalTokens": 2500, "rawMaxTokens": 10000}}});
+        assert_eq!(d.fold_line(&mut t, &answer.to_string()), None);
+        assert_eq!(t.context.map(|r| r.size), Some(10000));
+        assert!(t.replies.is_empty());
+        // A fresh fold knows nothing of it: it asks again.
+        d.reset();
+        assert!(d.fold_line(&mut t, r#"{"type":"system","subtype":"status"}"#).is_some());
     }
 }

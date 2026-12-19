@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use gpui::{HighlightStyle, Pixels, Rems, StyleRefinement, px, rems};
+use gpui::{HighlightStyle, Hsla, Pixels, Rems, StyleRefinement, px, rems};
 
 use crate::highlighter::HighlightTheme;
 
@@ -54,6 +54,10 @@ pub struct TextViewStyle {
     /// Default is [`HighlightStyle::default()`], the `background_color` will
     /// fallback to `cx.theme().accent`, if it is `None`.
     pub inline_code: HighlightStyle,
+    /// The wash painted under selected text, or the theme's selection when
+    /// `None`. Set it for text on a filled surface the theme's wash blends
+    /// into.
+    pub selection: Option<Hsla>,
     /// Whether content-specific rendering should use dark-mode assets.
     pub is_dark: bool,
 }
@@ -70,6 +74,7 @@ impl Default for TextViewStyle {
             table_head: StyleRefinement::default(),
             table_cell: StyleRefinement::default(),
             inline_code: HighlightStyle::default(),
+            selection: None,
             is_dark: false,
         }
     }
@@ -93,6 +98,7 @@ impl PartialEq for TextViewStyle {
             && self.table_head == other.table_head
             && self.table_cell == other.table_cell
             && self.inline_code == other.inline_code
+            && self.selection == other.selection
             && self.is_dark == other.is_dark
     }
 }
@@ -118,6 +124,11 @@ impl TextViewStyle {
     /// refinement to scroll long code inside the block instead of growing it.
     pub fn code_block(mut self, style: StyleRefinement) -> Self {
         self.code_block = style;
+        self
+    }
+    /// Set the wash painted under selected text.
+    pub fn selection(mut self, color: Hsla) -> Self {
+        self.selection = Some(color);
         self
     }
     /// Set style for inline code spans.

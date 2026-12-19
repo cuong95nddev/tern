@@ -331,6 +331,7 @@ pub fn part_icon(part: &str) -> &'static str {
         "changes" => "git-branch",
         "shells" => "square-terminal",
         "services" => "server",
+        "history" => "rotate-ccw-clock",
         "system" => "cpu",
         "usage" => "chart-pie",
         "workspace_status" => "activity",
@@ -347,6 +348,7 @@ pub fn part_letter(part: &str) -> &'static str {
         "scratches" => "S",
         "shells" => "H",
         "services" => "V",
+        "history" => "R",
         _ => "",
     }
 }
@@ -366,6 +368,9 @@ pub fn is_tabbed(part: &str, cx: &App) -> bool {
 pub fn part_title(part: &str) -> SharedString {
     if arrange::is_group(part) {
         return "Panel".into();
+    }
+    if part == "history" {
+        return "Session History".into();
     }
     let mut c = part.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect::<String>()).unwrap_or_default().into()

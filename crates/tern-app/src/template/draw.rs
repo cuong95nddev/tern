@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::resizable::ResizablePanel;
 use gpui_kit::component::shimmer::ShimmerText;
@@ -30,6 +31,7 @@ pub enum Framed {
     Box(Div),
     Button(Button),
     Switch(Switch),
+    Checkbox(Checkbox),
 }
 
 impl Framed {
@@ -38,6 +40,7 @@ impl Framed {
             Framed::Box(d) => d.into_any_element(),
             Framed::Button(b) => b.into_any_element(),
             Framed::Switch(s) => s.into_any_element(),
+            Framed::Checkbox(c) => c.into_any_element(),
         }
     }
 }
@@ -326,6 +329,12 @@ impl Drawer<'_, '_> {
                     // between any two letters.
                     let shimmer = if n.wrap { shimmer } else { shimmer.whitespace_nowrap() };
                     shimmer.duration(SHIMMER_TIME).spread(SHIMMER_HALF).highlight_color(self.cx.theme().foreground).into_any_element()
+                } else if n.select {
+                    // Keyed by its place, as a selection lasts over frames.
+                    let id = format!("{}:{}:{}:select", scope.id, n.path, scope.index.unwrap_or(0));
+                    let root = get("link_root").map(|r| r.text()).filter(|r| !r.is_empty());
+                    let bases: Rc<[std::path::PathBuf]> = root.into_iter().map(|r| std::path::PathBuf::from(r.as_ref())).collect();
+                    crate::link_text::link_text(ElementId::Name(id.into()), text, bases).into_any_element()
                 } else {
                     text.into_any_element()
                 });
@@ -441,6 +450,21 @@ impl Drawer<'_, '_> {
                 switch = switch.tooltip(fill(tip, &get));
             }
             return (self.frames)(&b.frame, scope.index, Framed::Switch(switch));
+        }
+        if b.checkbox {
+            let mut check = look.apply(Checkbox::new(id)).checked(holds(&b.selected)).disabled(holds(&b.disabled));
+            check = match b.size {
+                ButtonSize::XSmall | ButtonSize::Small => check.small(),
+                ButtonSize::Medium => check,
+                ButtonSize::Large => check.large(),
+            };
+            if let Some(label) = &b.label {
+                check = check.label(super::shared::text(fill(label, &get).to_string(), self.cx));
+            }
+            if let Some(tip) = &b.tooltip {
+                check = check.tooltip(fill(tip, &get));
+            }
+            return (self.frames)(&b.frame, scope.index, Framed::Checkbox(check));
         }
         let mut button = look.apply(Button::new(id));
         button = match b.variant {
@@ -1088,6 +1112,10 @@ impl Drawer<'_, '_> {
         // The trailing edge of the cell shown before: None before the first.
         let mut prev: Option<bool> = None;
         let mut cell = 0;
+        // A dock after the split's first plain cell is on its far side: it
+        // slides in from there.
+        let mut past_plain = false;
+        let reduce = self.motion.as_ref().is_none_or(|m| m.reduce);
         for (i, c) in n.children.iter().enumerate() {
             let shown = self.holds(&c.when, scope, outer) && !self.dock_hidden(c, scope, outer);
             let fixed = c.panel.fixed.as_ref().is_some_and(|f| f.holds(&lookup(scope, outer)));
@@ -1096,9 +1124,21 @@ impl Drawer<'_, '_> {
                 if let Some(w) = scope.arrangement.as_ref().and_then(|a| a.widths.get(&*d.name)) {
                     size = Some(px(*w));
                 }
-                if shown {
-                    docks.push((i, d.name.clone(), size));
-                }
+            } else {
+                past_plain = true;
+            }
+            // A dock opening or closing eases its size; one closing is
+            // still there (empty) until it is gone.
+            let slide = match (&c.dock, size) {
+                (Some(_), Some(full)) => dock_slide(format!("{}|{}:{}:{i}", self.win, scope.id, n.path), shown, reduce)
+                    .map(|p| (px((f32::from(full) * p).round()), full)),
+                _ => None,
+            };
+            if let Some(d) = &c.dock
+                && shown
+                && slide.is_none()
+            {
+                docks.push((i, d.name.clone(), size));
             }
             let body = if shown {
                 // A dock's parts draw its lines: they decide them.
@@ -1115,6 +1155,24 @@ impl Drawer<'_, '_> {
                 None
             };
             let locked = c.dock.is_some() && self.locked();
+            if let Some((now, full)) = slide {
+                // Its content keeps its full size and is cut, so it doesn't
+                // reflow as the dock grows; `size` holds it while it moves.
+                let along = |d: Div| match axis {
+                    Axis::Horizontal => d.w(full).h_full(),
+                    Axis::Vertical => d.h(full).w_full(),
+                };
+                let inner =
+                    along(div().flex().flex_shrink_0().min_w_0().min_h_0().relative()).children(body).child(super::play::frame_request());
+                let mut holder = div().flex().size_full().overflow_hidden();
+                if past_plain {
+                    holder = holder.justify_end();
+                }
+                let holder = holder.child(inner);
+                let panel = resizable_panel().size(now).transient(true);
+                group = group.child(panel.child(holder.into_any_element()));
+                continue;
+            }
             let panel = self.panel(self.range(&c.panel), fixed, size, locked).visible(shown);
             group = group.child(match body {
                 Some(b) => panel.child(clipped(b)),
@@ -1351,7 +1409,18 @@ impl Drawer<'_, '_> {
         self.moved = Moved::default();
         let get = lookup(scope, outer);
         let motion = n.motion.clone().zip(self.motion.clone());
-        let key = motion.as_ref().map(|_| super::play::key(self.win, &scope.id, &n.path, scope.index));
+        let key = motion.as_ref().map(|(_, mo)| {
+            let base = super::play::key(self.win, &scope.id, &n.path, scope.index);
+            match &n.key {
+                // A box whose key changed is a new one; the old one is gone.
+                Some(k) => {
+                    let full = format!("{base}#{}", fill(k, &get));
+                    mo.reg().rekey(&base, &full);
+                    full
+                },
+                None => base,
+            }
+        });
         // A box with transitions or hover animations tracks the pointer itself, so
         // its `hover` states are conditions it can ease between.
         let tracked = motion.as_ref().is_some_and(|(m, _)| m.tracks_hover());
@@ -1812,6 +1881,43 @@ fn ring_at(turn: f32, full: Option<f32>, arc: Hsla, track: Hsla, width: Pixels) 
 
 /// `body` cut to its panel: a panel can be dragged down to nothing, and
 /// what doesn't fit must not spill onto its neighbors.
+/// How long a dock takes to open, and to close.
+const DOCK_OPEN: f32 = 0.22;
+const DOCK_CLOSE: f32 = 0.16;
+/// A frame or two more at the end size, then the split draws it as usual.
+const DOCK_SETTLE: f32 = 0.03;
+
+thread_local! {
+    /// Each dock's last shown state, and when it changed.
+    static DOCKS: std::cell::RefCell<HashMap<String, (bool, std::time::Instant)>> = Default::default();
+}
+
+/// How far dock `key` is open (0 to 1) while it opens or closes; None when
+/// it rests (and when it shows for the first time, or with `reduce`).
+fn dock_slide(key: String, shown: bool, reduce: bool) -> Option<f32> {
+    let now = std::time::Instant::now();
+    let since = DOCKS.with_borrow_mut(|m| match m.get_mut(&key) {
+        Some((was, at)) if *was != shown => {
+            *was = shown;
+            *at = now;
+            Some(0.)
+        },
+        Some((_, at)) => Some(now.duration_since(*at).as_secs_f32()),
+        None => {
+            m.insert(key, (shown, now - std::time::Duration::from_secs(1)));
+            None
+        },
+    })?;
+    let length = if shown { DOCK_OPEN } else { DOCK_CLOSE };
+    if reduce || since >= length + DOCK_SETTLE {
+        return None;
+    }
+    let t = (since / length).min(1.);
+    // Ease out: fast at first, settling into place.
+    let eased = 1. - (1. - t).powi(3);
+    Some(if shown { eased } else { 1. - eased })
+}
+
 pub fn clipped(body: AnyElement) -> AnyElement {
     div().flex().size_full().min_w_0().min_h_0().overflow_hidden().child(body).into_any_element()
 }

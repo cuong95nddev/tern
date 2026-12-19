@@ -71,6 +71,14 @@ pub fn on(cx: &mut App) -> String {
     store(cx).read(cx).active().first().map_or_else(|| DEFAULT.to_owned(), |a| a.id.clone())
 }
 
+/// Every listed account's id and name, the default one first; none before
+/// the list is first read.
+pub fn all(cx: &App) -> Vec<(String, String)> {
+    let Some(a) = cx.try_global::<Accounts>() else { return vec![] };
+    let store = a.0.read(cx);
+    store.list.iter().map(|a| (a.id.clone(), store.name(&a.id))).collect()
+}
+
 /// The account list, made on first use. Its accounts' folders are brought
 /// up to date in the background, and those of removed accounts a `claude`
 /// still ran in are cleared away once none does.

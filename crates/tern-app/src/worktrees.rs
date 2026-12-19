@@ -29,9 +29,13 @@ pub struct Made {
 
 /// Make a worktree of the repository `from` is in, named `name` (one is
 /// made up when None), on branch `branch` (default `tern/NAME`; made from
-/// `base`, default HEAD, when it isn't there).
+/// `base`, default the project's base branch (Settings ▸ Workspaces ▸ the
+/// project), else HEAD, when it isn't there).
 pub fn make(from: &Path, name: Option<&str>, branch: Option<&str>, base: Option<&str>) -> Result<Made, String> {
     let main = worktree::main_root(from)?;
+    // A base kept for a branch since deleted is passed over, not an error.
+    let kept = base.is_none().then(|| crate::projects::get(&main).worktree_base).flatten().filter(|b| worktree::resolves(&main, b));
+    let base = base.or(kept.as_deref());
     let place = main.join(worktree::DIR);
     let given = name.map(worktree::slug).or_else(|| branch.map(worktree::slug));
     if given.as_deref() == Some("") {
@@ -307,6 +311,8 @@ pub fn scripts_of(main: &Path) -> Result<Option<Scripts>, String> {
     let command = |key: &str| match json.get(key) {
         None => Ok(None),
         Some(serde_json::Value::String(c)) if !c.trim().is_empty() => Ok(Some(c.trim().to_owned())),
+        // Left empty (as the file the Settings page starts): none.
+        Some(serde_json::Value::String(_)) => Ok(None),
         Some(_) => Err(format!("{SETUP_FILE}: \"{key}\" is to be a command, as text")),
     };
     let (setup, archive) = (command("setup")?, command("archive")?);

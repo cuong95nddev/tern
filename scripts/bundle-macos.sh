@@ -73,6 +73,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <key>CFBundleShortVersionString</key><string>$BUNDLE_VERSION</string>
     <key>LSMinimumSystemVersion</key><string>12.0</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSMicrophoneUsageDescription</key><string>Tern listens to the microphone while you dictate a chat message.</string>
+    <key>NSSpeechRecognitionUsageDescription</key><string>Tern turns what you dictate into text, on this Mac.</string>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>
@@ -117,7 +119,7 @@ EOF
 # The helper is signed first: the outer signature seals it.
 if [ -n "${TERN_SIGN_ID:-}" ]; then
     codesign --force --options runtime --timestamp --sign "$TERN_SIGN_ID" "$HELPER"
-    codesign --force --options runtime --timestamp --sign "$TERN_SIGN_ID" "$APP"
+    codesign --force --options runtime --timestamp --entitlements "$ROOT/assets/macos/Tern.entitlements" --sign "$TERN_SIGN_ID" "$APP"
 elif [ -n "${TERN_DEV_SIGN_ID:-}" ]; then
     codesign --force --sign "$TERN_DEV_SIGN_ID" "$HELPER"
     codesign --force --sign "$TERN_DEV_SIGN_ID" "$APP"

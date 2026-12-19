@@ -330,6 +330,24 @@ const Tpl = (() => {
       if (this.hooks.button) this.hooks.button(b.frame, sw, scope, get);
       return sw;
     }
+    if (b.checkbox) {
+      // As gpui-kit's Checkbox: the box, then its label.
+      const row = document.createElement("label");
+      row.className = "tpl-checkbox";
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.checked = !!b.selected && holds(b.selected, get);
+      box.disabled = !!b.disabled && holds(b.disabled, get);
+      row.append(box);
+      if (b.label) {
+        const w = document.createElement("span");
+        w.textContent = fill(b.label, get);
+        row.append(w);
+      }
+      if (b.tooltip) row.title = fill(b.tooltip, get);
+      if (this.hooks.button) this.hooks.button(b.frame, box, scope, get);
+      return row;
+    }
     const el = document.createElement("button");
     el.type = "button";
     el.className = `tpl-btn tpl-${b.variant} tpl-${b.size}`;

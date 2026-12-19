@@ -357,3 +357,50 @@ mod tests {
         assert_eq!(shortcut_one("⌘\\"), "Ctrl+Shift+\\");
     }
 }
+
+/// Whether the system shows times on a 24-hour clock: on macOS its own
+/// setting (Date & Time), else what its region uses (CLDR's 12-hour
+/// regions); elsewhere the region of `LANG`.
+pub fn hour24() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let read = |key: &str| {
+            std::process::Command::new("defaults")
+                .args(["read", "-g", key])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        };
+        if read("AppleICUForce24HourTime").as_deref() == Some("1") {
+            return true;
+        }
+        if read("AppleICUForce12HourTime").as_deref() == Some("1") {
+            return false;
+        }
+        return region_hour24(&read("AppleLocale").unwrap_or_default());
+    }
+    #[allow(unreachable_code)]
+    region_hour24(&std::env::var("LANG").unwrap_or_default())
+}
+
+/// Whether locale `locale` (`en_VN`, `en_US.UTF-8`) reads times on 24 hours.
+fn region_hour24(locale: &str) -> bool {
+    let region = locale.split(['.', '@']).next().unwrap_or_default().rsplit(['_', '-']).next().unwrap_or_default().to_ascii_uppercase();
+    const H12: [&str; 30] = [
+        "US", "CA", "AU", "NZ", "IN", "PK", "BD", "PH", "EG", "SA", "AE", "JO", "KW", "QA", "OM", "BH", "IQ", "SY", "YE", "MY", "CO", "VE",
+        "SV", "HN", "NI", "PA", "PR", "KR", "TW", "GU",
+    ];
+    !region.is_empty() && region.len() == 2 && !H12.contains(&region.as_str())
+}
+
+#[cfg(test)]
+mod clock_tests {
+    #[test]
+    fn regions_read_their_clock() {
+        assert!(super::region_hour24("en_VN"));
+        assert!(super::region_hour24("de_DE.UTF-8"));
+        assert!(!super::region_hour24("en_US.UTF-8"));
+        assert!(!super::region_hour24(""));
+    }
+}

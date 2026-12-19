@@ -244,9 +244,11 @@ pub fn serve(mut reader: BufReader<crate::http::Deadline>, sender: Arc<Sender>, 
             },
             FromPage::Say { text } => {
                 let Some(c) = st.chat.as_mut() else { continue };
-                let line = c.say(&text);
+                let lines = c.say(&text);
                 let (id, changes) = (c.id, c.changes());
-                let _ = viewer.chat_input(id, line);
+                for line in lines {
+                    let _ = viewer.chat_input(id, line);
+                }
                 drop(st);
                 if let Some(m) = changes {
                     let _ = sender.text(&m.to_string());

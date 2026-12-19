@@ -20,7 +20,8 @@ impl ChatFollow for ClaudeFollow {
         let kind = v.get("type").and_then(Value::as_str).unwrap_or_default();
         // Only these read anew: another line may come after a fresh
         // conversation's `SessionStart` with the old one's reading.
-        if matches!(kind, "assistant" | "result")
+        // Its answer to `get_context_usage` names the window's size.
+        if (matches!(kind, "assistant" | "result") || (kind == "control_response" && !known))
             && let Some(r) = self.meter.reading()
         {
             // Known only now: how full it began, then how full it is.

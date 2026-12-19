@@ -138,8 +138,9 @@ pub mod wire {
         json!({ "type": "control_request", "request_id": new_session_id(), "request": request }).to_string()
     }
 
-    /// The request asking `c`: its id and the line.
-    pub fn control_request(c: &crate::Control) -> (String, String) {
+    /// The request asking `c`: its id and the line; none for what Claude
+    /// can't be asked (a goal: Claude has none).
+    pub fn control_request(c: &crate::Control) -> Option<(String, String)> {
         use crate::Control;
         let request = match c {
             Control::McpStatus => json!({ "subtype": "mcp_status" }),
@@ -155,9 +156,11 @@ pub mod wire {
             Control::Settings => json!({ "subtype": "get_settings" }),
             Control::Rename { title } => json!({ "subtype": "rename_session", "title": title, "source": "host" }),
             Control::StopTask { task_id } => json!({ "subtype": "stop_task", "task_id": task_id }),
+            Control::ContextUsage => json!({ "subtype": "get_context_usage", "detail": "summary" }),
+            Control::GoalClear | Control::GoalStatus { .. } => return None,
         };
         let id = new_session_id();
-        (id.clone(), json!({ "type": "control_request", "request_id": id, "request": request }).to_string())
+        Some((id.clone(), json!({ "type": "control_request", "request_id": id, "request": request }).to_string()))
     }
 
     /// The first line: Claude answers with its commands, models and the rest.
@@ -193,6 +196,13 @@ pub mod wire {
         })
         .to_string();
         (uuid, line)
+    }
+
+    /// Move tool call `tool_use_id` (a command, a subagent) that runs in the
+    /// foreground to the background, as Ctrl+B does in Claude Code: it goes
+    /// on, and the turn no longer waits for it.
+    pub fn background_task(tool_use_id: &str) -> String {
+        control(json!({ "subtype": "background_tasks", "tool_use_id": tool_use_id }))
     }
 
     /// The answer to permission request `ask`.
@@ -288,8 +298,13 @@ pub fn new_session_id() -> String {
 /// The folder Claude keeps the conversations started in `cwd` in, under
 /// `config/projects`: the path with every other character turned into `-`.
 fn project_dir(config: &Path, cwd: &Path) -> PathBuf {
-    let slug: String = cwd.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    config.join("projects").join(slug)
+    config.join("projects").join(project_slug(cwd))
+}
+
+/// The name of the folder under `projects` Claude keeps `cwd`'s
+/// conversations in (a long one is cut and hashed: match its start).
+pub(crate) fn project_slug(cwd: &Path) -> String {
+    cwd.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
 }
 
 /// The conversations Claude saved that were started in `cwd`, under its
@@ -417,6 +432,18 @@ mod tests {
         assert_eq!(content[1], serde_json::json!({"type":"text","text":"look"}));
         let (_, line) = wire::user("s", "", &[("image/png", b"x")]);
         assert_eq!(serde_json::from_str::<serde_json::Value>(&line).unwrap()["message"]["content"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_steer_moves_the_running_work_to_the_background_then_goes_in() {
+        let mut d = super::super::ClaudeDriver::default();
+        let (uuid, lines) = crate::ChatDriver::steer_lines(&mut d, "s", "how is it going?", &[], &["tu1".into()]);
+        let v: Vec<Value> = lines.iter().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(v[0]["request"], json!({"subtype":"background_tasks","tool_use_id":"tu1"}));
+        // As the CLI's own: no `priority: now`, which would end the running
+        // step as a Stop does; Claude takes it in as the call moved away ends.
+        assert_eq!((v[1]["uuid"].as_str(), v[1].get("priority")), (Some(uuid.as_str()), None));
+        assert_eq!(v.len(), 2);
     }
 
     #[test]

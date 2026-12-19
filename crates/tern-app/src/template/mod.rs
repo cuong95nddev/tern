@@ -56,6 +56,9 @@ pub use shared::{check_docks, dock_values, forget_docks, publish as publish_shar
 
 /// The built-in templates.
 const BUILTIN: &str = include_str!("../templates.json");
+/// The keyframe sets the built-in templates run; a theme's of the same name
+/// replaces one.
+const BUILTIN_ANIMATIONS: &str = include_str!("../animations.json");
 
 /// A node as written.
 #[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
@@ -98,7 +101,8 @@ pub struct Spec {
     #[schemars(with = "Option<serde_json::Value>")]
     pub transition: Option<serde_json::Value>,
     /// Runs a keyframe set once on an event (`appear`, `click`, `hover`):
-    /// `{"click": "pop 0.3s"}`; a value is an `animation`'s.
+    /// `{"click": "pop 0.3s"}`; a value is an `animation`'s. On `appear`, its
+    /// `play` says whether it runs as the box first shows.
     #[schemars(with = "BTreeMap<String, serde_json::Value>")]
     pub on: BTreeMap<String, serde_json::Value>,
     /// A ring `"{name}"` percent full (0 to 100): an arc clockwise from the
@@ -114,6 +118,10 @@ pub struct Spec {
     /// A switch; the code attaches what turning it does by this name, as
     /// for `button`. It takes `selected` (on), `disabled` and `tooltip`.
     pub switch: Option<String>,
+    /// A checkbox with its `label` beside it; the code attaches what ticking
+    /// it does by this name, as for `button`. It takes `label`, `selected`
+    /// (ticked), `disabled` and `tooltip`.
+    pub checkbox: Option<String>,
     /// A button's text; `{name}` puts in a value. In a menu, on a box with
     /// `children`: the submenu's name.
     pub label: Option<String>,
@@ -192,12 +200,20 @@ pub struct Spec {
     /// Its `text` has a light sweeping over it while this holds (a
     /// condition as `when` takes): something is running.
     pub shimmer: Option<String>,
+    /// What the box is, for its motion: `"{name}"`. When what it says
+    /// changes, the box is a new one: its `appear` runs again (React's
+    /// `key`, a pulse replayed per change).
+    pub key: Option<String>,
     /// One line that is never cut: its text spills over (or widens a list
     /// that scrolls sideways) rather than wraps.
     pub nowrap: bool,
     /// Text wraps at the box's width, even where a box around it keeps
     /// it on one line (a dialog's message).
     pub wrap: bool,
+    /// Its `text` can be selected with the mouse and copied, and its links
+    /// open with ⌘-click, as in a terminal (see [`crate::link_text`]).
+    /// Relative paths are looked up in the scope's `link_root`.
+    pub select: bool,
     /// Hides what spills out of it.
     pub clip: bool,
     /// Paints its border under its children, so a child can sit on it (a
@@ -295,6 +311,11 @@ pub fn builtin() -> BTreeMap<String, Spec> {
 /// The built-in templates as written, for the reference folder.
 pub fn builtin_text() -> &'static str {
     BUILTIN
+}
+
+/// The built-in keyframe sets (`animations.json`).
+pub fn builtin_animations() -> RawAnimations {
+    serde_json::from_str(BUILTIN_ANIMATIONS).expect("built-in animations")
 }
 
 /// The built-in templates as HTML and the CSS that styles them, for the
@@ -715,6 +736,8 @@ struct ButtonNode {
     loading: Option<Cond>,
     /// Drawn as a switch, on while `selected` holds.
     switch: bool,
+    /// Drawn as a checkbox with its label, ticked while `selected` holds.
+    checkbox: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -913,8 +936,11 @@ pub struct Node {
     when: Option<Cond>,
     truncate: bool,
     shimmer: Option<Cond>,
+    /// What it is for its motion (see [`Spec::key`]).
+    key: Option<Vec<Part>>,
     nowrap: bool,
     wrap: bool,
+    select: bool,
     clip: bool,
     border_under: bool,
     split: Option<Axis>,
@@ -958,9 +984,17 @@ const SLOTS: &[&str] = &[
     "model_picker",
     "context_card",
     "agent_icon",
+    "switch_icon",
+    "diagram",
+    "read_lines",
+    "hit_lines",
+    "code",
     "queue_editor",
+    "cite_editor",
     "mcp_callback",
     "find_input",
+    "rail_filter",
+    "voice_wave",
     "welcome",
     "workspace",
     "floating_workspace",
@@ -971,6 +1005,8 @@ const SLOTS: &[&str] = &[
     "scratches",
     "shells",
     "services",
+    "history",
+    "crumb",
     "usage",
     "system",
     "center",
@@ -1017,7 +1053,7 @@ const SLOTS: &[&str] = &[
 const WIDGETS: &[&str] = &["usage", "system", "workspace_status"];
 
 const PARTS: &[&str] =
-    &["agents", "explorer", "scratches", "changes", "shells", "services", "system", "usage", "workspace_status", "panes"];
+    &["agents", "explorer", "scratches", "changes", "shells", "services", "history", "system", "usage", "workspace_status", "panes"];
 
 /// The zones a dock may take a drop in.
 const ZONES: &[&str] = &["before", "after", "edges", "stack"];
@@ -1070,9 +1106,12 @@ pub struct Defs<'a> {
 /// [`compile`] with the `animations` and `actors` the templates name.
 pub fn compile_with(specs: &BTreeMap<String, Spec>, defs: &Defs, props: &Props, problems: &mut Vec<String>) -> Templates {
     let start = problems.len();
-    let empty = (RawAnimations::new(), BTreeMap::new());
-    let animations = motion_spec::compile_animations(defs.animations.unwrap_or(&empty.0), props, problems);
-    let actors = actor::compile(defs.actors.unwrap_or(&empty.1), &props.path(""), problems);
+    let empty = BTreeMap::new();
+    // The built-in sets are always there, under the ones given.
+    let mut raw = builtin_animations();
+    raw.extend(defs.animations.into_iter().flat_map(|a| a.iter().map(|(k, v)| (k.clone(), v.clone()))));
+    let animations = motion_spec::compile_animations(&raw, props, problems);
+    let actors = actor::compile(defs.actors.unwrap_or(&empty), &props.path(""), problems);
     let actor_names = actors.keys().cloned().collect();
     let mut c = Compiler { specs, props, problems, done: HashMap::new(), stack: vec![], element: None, animations, actor_names };
     for name in specs.keys() {
@@ -1403,6 +1442,7 @@ impl Compiler<'_, '_> {
             disabled: self.flag(&s.disabled, &format!("{at}.disabled")),
             loading: self.flag(&s.loading, &format!("{at}.loading")),
             switch: s.switch.is_some(),
+            checkbox: s.checkbox.is_some(),
         }
     }
 
@@ -1511,14 +1551,18 @@ impl Compiler<'_, '_> {
     fn panel(&mut self, s: &Spec, at: &str) -> Panel {
         let fixed = self.flag(&s.fixed, &format!("{at}.fixed")).filter(|c| !c.0.is_empty());
         // A button's `size` is its own.
-        let size =
-            if s.button.is_some() || s.action.is_some() || s.switch.is_some() { None } else { self.len(&s.size, &format!("{at}.size")) };
+        let size = if s.button.is_some() || s.action.is_some() || s.switch.is_some() || s.checkbox.is_some() {
+            None
+        } else {
+            self.len(&s.size, &format!("{at}.size"))
+        };
         Panel { size, min: self.len(&s.min, &format!("{at}.min")), max: self.len(&s.max, &format!("{at}.max")), fixed }
     }
 
     fn own(&mut self, s: &Spec, at: &str) -> Node {
         let switch = s.switch.is_some();
-        let button = s.button.is_some() || s.action.is_some() || switch;
+        let checkbox = s.checkbox.is_some();
+        let button = s.button.is_some() || s.action.is_some() || switch || checkbox;
         let icon = s.icon.is_some() && !button;
         let kinds = [
             s.slot.is_some(),
@@ -1532,11 +1576,12 @@ impl Compiler<'_, '_> {
             s.ring.is_some(),
             s.button.is_some() || s.action.is_some(),
             switch,
+            checkbox,
             s.separator,
         ];
         if kinds.iter().filter(|k| **k).count() > 1 {
             self.problems.push(format!(
-                "{at}: a node is one of slot, part, text, each, use, icon, image, actor, ring, button, switch and separator"
+                "{at}: a node is one of slot, part, text, each, use, icon, image, actor, ring, button, switch, checkbox and separator"
             ));
         }
         if switch {
@@ -1549,6 +1594,15 @@ impl Compiler<'_, '_> {
             ] {
                 if set {
                     self.problems.push(format!("{at}.{field}: a switch doesn't take it"));
+                }
+            }
+        }
+        if checkbox {
+            for (field, set) in
+                [("icon", s.icon.is_some()), ("hint", s.hint.is_some()), ("variant", s.variant.is_some()), ("loading", s.loading.is_some())]
+            {
+                if set {
+                    self.problems.push(format!("{at}.{field}: a checkbox doesn't take it"));
                 }
             }
         }
@@ -1597,7 +1651,7 @@ impl Compiler<'_, '_> {
             What::Text(parts(text))
         } else if button {
             // An action alone is named by its action.
-            let frame = s.button.as_ref().or(s.switch.as_ref()).or(s.action.as_ref()).cloned().unwrap_or_default();
+            let frame = s.button.as_ref().or(s.switch.as_ref()).or(s.checkbox.as_ref()).or(s.action.as_ref()).cloned().unwrap_or_default();
             What::Button(Arc::new(self.button(&frame, s, at)))
         } else if s.separator {
             What::Separator
@@ -1659,13 +1713,16 @@ impl Compiler<'_, '_> {
         if shimmer.is_some() && s.text.is_none() {
             self.problems.push(format!("{at}.shimmer: only a text shimmers"));
         }
+        if s.select && s.text.is_none() {
+            self.problems.push(format!("{at}.select: only a text is selected"));
+        }
         let mut children: Vec<Node> = s.children.iter().enumerate().map(|(i, c)| self.node(c, &format!("{at}.children.{i}"))).collect();
         // Later children paint over earlier ones; `z` reorders them.
         children.sort_by_key(|c| c.z);
         let pane_dock = self.pane_dock(s, at);
         let motion = self.motion(s, at);
         if motion.is_some() && matches!(what, What::Button(_)) {
-            self.problems.push(format!("{at}: a button or switch doesn't take animation, transition or on"));
+            self.problems.push(format!("{at}: a button, switch or checkbox doesn't take animation, transition or on"));
         }
         let moving_below = motion.is_some()
             || matches!(what, What::Actor(_))
@@ -1693,8 +1750,10 @@ impl Compiler<'_, '_> {
             when,
             truncate: s.truncate,
             shimmer,
+            key: s.key.as_deref().map(parts),
             nowrap: s.nowrap,
             wrap: s.wrap,
+            select: s.select,
             clip: s.clip,
             border_under: s.border_under,
             split,
@@ -1969,7 +2028,7 @@ mod tests {
         assert_eq!(
             a.encode(),
             "group-1=agents;group-2=panes;group-3=usage;group-4=system;group-5=workspace_status;\
-             main=[c group-2@- [r group-3@- group-4@- group-5@-]@32px];right=[s *explorer changes scratches shells services];start=group-1;\
+             main=[c group-2@- [r group-3@- group-4@- group-5@-]@32px];right=[s *explorer changes scratches shells services history];start=group-1;\
              g:group-1=grid;g:group-2=grid;g:group-3=grid;g:group-4=grid;g:group-5=grid"
         );
         assert_eq!(crate::arrange::Arrangement::decode(&a.key, &a.encode()), Some(a));
@@ -2161,7 +2220,7 @@ mod tests {
             "animations.pulse.0%: no property \"wobble\"",
             "animations.pulse.50%.translate_x: a number",
             "animations.empty: no keyframes",
-            "templates.w.children.0.animation: no animation \"nope\" (there are: empty, pulse)",
+            "templates.w.children.0.animation: no animation \"nope\" (there are: drop-in, empty, fade-in, pulse, rise-in, rise-in-small, slide-in, stash-count-in, stash-pulse-count, stash-pulse-row)",
             "templates.w.children.1.animation: an animation needs a name",
             "templates.w.children.2.animation.duration: seconds",
             "templates.w.children.2.animation.direction: one of normal",
@@ -2171,7 +2230,7 @@ mod tests {
             "templates.w.children.3.transition: no property \"colour\"",
             "templates.w.children.4.transition: \"wobble\" is not an easing",
             "templates.w.children.5.on.tap: an event is one of appear, click, hover",
-            "templates.w.children.6: a button or switch doesn't take animation, transition or on",
+            "templates.w.children.6: a button, switch or checkbox doesn't take animation, transition or on",
             "templates.w.children.7.animation.play",
         ] {
             assert!(problems.iter().any(|p| p.contains(want)), "{want}\n{problems:#?}");
@@ -2440,12 +2499,25 @@ mod tests {
         assert_eq!(
             problems,
             [
-                "templates.s.children.1: a node is one of slot, part, text, each, use, icon, image, actor, ring, button, switch and separator",
+                "templates.s.children.1: a node is one of slot, part, text, each, use, icon, image, actor, ring, button, switch, checkbox and separator",
                 "templates.s.children.1.icon: a switch doesn't take it",
             ]
         );
         let super::What::Button(b) = &t.nodes["s"].children[0].what else { panic!("not a switch") };
         assert!(b.switch && b.frame == "on" && b.selected.is_some() && b.disabled.is_some());
+    }
+
+    #[test]
+    fn checkbox_compiles() {
+        let (t, problems) = compiled(
+            r#"{"s": { "children": [
+                { "checkbox": "skip", "label": "Don't ask again", "selected": "skipped" },
+                { "checkbox": "bad", "variant": "primary" }
+            ]}}"#,
+        );
+        assert_eq!(problems, ["templates.s.children.1.variant: a checkbox doesn't take it"]);
+        let super::What::Button(b) = &t.nodes["s"].children[0].what else { panic!("not a checkbox") };
+        assert!(b.checkbox && !b.switch && b.frame == "skip" && b.label.is_some() && b.selected.is_some());
     }
 
     #[test]
@@ -2462,7 +2534,7 @@ mod tests {
             problems,
             [
                 "templates.menu.m.children.0.label: only a button or a submenu takes it",
-                "templates.menu.m.children.1: a node is one of slot, part, text, each, use, icon, image, actor, ring, button, switch and separator",
+                "templates.menu.m.children.1: a node is one of slot, part, text, each, use, icon, image, actor, ring, button, switch, checkbox and separator",
             ]
         );
         let mut problems = vec![];

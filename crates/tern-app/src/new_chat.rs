@@ -306,6 +306,11 @@ fn can_chat(agent: &Option<AgentId>) -> bool {
     agent.as_ref().is_some_and(|a| model_picker::chat_agents().contains(a))
 }
 
+/// Agent `agent` begins as a chat: it has one and `agents.open_as_chat` is on.
+fn opens_as_chat(agent: &Option<AgentId>, cx: &App) -> bool {
+    can_chat(agent) && cx.try_global::<crate::settings::AgentsConfig>().is_some_and(|c| c.open_as_chat)
+}
+
 impl NewChat {
     /// `rows` to pick from, the one at `picked` at first, in its worktree
     /// `worktree` if given.
@@ -316,7 +321,8 @@ impl NewChat {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Made up when empty"));
         let catalog = model_catalog::store(cx);
         catalog.update(cx, |c, cx| c.look_installed(cx));
-        let (choice, chat) = catalog.read(cx).last().unwrap_or_else(|| {
+        // The last pick's agent and model, but chat or terminal as the settings say.
+        let (choice, _) = catalog.read(cx).last().unwrap_or_else(|| {
             let default = cx.try_global::<crate::settings::AgentsConfig>().and_then(|c| c.default.clone());
             let agent = match default.as_deref() {
                 Some(crate::agents::DEFAULT_SHELL) => None,
@@ -351,7 +357,7 @@ impl NewChat {
                 _ => {},
             }),
         ];
-        let chat = chat && can_chat(&choice.agent);
+        let chat = opens_as_chat(&choice.agent, cx);
         let (accounts, account) = session_accounts(cx);
         let mut this = Self {
             rows,
@@ -478,7 +484,7 @@ impl NewChat {
     pub fn take_agent(&mut self, agent: Option<AgentId>, cx: &mut Context<Self>) {
         if agent != self.choice.agent {
             // What was picked of another's goes.
-            self.chat = can_chat(&agent);
+            self.chat = opens_as_chat(&agent, cx);
             self.choice = Choice { agent, ..Default::default() };
             cx.notify();
         }

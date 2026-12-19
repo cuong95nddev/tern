@@ -1120,19 +1120,52 @@ impl Element for Inline {
                 let links = self.links.clone();
                 let mut hovered_link = hovered_link;
                 move |event: &MouseMoveEvent, phase, window, cx| {
-                    if !phase.bubble() || !hitbox.is_hovered(window) {
+                    if !phase.bubble() {
                         return;
                     }
-
-                    let updated =
-                        Self::link_range_for_position(&text_layout, &links, event.position);
+                    let updated = if hitbox.is_hovered(window) {
+                        Self::link_range_for_position(&text_layout, &links, event.position)
+                    } else {
+                        None
+                    };
                     if hovered_link != updated {
-                        hovered_link = updated;
+                        let left = std::mem::replace(&mut hovered_link, updated.clone());
+                        set_hovered_link(
+                            current_view,
+                            left.map(|r| r.start),
+                            updated.and_then(|range| {
+                                let url = links.iter().find(|(r, _)| *r == range)?.1.url.clone();
+                                Some((range, url))
+                            }),
+                            &text_layout,
+                            event.position,
+                            window,
+                            cx,
+                        );
                         cx.notify(current_view);
                     }
                 }
             });
         }
+
+        // Tern: the link under a right press, for the context menu it opens.
+        window.on_mouse_event({
+            let links = self.links.clone();
+            let text_layout = text_layout.clone();
+            let hitbox = hitbox.clone();
+            move |event: &MouseDownEvent, phase, window, cx| {
+                if phase != gpui::DispatchPhase::Capture
+                    || event.button != MouseButton::Right
+                    || !hitbox.is_hovered(window)
+                {
+                    return;
+                }
+                let link = Self::link_for_position(&text_layout, &links, event.position);
+                cx.set_global(crate::text::text_view::RightClickedLink(
+                    link.map(|l| (event.position, l.url)),
+                ));
+            }
+        });
 
         if !is_selection {
             // click to open link
@@ -1144,7 +1177,9 @@ impl Element for Inline {
                 let link_click_handler = self.link_click_handler.clone();
 
                 move |event: &MouseUpEvent, phase, window, cx| {
-                    if !phase.bubble() || !hitbox.is_hovered(window) {
+                    // Tern: only the left button opens a link; the right
+                    // one opens the context menu.
+                    if !phase.bubble() || event.button != MouseButton::Left || !hitbox.is_hovered(window) {
                         return;
                     }
                     if text_view_state
@@ -2464,5 +2499,47 @@ mod retained_layout_tests {
                 .count()
         });
         assert_eq!(alive, 3, "one live layout per remaining fragment");
+    }
+}
+
+/// Tern: tell [`crate::text::hovered_link`] the link under the mouse in an
+/// element (`link`), or that it left the element's link.
+fn set_hovered_link(
+    view: gpui::EntityId,
+    left: Option<usize>,
+    link: Option<(Range<usize>, SharedString)>,
+    layout: &TextLayout,
+    mouse: Point<Pixels>,
+    window: &Window,
+    cx: &mut App,
+) {
+    use crate::text::text_view::{HoverLink, HoveredLink};
+    let current = cx.default_global::<HoveredLink>().0.clone();
+    let next = match link {
+        Some((range, url)) => {
+            let lh = layout.line_height();
+            let start = layout.position_for_index(range.start).unwrap_or(mouse);
+            let end = layout.position_for_index(range.end).unwrap_or(mouse);
+            // The line under the mouse: the link's start or end on it, or
+            // the mouse's place when it wraps past.
+            let rows = ((mouse.y - start.y) / lh).floor().max(0.);
+            let top = start.y + lh * rows;
+            let left = if rows == 0. { start.x } else { mouse.x.min(start.x) };
+            let right = if (end.y - top).abs() < lh / 2. { end.x } else { mouse.x.max(left) + px(1.) };
+            Some(HoverLink {
+                url,
+                bounds: Bounds::from_corners(gpui::point(left, top), gpui::point(right.max(left + px(1.)), top + lh)),
+                window: window.window_handle(),
+                key: (view, range.start),
+            })
+        },
+        // Leaving: only its own link is cleared, not one another element set.
+        None => match &current {
+            Some(c) if Some(c.key) == left.map(|l| (view, l)) => None,
+            _ => return,
+        },
+    };
+    if current != next {
+        cx.set_global(HoveredLink(next));
     }
 }

@@ -287,6 +287,13 @@ impl Meter {
                 let named = self.model.as_ref().and_then(|m| models.get(m)).and_then(window);
                 self.size = named.or_else(|| models.values().filter_map(window).max()).or(self.size);
             },
+            // Its answer to `get_context_usage`: the window's size, which
+            // otherwise comes only as a turn ends (a `result`).
+            Some("control_response") => {
+                let answer = line.pointer("/response/response").filter(|a| a.get("totalTokens").is_some());
+                let size = |k: &str| answer.and_then(|a| a.get(k)).and_then(Value::as_u64).filter(|s| *s > 0);
+                self.size = size("rawMaxTokens").or_else(|| size("maxTokens")).or(self.size);
+            },
             Some("conversation_reset") => (self.used, self.first) = (None, None),
             Some("system") if line.get("subtype").and_then(Value::as_str) == Some("compact_boundary") => {
                 (self.used, self.first) = (None, None);
@@ -297,6 +304,11 @@ impl Meter {
 
     pub fn reading(&self) -> Option<Reading> {
         self.of(self.used?)
+    }
+
+    /// The window's size is known yet.
+    pub fn knows_size(&self) -> bool {
+        self.size.is_some()
     }
 
     /// How full it was at the conversation's first message.
@@ -441,6 +453,21 @@ mod tests {
         // The window stays known, so a turn's messages read as they come.
         m.read(&assistant("big", 5000));
         assert_eq!(m.reading(), Some(Reading { percent: 50., size: 10000 }));
+    }
+
+    /// Asked mid-turn, Claude names the window before the turn ends.
+    #[test]
+    fn a_meter_reads_the_window_claude_names_when_asked() {
+        let mut m = Meter::default();
+        m.read(&assistant("big", 1000));
+        let answer = |raw: u64| json!({"type": "control_response", "response": {"subtype": "success", "request_id": "c", "response": {"totalTokens": 900, "maxTokens": 8000, "rawMaxTokens": raw}}});
+        m.read(&answer(10000));
+        assert_eq!(m.reading(), Some(Reading { percent: 10., size: 10000 }));
+        // Another control's answer leaves it be.
+        m.read(&json!({"type": "control_response", "response": {"subtype": "success", "request_id": "u", "response": {"maxTokens": 5}}}));
+        assert_eq!(m.reading().map(|r| r.size), Some(10000));
+        m.read(&answer(0));
+        assert_eq!(m.reading().map(|r| r.size), Some(8000));
     }
 
     #[test]

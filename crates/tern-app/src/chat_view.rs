@@ -20,13 +20,15 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::command::{Command, CommandItem, CommandState};
-use gpui_kit::component::diff::{Diff, DiffFile, DiffHunkSeparator, DiffState};
+use gpui_kit::component::diff::{Diff, DiffAnnotation, DiffFile, DiffHunkSeparator, DiffLinePosition, DiffLineRange, DiffSide, DiffState};
 use gpui_kit::component::input::{
-    Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveRight, MoveUp, Paste, Position, Textarea, TextareaState,
+    DeleteToBeginningOfLine, Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MovePageDown, MovePageUp, MoveRight,
+    MoveUp, OutdentInline, Paste, Position, Textarea, TextareaState,
 };
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::scroll::{ScrollableMask, Scrollbar, ScrollbarMode};
+use gpui_kit::component::speech::{SpeechError, SpeechEvent, SpeechState, SpeechStatus, SpeechWaveform};
 use gpui_kit::component::text::{RangeHighlight, TextView, TextViewState, TextViewStyle};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _};
 use gpui_kit::*;
@@ -34,6 +36,9 @@ use serde_json::{Value, json};
 use tern_agent::{AgentId, Capability};
 use tern_chat::claude::task_tail::TaskTail;
 use tern_chat::prompt::{self, web_url};
+use tern_chat::pull_requests::{self, OpenedPr};
+
+use crate::link_peek;
 use tern_chat::timeline::{self, Open, Row, TurnFile, edited};
 use tern_chat::{Answer, Ask, ChatDriver, Elicit, ElicitAnswer, Entry, FieldKind, PermissionMode, Transcript, UserImage, summary, tasks};
 use tern_mux::client::{ChatEvent as MuxChatEvent, ChatSink, Connector, OpenChat, RemoteChat};
@@ -68,16 +73,38 @@ const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 /// The branches a draft's new worktree offers to start from.
 const MAX_BRANCHES: usize = 200;
 
+/// How long "No speech heard" stays, as in T3 Code.
+const NO_SPEECH_NOTE: Duration = Duration::from_millis(2500);
+
 /// An image going with the next message.
 struct Attachment {
     name: String,
     image: Arc<Image>,
 }
 
-actions!(chat, [FindInChat]);
+actions!(chat, [FindInChat, PickModel, NextEffort, NextMode, EditQueued, PageUp, PageDown, ToStart, ToEnd, StashPrompt, Dictate]);
 
+/// The chat's keys, T3 Code's (`packages/shared/src/keybindings.ts`): ⌘⇧M
+/// the model picker, ⌘⇧E the next effort level, ⌘⇧A the next permission
+/// mode, ⌥↑ edits the last queued message.
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([crate::platform::bind("cmd-f", FindInChat, Some("ChatView"))]);
+    use crate::platform::bind;
+    cx.bind_keys([
+        bind("cmd-f", FindInChat, Some("ChatView")),
+        bind("cmd-shift-m", PickModel, Some("ChatView")),
+        bind("cmd-shift-e", NextEffort, Some("ChatView")),
+        bind("cmd-shift-a", NextMode, Some("ChatView")),
+        bind("alt-up", EditQueued, Some("ChatView")),
+        // T3 Code's composer stash.
+        bind("cmd-s", StashPrompt, Some("ChatView")),
+        // T3 Code's voice input.
+        bind("cmd-shift-d", Dictate, Some("ChatView")),
+        // Orca's reader keys: the transcript moves, whatever has the focus.
+        bind("pageup", PageUp, Some("ChatView")),
+        bind("pagedown", PageDown, Some("ChatView")),
+        bind("cmd-home", ToStart, Some("ChatView")),
+        bind("cmd-end", ToEnd, Some("ChatView")),
+    ]);
 }
 
 /// Find in chat (⌘F): the bar's box, and what it found.
@@ -110,11 +137,19 @@ const PLACEHOLDER: &str = "Ask anything. @ files, / commands";
 /// a longer queue shows one less, and the Show all line.
 const QUEUE_SHOWN: usize = 3;
 
+/// The longest code block colored in the message box, and the longest
+/// colored as it is typed (longer ones wait for a pause), T3 Code's.
+const CODE_COLOR_MAX: usize = 20_000;
+const CODE_COLOR_DEFER: usize = 2_000;
+
 /// A message sent while the agent works: it waits for the turn to end, as
 /// Orca's queue does, unless the user steers it in now.
 struct Queued {
     text: String,
     attachments: Vec<Attachment>,
+    /// The user's own words, not a message Tern gives the agent (a task's
+    /// end): sent while a turn runs, it goes in as a steer.
+    own: bool,
     /// Being edited in place: the box that holds the new text. It waits
     /// (isn't sent) until saved.
     editor: Option<(Entity<TextareaState>, Subscription)>,
@@ -125,6 +160,12 @@ struct Queued {
 pub enum ChatEvent {
     /// The title changed (the first message gives it).
     Title,
+    /// A side chat's "Add to chat": attach chat `id` (called `title`) to
+    /// the next message of chat `parent`, its main thread (T3 Code's).
+    AddToChat { parent: String, id: String, title: String },
+    /// Open `agent`'s conversation `id` in a chat tab (the one a fork came
+    /// from), or bring forward the tab that shows it.
+    OpenSession { agent: String, id: String },
     /// Its chat in the daemon changed (started, attached, ended): the
     /// session should be saved, to attach to it after a restart.
     Chat,
@@ -146,9 +187,21 @@ pub enum ChatEvent {
     /// Nothing is sent yet, and it should begin elsewhere.
     Draft(DraftAsk),
     /// Open a chat beside it that starts as `fork` of its conversation,
-    /// asking `question` (`/fork`, `/side`); its cut was saved at `at` (ms
-    /// since the Unix epoch).
-    Fork { fork: tern_chat::Fork, at: Option<u64>, question: Option<String> },
+    /// with `then` in its message box (`/fork`, `/side`, Ask in side chat);
+    /// its cut was saved at `at` (ms since the Unix epoch).
+    Fork { fork: tern_chat::Fork, at: Option<u64>, then: ForkThen },
+}
+
+/// What a fork's message box gets as it opens.
+#[derive(Clone, Debug, Default)]
+pub enum ForkThen {
+    /// Nothing: the user writes there (`/fork`).
+    #[default]
+    Empty,
+    /// A question, sent at once (`/side`, `/btw`).
+    Send(String),
+    /// A draft to finish: selected text quoted (Ask in side chat).
+    Draft(String),
 }
 
 /// Where a chat with nothing sent yet should begin instead.
@@ -215,6 +268,27 @@ pub enum Waiting {
 }
 
 /// A file change drawn as a diff.
+/// A comment on lines of a turn's diff, sent with the next message (T3
+/// Code's review comments).
+struct DiffComment {
+    id: u64,
+    /// The diff it is on ([`ChatView::diffs`]' key) and its lines there.
+    diff: usize,
+    range: DiffLineRange,
+    /// The lines as the message names them (`L3`, `-L2 to -L4`) and as they read.
+    label: String,
+    excerpt: String,
+    text: String,
+}
+
+/// A comment being written under lines of a diff.
+struct CommentDraft {
+    diff: usize,
+    range: DiffLineRange,
+    input: Entity<TextareaState>,
+    _sub: Subscription,
+}
+
 struct ShownDiff {
     patch: String,
     state: Entity<DiffState>,
@@ -241,6 +315,44 @@ fn row_changes(old: &[Row], old_sigs: &[u64], new: &[Row], new_sigs: &[u64]) -> 
     (same..redrawn, kept..old.len(), new.len() - kept)
 }
 
+/// A link the mouse is on, and its card (see [`ChatView::link_hovered`]).
+struct Peek {
+    url: String,
+    target: link_peek::Target,
+    /// The link's line box, in the window.
+    at: Bounds<Pixels>,
+    /// Past its wait: the card is drawn.
+    shown: bool,
+    /// None while it is read; Some(None): nothing to show.
+    found: Option<Option<link_peek::Found>>,
+    image: Option<Arc<Image>>,
+    icon: Option<Arc<Image>>,
+}
+
+impl Peek {
+    fn set(&mut self, found: Option<link_peek::Found>) {
+        let picture = |p: &Option<link_peek::Picture>| {
+            p.as_ref().map(|p| {
+                use link_peek::PictureFormat as F;
+                let format = match p.format {
+                    F::Png => ImageFormat::Png,
+                    F::Jpeg => ImageFormat::Jpeg,
+                    F::Gif => ImageFormat::Gif,
+                    F::Webp => ImageFormat::Webp,
+                    F::Ico => ImageFormat::Ico,
+                    F::Svg => ImageFormat::Svg,
+                };
+                Arc::new(Image::from_bytes(format, (*p.bytes).clone()))
+            })
+        };
+        (self.image, self.icon) = match &found {
+            Some(link_peek::Found::Web(w)) => (picture(&w.image), picture(&w.icon)),
+            _ => (None, None),
+        };
+        self.found = Some(found);
+    }
+}
+
 pub struct ChatView {
     root: PathBuf,
     account: String,
@@ -262,6 +374,56 @@ pub struct ChatView {
     live: bool,
     /// Lines written before the daemon was reached.
     outbox: Vec<String>,
+    /// For an agent that saves no conversation Tern reads (OpenCode): the
+    /// lines its replay is made of, read and written, since the transcript
+    /// was last loaded. Kept on a switch to another agent, so that part
+    /// shows again (see [`Self::prior_entries`]).
+    lines: Vec<String>,
+    /// The snapshot of the files taken as a message is sent (see
+    /// `tern_fs::checkpoint`): until it is done, what goes to the agent
+    /// waits in `held`, so the agent changes nothing before it.
+    snapshot: Option<Task<()>>,
+    held: Vec<String>,
+    /// The usage-limit card (Orca's): the chat continues by itself at the
+    /// reset when `limit_auto`; `limit_timer` wakes it then.
+    limit_auto: bool,
+    limit_timer: Option<(u64, Task<()>)>,
+    /// The limit hit whose card the user closed.
+    limit_closed: Option<tern_chat::LimitHit>,
+    /// The limit hit that the chat moved away from to another account
+    /// (Orca's account switch): it can go on before the reset.
+    limit_moved: Option<tern_chat::LimitHit>,
+    /// The goal banner shows its whole objective.
+    goal_open: bool,
+    /// Comments on diff lines waiting for the next message, the one being
+    /// written, the next one's id, and a count of what was typed in it (its
+    /// row is drawn again).
+    diff_comments: Vec<DiffComment>,
+    comment_draft: Option<CommentDraft>,
+    next_comment: u64,
+    comment_typed: u64,
+    /// Writes what is typed and not sent to the conversation's draft file a
+    /// moment after the typing stops (T3 Code's `composerDraftStore`).
+    draft_save: Option<Task<()>>,
+    /// Stop was asked and the turn goes on: `stuck` once it went on for
+    /// [`STOP_PATIENCE`], when Force stop is offered.
+    stop_wait: Option<Task<()>>,
+    stuck: bool,
+    /// Long texts pasted into the box, shown there as `[Pasted text #N +L
+    /// lines]` (as Claude Code and Orca do) and put back when sent.
+    pasted: Vec<String>,
+    /// The open approval card is folded to a strip (Esc, as Orca's).
+    ask_folded: bool,
+    /// The row at the top of the transcript when last drawn (the rail's mark).
+    rail_top: Option<usize>,
+    /// The reply being read aloud (T3 Code's Read aloud), by entry, and the
+    /// system's speech program reading it.
+    speaking: Option<(usize, std::process::Child)>,
+    /// Dictation (T3 Code's voice input): the microphone and the system's
+    /// recognizer, on this machine only; what it says over the mic.
+    speech: Entity<SpeechState>,
+    voice_note: Option<(String, bool)>,
+    _voice_note: Option<Task<()>>,
     /// The chat being opened is attached to (not started): what it said is
     /// replayed over the saved history.
     replay: bool,
@@ -281,6 +443,13 @@ pub struct ChatView {
     _answer_sub: Subscription,
     /// The question card's keys (digits pick, arrows step) when no box has them.
     card_focus: FocusHandle,
+    /// The transcript's, once clicked: keys typed then go to the message box.
+    reading_focus: FocusHandle,
+    /// Where the transcript was laid out last: a selection bar shows over
+    /// text selected inside it.
+    transcript_at: Rc<std::cell::Cell<Bounds<Pixels>>>,
+    /// Re-renders as the window's text selection is made, moves or goes away.
+    _selection_sub: Subscription,
     /// The question card's state: the question shown, the picks and words
     /// typed for each, and whether it is folded to a line.
     q: prompt::Question,
@@ -299,13 +468,54 @@ pub struct ChatView {
     thumbs: HashMap<usize, (Arc<[u8]>, Arc<Image>)>,
     /// The diffs drawn: of opened file changes and of requests to make one, by entry.
     diffs: HashMap<usize, ShownDiff>,
+    /// Why the last Enter didn't send: the message is over the length limit
+    /// (T3 Code's); checked again as it changes, until it is under.
+    too_long: Option<String>,
+    /// The stash's list shows over the message box, with entry `stash_at`
+    /// marked (T3 Code's stash menu).
+    stash_open: bool,
+    stash_at: usize,
+    /// The colors of the message box's code blocks, waiting out a pause
+    /// while a long one is typed in (see [`Self::color_code`]).
+    _code_colors: Option<Task<()>>,
+    /// Bumped per prompt stashed: each new value replays the stash count's
+    /// pulse (T3 Code's pulseKey); 0 is never pulsed.
+    stash_pulse: u64,
+    /// The chats attached to the next message, by session and title (T3
+    /// Code's thread contexts; read with `tern --chat read`).
+    chats: Vec<(String, String)>,
+    /// Passages of the replies cited in the next message (T3 Code's
+    /// citations), and the one whose comment is being written, with its box.
+    citations: Vec<tern_chat::citations::Citation>,
+    cite_edit: Option<(usize, Entity<TextareaState>, Subscription)>,
+    /// This chat is a side chat of that one (Ask in side chat, `/side`):
+    /// its "Add to chat" attaches it there. Kept in `data/chats/<session>.side`.
+    side_of: Option<String>,
+    /// Orca's "New" marker: what the reader had seen (entries, and the size
+    /// of the last one, which may still grow), whether the window was
+    /// active when last drawn, when the transcript changed and went undrawn,
+    /// and the first entry that came while the reader was away, with the
+    /// row the marker draws above.
+    seen: (usize, usize),
+    was_active: bool,
+    changed_at: Option<Instant>,
+    new_from: Option<usize>,
+    new_row: Option<usize>,
+    /// Orca's rail panel: the mouse is over the rail, its filter box, and
+    /// the result marked (by ↑/↓ or the mouse).
+    rail_hover: bool,
+    rail_filter: Option<(Entity<InputState>, Subscription)>,
+    rail_pick: Option<usize>,
     mode: PermissionMode,
     /// The user picked `mode`; else Claude starts in its own (the user's
     /// settings and arguments) and says which.
     mode_picked: bool,
-    /// Each reply's text view, by entry, with the text it was given: find
-    /// marks its matches in it.
-    texts: HashMap<usize, (Entity<TextViewState>, String)>,
+    /// Each reply's text view, by entry, with its text and what it was
+    /// given (its code spans naming files made links): find marks its
+    /// matches in it.
+    texts: HashMap<usize, (Entity<TextViewState>, String, String)>,
+    /// The files code spans' paths were found to name (see `update_texts`).
+    code_paths: HashMap<String, PathBuf>,
     /// Find in chat, while its bar is open.
     find: Option<Find>,
     /// Its account's limits, in the message box; None for an agent with none.
@@ -313,6 +523,9 @@ pub struct ChatView {
     /// The workspace's files, for `@` mentions: read once, as one is first typed.
     files: Arc<Vec<String>>,
     _files: Option<Task<()>>,
+    /// The chats saved in this folder, by session and title, for `@`
+    /// mentions of chats (T3 Code's thread mentions).
+    chat_list: Arc<Vec<(String, String)>>,
     /// Reading the saved conversations for Session History (`/resume`).
     _history: Option<Task<()>>,
     /// The tray `/mcp` or `/usage` opened over the message box.
@@ -340,6 +553,26 @@ pub struct ChatView {
     /// What was copied a moment ago (`copy_key`): its button shows a check.
     copied: Option<u64>,
     _copied: Option<Task<()>>,
+    /// What the "Opened tern#12" lines know of their pull requests, by
+    /// [`tern_chat::pull_requests::OpenedPr::key`].
+    prs: HashMap<String, crate::pr_card::Look>,
+    /// [`tern_chat::pull_requests::changes`] when last looked: more, and
+    /// the cards read theirs again.
+    pr_changes: usize,
+    /// A card is due to be read again: done when the chat is drawn next, so
+    /// a hidden tab asks nothing.
+    pr_due: bool,
+    _pr_wake: Option<Task<()>>,
+    /// The card hovering a link shows (Orca's link peek), with what was
+    /// read of it.
+    peek: Option<Peek>,
+    /// The mouse is over the card: it stays open.
+    peek_hovered: bool,
+    /// The window the chat is in: a hovered link elsewhere isn't its own.
+    peek_window: AnyWindowHandle,
+    _peek_sub: Subscription,
+    _peek_wait: Option<Task<()>>,
+    _peek_load: Option<Task<()>>,
     /// The last mode other than Plan: an approved plan goes back to it, as
     /// Claude stays in Plan until told.
     build_mode: PermissionMode,
@@ -354,6 +587,9 @@ pub struct ChatView {
     settings: Option<tern_chat::Settings>,
     /// It was asked so since it started.
     settings_asked: bool,
+    /// The models this chat last told the catalog of: told once, not on
+    /// every update (two chats saying different lists took turns).
+    told: Option<(Vec<tern_chat::Model>, Option<tern_chat::Settings>)>,
     /// Run in the fast mode, and with Ultracode.
     fast: bool,
     ultracode: bool,
@@ -367,6 +603,11 @@ pub struct ChatView {
     /// A rewind is done on screen: the agent starts from this copy of the
     /// conversation, under a new id, when the user sends again.
     fork: Option<tern_chat::Fork>,
+    /// The agent picked for the next message, with its model (Orca's
+    /// harness switch): the chat goes on with it once that is sent.
+    switch_to: Option<(AgentId, Option<String>)>,
+    /// The entries before this one came of the chat's earlier agents.
+    prior: usize,
     /// The slash command picked in the list over the message box.
     slash: usize,
     /// The text the list was dismissed for (Escape); it shows again once the text changes.
@@ -398,6 +639,19 @@ pub struct ChatView {
     /// chat has nothing above it for the card to lie over.
     card_end: Pixels,
     foot: Option<Pixels>,
+    /// The foot's height: it lies over the timeline, whose last row stays
+    /// clear of it.
+    foot_h: Pixels,
+    /// Whether rows go on under the message box (it takes its shadow).
+    lifted: bool,
+    /// Entries from here on came in while the chat was open, a few at a
+    /// time: their rows rise in as they show. Ones read back at once don't.
+    live_from: usize,
+    entries_seen: usize,
+    /// Where the reader was in this conversation when its tab last closed,
+    /// to go back to once its rows are built (T3 Code's remembered
+    /// timeline position): the entry at the top and how far into its row.
+    restore: Option<(usize, Pixels)>,
     input: Entity<TextareaState>,
     title: String,
     _input_sub: Subscription,
@@ -405,6 +659,10 @@ pub struct ChatView {
     _ticker: Option<Task<()>>,
     /// The outputs of the tool calls opened, as drawn: by entry.
     outputs: HashMap<usize, chat_output::Output>,
+    /// The results of those with a look of their own (a file read, a
+    /// search, a web search), read and highlighted: by entry, with what
+    /// they were made from.
+    results: RefCell<HashMap<usize, (u64, Rc<ResultView>)>>,
     /// The output files of Claude's running commands, read as they grow:
     /// by tool call id.
     tails: HashMap<String, TaskTail>,
@@ -499,7 +757,33 @@ impl ChatView {
         let (reply, reply_sub) = Self::make_reply(window, cx);
         let (answer_box, answer_sub) = Self::make_answer_box(window, cx);
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+        // The message rail marks the message at the top as it scrolls.
+        cx.observe(&scroller, |this: &mut Self, s, cx| {
+            let top = s.read(cx).visible_top().item_ix;
+            let lifted = s.read(cx).is_scrolled_up();
+            if this.rail_top != Some(top) || this.lifted != lifted {
+                this.rail_top = Some(top);
+                this.lifted = lifted;
+                cx.notify();
+            }
+        })
+        .detach();
+        // The window coming back to the front is a return to the chat.
+        cx.observe_window_activation(window, |_, _, cx| cx.notify()).detach();
+        // The chat's own settings (opened pull requests, link previews) lay
+        // the timeline out again.
+        let mut flags = chat_flags(cx);
+        cx.observe_global::<crate::settings::AgentsConfig>(move |this: &mut Self, cx| {
+            let now = chat_flags(cx);
+            if std::mem::replace(&mut flags, now) != now {
+                this.refresh(cx);
+            }
+        })
+        .detach();
+        // Where the reader was, kept as the tab closes for it opened again.
+        cx.on_release(|this: &mut Self, cx| this.note_reading_place(cx)).detach();
         let session = session.unwrap_or_else(tern_chat::new_session_id);
+        let side_of = read_side(&session);
         let trusted = crate::folder_trust::trusted(&account, &root);
         let agent = AgentId::new(driver.agent());
         let usage = tern_agent::registry().has(agent.as_str(), tern_agent::Capability::Usage).then(|| {
@@ -509,6 +793,11 @@ impl ChatView {
         });
         let offered = crate::model_catalog::store(cx);
         cx.observe(&offered, |_, _, cx| cx.notify()).detach();
+        // On this machine only, as T3 Code's: Windows' recognizer sends the
+        // audio to Microsoft, so there is none there.
+        let speech = cx.new(|cx| SpeechState::new(cx).system_fallback(cfg!(target_os = "macos")));
+        cx.observe(&speech, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(&speech, window, |this, _, ev: &SpeechEvent, window, cx| this.on_speech(ev, window, cx)).detach();
         let mut this = Self {
             root,
             usage,
@@ -522,6 +811,28 @@ impl ChatView {
             edit_told: None,
             live: false,
             outbox: Vec::new(),
+            lines: Vec::new(),
+            snapshot: None,
+            held: Vec::new(),
+            limit_auto: false,
+            limit_timer: None,
+            limit_closed: None,
+            limit_moved: None,
+            goal_open: false,
+            diff_comments: Vec::new(),
+            comment_draft: None,
+            next_comment: 0,
+            comment_typed: 0,
+            draft_save: None,
+            stop_wait: None,
+            stuck: false,
+            pasted: Vec::new(),
+            ask_folded: false,
+            rail_top: None,
+            speaking: None,
+            speech,
+            voice_note: None,
+            _voice_note: None,
             replay: false,
             rows: Vec::new(),
             gaps: Vec::new(),
@@ -533,6 +844,14 @@ impl ChatView {
             answer_box,
             _answer_sub: answer_sub,
             card_focus: cx.focus_handle(),
+            reading_focus: cx.focus_handle(),
+            transcript_at: Rc::default(),
+            _selection_sub: {
+                let me = cx.entity().downgrade();
+                gpui_kit::base::TextSelection::observe(window, cx, move |cx| {
+                    let _ = me.update(cx, |_, cx| cx.notify());
+                })
+            },
             q: prompt::Question::default(),
             offering: false,
             _advance: None,
@@ -541,6 +860,23 @@ impl ChatView {
             attachments: Vec::new(),
             thumbs: HashMap::new(),
             diffs: HashMap::new(),
+            too_long: None,
+            stash_open: false,
+            stash_at: 0,
+            stash_pulse: 0,
+            _code_colors: None,
+            chats: Vec::new(),
+            citations: Vec::new(),
+            cite_edit: None,
+            side_of,
+            seen: (0, 0),
+            was_active: false,
+            changed_at: None,
+            new_from: None,
+            new_row: None,
+            rail_hover: false,
+            rail_filter: None,
+            rail_pick: None,
             mode: PermissionMode::Default,
             mode_picked: false,
             build_mode: PermissionMode::Default,
@@ -552,12 +888,24 @@ impl ChatView {
             scrolls: Rc::default(),
             copied: None,
             _copied: None,
+            prs: HashMap::new(),
+            pr_changes: 0,
+            pr_due: false,
+            _pr_wake: None,
+            peek: None,
+            peek_hovered: false,
+            peek_window: window.window_handle(),
+            _peek_sub: gpui_kit::component::text::observe_hovered_link(cx, |this: &mut Self, cx| this.link_hovered(cx)),
+            _peek_wait: None,
+            _peek_load: None,
             files: Arc::new(Vec::new()),
             _files: None,
+            chat_list: Arc::new(Vec::new()),
             _history: None,
             tray: None,
             _tray_poll: None,
             texts: HashMap::new(),
+            code_paths: HashMap::new(),
             find: None,
             offered,
             mention: 0,
@@ -568,10 +916,13 @@ impl ChatView {
             picker_shut: None,
             settings: None,
             settings_asked: false,
+            told: None,
             fast: false,
             ultracode: false,
             fast_blocked: None,
             fork: None,
+            switch_to: None,
+            prior: 0,
             slash: 0,
             slash_dismissed: None,
             recalled: None,
@@ -588,12 +939,18 @@ impl ChatView {
             inset: Pixels::ZERO,
             card_end: Pixels::ZERO,
             foot: None,
+            foot_h: Pixels::ZERO,
+            lifted: false,
+            live_from: 0,
+            entries_seen: 0,
+            restore: None,
             input,
             title: format!("{short} Chat"),
             _input_sub: input_sub,
             _events: None,
             _ticker: None,
             outputs: HashMap::new(),
+            results: RefCell::default(),
             tails: HashMap::new(),
             _tailer: None,
             context: None,
@@ -622,6 +979,10 @@ impl ChatView {
             base: None,
             preparing: false,
         };
+        // What was typed in it and not sent, before Tern quit.
+        if let Some(text) = draft_path(&this.session).and_then(|p| std::fs::read_to_string(p).ok()).filter(|t| !t.trim().is_empty()) {
+            this.input.update(cx, |i, cx| i.set_value(text, window, cx));
+        }
         this.read_place();
         match chat_id {
             Some(id) => {
@@ -701,6 +1062,156 @@ impl ChatView {
         cx.notify();
     }
 
+    /// Put `text` in the message box as a quote, after what is typed there
+    /// (Orca's "Add to chat"): nothing is sent.
+    pub fn quote(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let quote = quote_of(text);
+        if quote.is_empty() {
+            return;
+        }
+        self.input.update(cx, |i, cx| {
+            let kept = i.value().trim_end().to_owned();
+            let value = if kept.is_empty() { quote } else { format!("{kept}\n\n{quote}") };
+            i.set_value(value, window, cx);
+            i.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Ask about `text` in a side chat: a fork beside this one, the text
+    /// quoted in its message box for the question to follow.
+    fn ask_aside(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let quote = quote_of(text);
+        if quote.is_empty() {
+            return;
+        }
+        self.fork_out(ForkThen::Draft(quote), window, cx);
+    }
+
+    /// Cite `quote`, selected in a reply, in the next message (T3 Code's
+    /// "Cite"): a chip over the message box, the reply's words around it
+    /// kept with it.
+    fn cite(&mut self, quote: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if tern_chat::citations::too_long(quote) {
+            return;
+        }
+        let wanted: String = quote.split_whitespace().collect::<Vec<_>>().join(" ");
+        let reply = self.shown().entries.iter().rev().find_map(|e| match e {
+            Entry::Text { text, .. } if text.split_whitespace().collect::<Vec<_>>().join(" ").contains(&wanted) => Some(text.clone()),
+            _ => None,
+        });
+        let Some(c) = tern_chat::citations::cite(&self.session, reply.as_deref(), quote) else { return };
+        if !self.citations.contains(&c) {
+            self.citations.push(c);
+        }
+        self.input.update(cx, |i, cx| i.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Write the comment on citation `at` (T3 Code's pencil on its chip):
+    /// a box over the message box, Enter saves, Esc cancels.
+    fn edit_citation(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = self.citations.get(at) else { return };
+        let comment = c.comment.clone().unwrap_or_default();
+        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 6).submit_on_enter(true).placeholder("Comment on this quote"));
+        input.update(cx, |i, cx| {
+            i.set_value(comment, window, cx);
+            i.focus(window, cx);
+        });
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { shift: false, .. } = ev {
+                this.end_citation_edit(true, window, cx);
+            }
+        });
+        self.cite_edit = Some((at, input, sub));
+        cx.notify();
+    }
+
+    /// Close the comment box, keeping what it says (`save`) or not.
+    fn end_citation_edit(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((at, input, _)) = self.cite_edit.take() else { return };
+        if save && let Some(c) = self.citations.get_mut(at) {
+            let comment: String = input.read(cx).value().chars().take(tern_chat::citations::MAX_COMMENT).collect();
+            *c = tern_chat::citations::with_comment(c, &comment);
+        }
+        self.input.update(cx, |i, cx| i.focus(window, cx));
+        cx.notify();
+    }
+
+    /// The reply cited passage `quote` is from, as the row showing it: the
+    /// last one before message `before` holding its words.
+    fn cited_row(&self, before: usize, quote: &str) -> Option<usize> {
+        let wanted: String = quote.split_whitespace().collect::<Vec<_>>().join(" ");
+        let entries = &self.shown().entries;
+        let ix = (0..before.min(entries.len())).rev().find(
+            |&k| matches!(&entries[k], Entry::Text { text, .. } if text.split_whitespace().collect::<Vec<_>>().join(" ").contains(&wanted)),
+        )?;
+        self.rows.iter().position(|r| matches!(r, Row::Text { ix: e, .. } if *e == ix))
+    }
+
+    /// The bar over text selected in the transcript (Codex's): Add to chat
+    /// quotes it in the message box, Ask in side chat in a fork's. Shown
+    /// once the drag that selects ends, above the selection's start (below
+    /// its end when the start is scrolled away).
+    fn selection_bar(&self, can_side: bool, me: &WeakEntity<Self>, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+        use gpui_kit::base::TextSelection;
+        let ends = TextSelection::ends(window, cx).filter(|e| !e.selecting)?;
+        let transcript = self.transcript_at.get();
+        let gap = px(6.);
+        let (at, anchor) = if ends.start_visible && transcript.contains(&ends.start.origin) {
+            (point(ends.start.left(), ends.start.top() - gap), Anchor::BottomLeft)
+        } else if ends.end_visible && transcript.contains(&ends.end.origin) {
+            (point(ends.end.left(), ends.end.bottom() + gap), Anchor::TopLeft)
+        } else {
+            return None;
+        };
+        let cite_long = tern_chat::citations::too_long(&TextSelection::selected_text(window, cx));
+        let bar = template::render(
+            "chat.selection",
+            template::Scope::default().var("can_side", can_side).var("cite_long", cite_long),
+            &mut |name, _, f| match (name, f) {
+                // A press on the bar must not clear the selection it acts on.
+                ("bar", Framed::Box(d)) => d
+                    .id("chat-selection-bar")
+                    .occlude()
+                    .child(
+                        canvas(|_, _, _| {}, |bounds, _, window, cx| TextSelection::register_touch_ui(bounds, window, cx))
+                            .absolute()
+                            .size_full(),
+                    )
+                    .into_any_element(),
+                ("quote", Framed::Button(b)) => b
+                    .on_click(on_event(me, |this: &mut Self, _: &ClickEvent, window, cx| {
+                        let text = TextSelection::selected_text(window, cx);
+                        TextSelection::clear(window, cx);
+                        this.quote(&text, window, cx);
+                    }))
+                    .into_any_element(),
+                ("cite", Framed::Button(b)) => b
+                    .on_click(on_event(me, |this: &mut Self, _: &ClickEvent, window, cx| {
+                        let text = TextSelection::selected_text(window, cx);
+                        if tern_chat::citations::too_long(&text) {
+                            return;
+                        }
+                        TextSelection::clear(window, cx);
+                        this.cite(&text, window, cx);
+                    }))
+                    .into_any_element(),
+                ("side", Framed::Button(b)) => b
+                    .on_click(on_event(me, |this: &mut Self, _: &ClickEvent, window, cx| {
+                        let text = TextSelection::selected_text(window, cx);
+                        TextSelection::clear(window, cx);
+                        this.ask_aside(&text, window, cx);
+                    }))
+                    .into_any_element(),
+                (_, f) => f.into_any_element(),
+            },
+            cx,
+        );
+        let at = anchored().position(at).anchor(anchor).snap_to_window_with_margin(px(8.));
+        Some(deferred(at.child(bar)).with_priority(1).into_any_element())
+    }
+
     /// The worktree the draft waited for could not be made.
     pub fn not_prepared(&mut self, cx: &mut Context<Self>) {
         self.preparing = false;
@@ -710,6 +1221,78 @@ impl ChatView {
     /// Send what the message box holds.
     pub fn send_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.send(false, window, cx);
+    }
+
+    /// Enter (`tab` None) or Tab (Some(out)) in the message box as Markdown
+    /// would have it (see [`crate::composer_md`]); false when the key keeps
+    /// its own meaning.
+    fn markdown_key(&mut self, tab: Option<bool>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (text, range) = {
+            let i = self.input.read(cx);
+            (i.value().to_string(), i.selected_range())
+        };
+        if !range.is_empty() || range.end > text.len() {
+            return false;
+        }
+        let edit = match tab {
+            None => crate::composer_md::enter(&text, range.end),
+            Some(out) => crate::composer_md::tab(&text, range.end, out),
+        };
+        let Some(edit) = edit else { return false };
+        self.input.update(cx, |i, cx| {
+            if !(edit.range.is_empty() && edit.text.is_empty()) {
+                i.set_selected_range(edit.range.clone(), cx);
+                i.replace(edit.text.clone(), window, cx);
+            }
+            i.set_selected_range(edit.cursor..edit.cursor, cx);
+        });
+        true
+    }
+
+    /// Color the code in the message box's fenced blocks by their language
+    /// (T3 Code's `composerCodeBlockHighlight`): at once, or after a pause
+    /// while a long block is typed in, its colors sliding with the words
+    /// meanwhile.
+    fn color_code(&mut self, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value();
+        let long = crate::composer_md::code_blocks(&text).iter().any(|(r, _)| r.len() > CODE_COLOR_DEFER);
+        if !long {
+            self._code_colors = None;
+            self.paint_code(cx);
+            return;
+        }
+        self._code_colors = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(300)).await;
+            let _ = this.update(cx, |this, cx| this.paint_code(cx));
+        }));
+    }
+
+    fn paint_code(&mut self, cx: &mut Context<Self>) {
+        use gpui_kit::component::highlighter::{Language, SyntaxHighlighter};
+        use gpui_kit::component::input::TextDecoration;
+        let text = self.input.read(cx).value();
+        let theme = cx.theme().highlight_theme.clone();
+        let mut colors = Vec::new();
+        for (range, lang) in crate::composer_md::code_blocks(&text) {
+            // Tokenizing a bigger block stalls typing (T3 Code's limit).
+            if lang.is_empty() || range.len() > CODE_COLOR_MAX {
+                continue;
+            }
+            let language = Language::from_str(lang);
+            if language == Language::Plain {
+                continue;
+            }
+            let code = &text[range.clone()];
+            let mut h = SyntaxHighlighter::new(language.name());
+            h.update(None, &gpui_kit::component::input::Rope::from(code), None);
+            colors.extend(
+                h.styles(&(0..code.len()), &*theme)
+                    .into_iter()
+                    .filter(|(r, style)| !r.is_empty() && *style != HighlightStyle::default())
+                    .map(|(r, style)| TextDecoration::new(range.start + r.start..range.start + r.end, style)),
+            );
+        }
+        self.input.update(cx, |i, cx| i.set_decorations(colors, cx));
     }
 
     /// Send `text` as a message of the user's.
@@ -747,7 +1330,12 @@ impl ChatView {
         let _ = short;
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 12).submit_on_enter(true).placeholder(PLACEHOLDER));
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            // With `agents.send_with_cmd_enter`, Enter adds a line and ⌘↩ sends.
+            InputEvent::PressEnter { secondary: false, shift: false } if cmd_enter(cx) => {
+                this.input.update(cx, |i, cx| i.insert("\n", window, cx));
+            },
             InputEvent::PressEnter { secondary: false, shift: false } => this.send(false, window, cx),
+            InputEvent::PressEnter { secondary: true, .. } if cmd_enter(cx) => this.send(false, window, cx),
             // ⌘↩: into the running turn.
             InputEvent::PressEnter { secondary: true, .. } => this.send(true, window, cx),
             InputEvent::Change => {
@@ -758,8 +1346,21 @@ impl ChatView {
                 if this.recalled.as_ref().is_some_and(|(_, r)| r.as_str() != text.as_ref()) {
                     this.recalled = None;
                 }
+                // The stash's list closes as the words change (T3 Code's).
+                this.stash_open = false;
+                // Answering the chat: nothing in it is news any more (Orca's).
+                if this.new_from.take().is_some() {
+                    this.refresh(cx);
+                }
+                // Once over the limit, it says by how much until it is under.
+                if this.too_long.is_some() {
+                    let typed = text.trim().to_owned();
+                    this.too_long = too_long(&this.outgoing(&typed, cx));
+                }
                 // It starts while the user types, so its commands and models are there.
                 this.warm(cx);
+                this.save_draft(cx);
+                this.color_code(cx);
                 cx.notify();
             },
             InputEvent::Focus => {
@@ -909,6 +1510,7 @@ impl ChatView {
         self.was_busy = self.t.busy;
         if ended {
             self.ask_title();
+            self.snap_turn_end(cx);
         }
         // The next queued message goes as the turn ends; one the user
         // stopped pauses the queue (Resume, or a row's Send).
@@ -921,7 +1523,7 @@ impl ChatView {
             && let Some(at) = self.queue.iter().position(|q| q.editor.is_none())
         {
             let next = self.queue.remove(at);
-            self.dispatch(next.text, next.attachments, cx);
+            self.send_next(next, cx);
             return;
         }
         if ended {
@@ -973,7 +1575,7 @@ impl ChatView {
     fn send_queued(&mut self, at: usize, cx: &mut Context<Self>) {
         if at < self.queue.len() {
             let q = self.queue.remove(at);
-            self.dispatch(q.text, q.attachments, cx);
+            self.send_next(q, cx);
         }
     }
 
@@ -1021,7 +1623,7 @@ impl ChatView {
         // A turn that ended while it was edited left it waiting.
         if !self.t.busy && !self.stopped() && at == 0 && save && !self.queue.is_empty() {
             let next = self.queue.remove(0);
-            self.dispatch(next.text, next.attachments, cx);
+            self.send_next(next, cx);
             return;
         }
         self.refresh(cx);
@@ -1038,10 +1640,11 @@ impl ChatView {
 
     /// Show the conversation the agent saved, up to `before` (see
     /// [`ChatDriver::load`]).
-    fn load_history(&mut self, before: Option<u64>) {
+    fn load_history(&mut self, before: Option<u64>, cx: &mut Context<Self>) {
         let record = record_path(&self.session).map(|p| tern_chat::read_record(&p)).unwrap_or_default();
         // Whatever was folded before goes with the transcript it was folded into.
         self.driver.reset();
+        self.lines.clear();
         let mut t = Transcript::default();
         if let Some(path) = saved_path(self.driver.agent(), &self.account, &self.root, &self.session)
             && let Err(e) = self.driver.load(&mut t, &path, before, record)
@@ -1049,9 +1652,70 @@ impl ChatView {
             log::warn!("chat: read {}: {e}", path.display());
             t = Transcript::default();
         }
+        // What the chat's earlier agents said, before (see `commit_switch`).
+        let prior = self.prior_entries();
+        self.prior = prior.len();
+        if !prior.is_empty() {
+            t.entries.splice(0..0, prior);
+            self.driver.shift(self.prior);
+        }
         self.t = t;
         self.forget_rows();
+        self.restore = cx.try_global::<ReadingPlaces>().and_then(|r| r.get(&self.session));
+        // What is read back was seen: nothing in it is new.
+        self.seen = self.seen_mark();
+        self.new_from = None;
         self.title_from_history();
+        self.history_turn_diffs(cx);
+    }
+
+    /// What each turn of the conversation read back changed on disk: the
+    /// snapshots taken as it ran (its message's and `-end`), compared again
+    /// (T3 Code's checkpoint diffs outlive the app).
+    fn history_turn_diffs(&mut self, cx: &mut Context<Self>) {
+        if !self.driver.caps().rewind {
+            return;
+        }
+        let ids: Vec<String> = self
+            .t
+            .entries
+            .iter()
+            .filter_map(|e| match e {
+                Entry::User { id: Some(id), .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let root = self.root.clone();
+        let session = self.session.clone();
+        let task = cx.background_spawn(async move {
+            let mut found = Vec::new();
+            for id in ids {
+                let end = format!("{id}-end");
+                if tern_fs::checkpoint::exists(&root, &id) && tern_fs::checkpoint::exists(&root, &end) {
+                    let files = disk_files(tern_fs::checkpoint::changes(&root, &id, &end));
+                    if !files.is_empty() {
+                        found.push((id, files));
+                    }
+                }
+            }
+            found
+        });
+        cx.spawn(async move |this, cx| {
+            let found = task.await;
+            let _ = this.update(cx, |this, cx| {
+                // Another conversation came meanwhile: not for it.
+                if found.is_empty() || this.session != session {
+                    return;
+                }
+                this.t.disk.extend(found);
+                this.t.version += 1;
+                this.refresh(cx);
+            });
+        })
+        .detach();
     }
 
     /// Forget what was held of the rows shown: the transcript was replaced.
@@ -1073,7 +1737,7 @@ impl ChatView {
     /// folder's config, so only in a folder the user trusts: elsewhere it
     /// waits for them to come to the chat.
     fn show_saved(&mut self, cx: &mut Context<Self>) {
-        self.load_history(None);
+        self.load_history(None, cx);
         if self.driver.resumes(&self.session) && crate::folder_trust::trusted(&self.account, &self.root) {
             self.warm(cx);
         }
@@ -1131,14 +1795,24 @@ impl ChatView {
         // After a rewind, a new conversation copied from the old one.
         let fork = self.fork.take();
         if fork.is_some() {
-            self.session = tern_chat::new_session_id();
+            let from = std::mem::replace(&mut self.session, tern_chat::new_session_id());
+            if let Some(parent) = &self.side_of {
+                write_side(&self.session, parent);
+            }
+            // The copy goes on after the same earlier agents.
+            let chain = read_chain(&from);
+            if !chain.is_empty()
+                && let Err(e) = write_chain(&self.session, &chain)
+            {
+                log::warn!("chat: can't keep the agents before {}: {e}", self.session);
+            }
             cx.emit(ChatEvent::Conversation);
         }
         let resume = fork.is_none()
             && (saved_path(self.driver.agent(), &self.account, &self.root, &self.session).is_some() || self.driver.resumes(&self.session));
         // Its load tells the whole conversation: what is on screen would show twice.
         if self.driver.resumes(&self.session) {
-            self.load_history(None);
+            self.load_history(None, cx);
         }
         // The flags the user picked are Claude's.
         let user_args = if self.agent().is(tern_agent::CLAUDE) { crate::window_state::claude_args() } else { String::new() };
@@ -1162,11 +1836,20 @@ impl ChatView {
             agent: Some(self.driver.agent().to_owned()),
         };
         // Before anything the user sends.
-        let mut first = self.driver.start_lines(&self.session, resume, &self.root);
+        let mut first = match fork.as_ref().and_then(|f| self.driver.fork_lines(f, &self.root)) {
+            Some(lines) => lines,
+            None => self.driver.start_lines(&self.session, resume, &self.root),
+        };
         first.extend(self.effort_picked.as_deref().and_then(|e| self.driver.effort_line(e)));
         first.extend(self.fast.then(|| self.driver.fast_line(true)).flatten());
         first.extend(self.ultracode.then(|| self.driver.ultracode_line(true)).flatten());
         self.driver.choose(self.model_picked.as_deref(), self.effort_picked.as_deref());
+        if self.mode_picked {
+            self.driver.choose_mode(self.mode);
+        }
+        if self.fast {
+            self.driver.choose_fast(true);
+        }
         self.settings_asked = false;
         self.outbox.splice(0..0, first);
         self.connect(OpenChat::Spawn(Box::new(spec)), cx);
@@ -1266,6 +1949,12 @@ impl ChatView {
 
     /// Write `line` to Claude (kept until the daemon is reached).
     fn write(&mut self, line: String) {
+        if self.keeps_lines() && tern_chat::kept_written(self.driver.agent(), &line) {
+            self.lines.push(line.clone());
+        }
+        if self.snapshot.is_some() {
+            return self.held.push(line);
+        }
         match &self.chat {
             Some(chat) => chat.send(line),
             None => self.outbox.push(line),
@@ -1290,8 +1979,14 @@ impl ChatView {
                     // It runs already: what asking would have kept from happening did.
                     self.trusted = true;
                     if self.replay {
+                        // Written before it was reached: not among what it kept.
+                        let written = std::mem::take(&mut self.lines);
                         // The history Claude saved before this program, then what it said.
-                        self.load_history(Some(started));
+                        self.load_history(Some(started), cx);
+                        if self.keeps_lines() {
+                            self.lines.extend(lines.iter().cloned());
+                            self.lines.extend(written);
+                        }
                         for reply in tern_chat::replay(self.driver.as_mut(), &mut self.t, &lines) {
                             self.write(reply);
                         }
@@ -1312,6 +2007,9 @@ impl ChatView {
                     }
                 },
                 MuxChatEvent::Line(line) => {
+                    if self.keeps_lines() {
+                        self.lines.push(line.clone());
+                    }
                     if let Some(reply) = self.driver.fold_line(&mut self.t, &line) {
                         self.write(reply);
                     }
@@ -1383,10 +2081,15 @@ impl ChatView {
     /// What the agent said of its models and what it runs at.
     fn follow_settings(&mut self, cx: &mut Context<Self>) {
         if !self.t.models.is_empty() {
-            let (agent, models) = (self.agent(), self.t.models.clone());
             // The level may be one the user picked.
             let settings = self.settings.clone().map(|s| tern_chat::Settings { effort: None, ..s });
-            crate::model_catalog::store(cx).update(cx, |c, cx| c.learn(&agent, &models, settings.as_ref(), cx));
+            let told = Some((self.t.models.clone(), settings));
+            if self.told != told {
+                self.told = told;
+                let (models, settings) = self.told.as_ref().map(|(m, s)| (m.as_slice(), s.as_ref())).unwrap_or_default();
+                let agent = self.agent();
+                crate::model_catalog::store(cx).update(cx, |c, cx| c.learn(&agent, models, settings, cx));
+            }
             if self.live && !self.settings_asked {
                 self.settings_asked = true;
                 self.ask_settings();
@@ -1448,6 +2151,9 @@ impl ChatView {
         }
         let handoff = handoff.filter(|h| *h != self.handoff);
         let session = self.t.session_id.clone().filter(|s| *s != self.session);
+        if let Some(new) = &session {
+            self.chain_follows(new);
+        }
         if handoff.is_some() || session.is_some() {
             self.handoff = handoff.unwrap_or_else(|| std::mem::take(&mut self.handoff));
             self.session = session.unwrap_or_else(|| std::mem::take(&mut self.session));
@@ -1507,7 +2213,13 @@ impl ChatView {
     /// it.
     fn send(&mut self, now: bool, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().trim().to_owned();
-        if (text.is_empty() && self.attachments.is_empty()) || self.preparing {
+        if (text.is_empty()
+            && self.attachments.is_empty()
+            && self.diff_comments.is_empty()
+            && self.chats.is_empty()
+            && self.citations.is_empty())
+            || self.preparing
+        {
             return;
         }
         // Orca's own commands (`/resume`, `/fork`, ...) never reach the
@@ -1530,15 +2242,277 @@ impl ChatView {
             cx.notify();
             return;
         }
+        let text = self.outgoing(&text, cx);
+        // Too long for the agent: it stays, with why (T3 Code's limit).
+        self.too_long = too_long(&text);
+        if self.too_long.is_some() {
+            cx.notify();
+            return;
+        }
         let attachments = std::mem::take(&mut self.attachments);
+        self.pasted.clear();
+        self.diff_comments.clear();
+        self.chats.clear();
+        self.citations.clear();
+        self.cite_edit = None;
         self.input.update(cx, |i, cx| i.set_value("", window, cx));
-        if self.t.busy && !(now && self.driver.caps().steer) {
-            self.queue.push(Queued { text, attachments, editor: None });
+        // While it works, Enter sends into the turn as the agent's own CLI
+        // does (Claude Code's); else it queues for the turn's end, ⌘Enter
+        // sends now.
+        let steer = self.driver.caps().steer && (now || self.driver.steers_on_enter());
+        if self.t.busy && !steer {
+            self.queue.push(Queued { text, attachments, own: true, editor: None });
             self.refresh(cx);
             self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
             return;
         }
-        self.dispatch(text, attachments, cx);
+        self.send_message(text, attachments, true, cx);
+    }
+
+    /// What the reader has seen of the transcript, as [`Self::seen`] holds it.
+    fn seen_mark(&self) -> (usize, usize) {
+        let e = &self.t.entries;
+        (e.len(), e.last().map_or(0, entry_size))
+    }
+
+    /// The first entry that came (or grew) after `seen`; never one the user
+    /// sent.
+    fn first_missed(&self, (len, size): (usize, usize)) -> Option<usize> {
+        let e = &self.t.entries;
+        let grew = len > 0 && len <= e.len() && entry_size(&e[len - 1]) != size && !matches!(e[len - 1], Entry::User { .. });
+        let start = if grew { len - 1 } else { len };
+        (start..e.len()).find(|&i| !matches!(e[i], Entry::User { .. }))
+    }
+
+    /// Orca's new-rows marker: drawn with the window active, the chat looks
+    /// at what came while the reader was away (the window behind, or the tab
+    /// not drawn for a while after it changed) and marks the first of it.
+    fn track_reading(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = window.is_window_active();
+        if active && self.viewing.is_none() {
+            let mark = self.seen_mark();
+            let away = !self.was_active || self.changed_at.is_some_and(|t| t.elapsed() > Duration::from_secs(1));
+            if mark != self.seen {
+                if away
+                    && cx.try_global::<crate::settings::AgentsConfig>().is_none_or(|a| a.mark_new_messages)
+                    && self.new_from.is_none()
+                    && mark.0 >= self.seen.0
+                    && let Some(first) = self.first_missed(self.seen)
+                {
+                    self.new_from = Some(first);
+                    cx.defer_in(window, |this, _, cx| this.refresh(cx));
+                }
+                self.seen = mark;
+            }
+            self.changed_at = None;
+        }
+        self.was_active = active;
+    }
+
+    /// The row the "New" marker draws above: the first row of what came
+    /// while the reader was away, or the bar of the turn it is in.
+    fn new_row_of(&self, rows: &[Row]) -> Option<usize> {
+        let from = self.new_from.filter(|_| self.viewing.is_none())?;
+        let e = &self.t.entries;
+        let turn_end = |user: usize| (user + 1..e.len()).find(|&i| matches!(e[i], Entry::User { .. })).unwrap_or(e.len());
+        rows.iter().position(|r| match r {
+            Row::Bar { user, .. } => *user < from && from < turn_end(*user),
+            r => row_entry(r).is_some_and(|i| i >= from),
+        })
+    }
+
+    /// Remember where the reader is, for this conversation opened again in
+    /// a new tab (none while a subagent's is shown: the main one opens).
+    fn note_reading_place(&mut self, cx: &mut App) {
+        if self.rows.is_empty() || !file_id(&self.session) {
+            return;
+        }
+        let s = self.scroller.read(cx);
+        let top = s.visible_top();
+        let at = (self.viewing.is_none() && s.is_scrolled_up())
+            .then(|| {
+                self.rows
+                    .iter()
+                    .enumerate()
+                    .skip(top.item_ix)
+                    .find_map(|(i, r)| Some((row_entry(r)?, if i == top.item_ix { top.offset_in_item } else { px(0.) })))
+            })
+            .flatten()
+            // A place not reached yet (its rows not built) stays as it was.
+            .or_else(|| self.restore.filter(|_| self.viewing.is_none()));
+        cx.default_global::<ReadingPlaces>().set(&self.session, at);
+    }
+
+    /// ⌘S: put what the message box holds away; with nothing in it, bring
+    /// back the only stashed prompt, or show the list (T3 Code's stash).
+    fn stash_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // In a queued message's editor, that message moves to the stash
+        // (T3 Code's queued edit).
+        if let Some(at) = self.queue.iter().position(|q| q.editor.as_ref().is_some_and(|(e, _)| e.focus_handle(cx).is_focused(window))) {
+            self.stash_queued(at, window, cx);
+            return;
+        }
+        let text = self.input.read(cx).value().trim_end().to_owned();
+        if self.prompt().is_some()
+            || (text.trim().is_empty() && self.attachments.is_empty() && self.chats.is_empty() && self.citations.is_empty())
+        {
+            let list = crate::chat_stash::entries();
+            if self.prompt().is_none() && list.len() == 1 && !self.stash_open {
+                let id = list[0].id.clone();
+                self.unstash(&id, window, cx);
+            } else {
+                self.stash_open = !self.stash_open;
+                self.stash_at = 0;
+                cx.notify();
+            }
+            return;
+        }
+        let images: Vec<(String, Arc<Image>)> = self.attachments.iter().map(|a| (a.name.clone(), a.image.clone())).collect();
+        match crate::chat_stash::add(text, self.pasted.clone(), &images, self.chats.clone(), self.citations.clone()) {
+            Ok(()) => {
+                self.attachments.clear();
+                self.pasted.clear();
+                self.chats.clear();
+                self.citations.clear();
+                self.cite_edit = None;
+                self.too_long = None;
+                self.input.update(cx, |i, cx| i.set_value("", window, cx));
+                self.stash_pulse += 1;
+                cx.refresh_windows();
+            },
+            Err(crate::chat_stash::StashError::Full) => window.push_notification(
+                format!(
+                    "Stash is full. The stash holds {} prompts. Restore or delete one to make room; the composer was left as-is.",
+                    crate::chat_stash::MAX
+                ),
+                cx,
+            ),
+            Err(crate::chat_stash::StashError::Io(e)) => {
+                log::warn!("chat stash: {e}");
+                window.push_notification("Could not stash this prompt", cx);
+            },
+        }
+    }
+
+    /// Queued message `at`, as its editor holds it now, goes to the stash
+    /// and leaves the queue; nothing is sent.
+    fn stash_queued(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(q) = self.queue.get(at) else { return };
+        let typed = q.editor.as_ref().map_or_else(|| q.text.clone(), |(e, _)| e.read(cx).value().to_string());
+        let (words, chats) = tern_chat::attached::split(typed.trim_end());
+        let (words, citations) = tern_chat::citations::split(words);
+        let images: Vec<(String, Arc<Image>)> = q.attachments.iter().map(|a| (a.name.clone(), a.image.clone())).collect();
+        if words.trim().is_empty() && images.is_empty() && chats.is_empty() && citations.is_empty() {
+            self.queue.remove(at);
+            self.refresh(cx);
+            return;
+        }
+        match crate::chat_stash::add(words, Vec::new(), &images, chats, citations) {
+            Ok(()) => {
+                self.queue.remove(at);
+                self.stash_pulse += 1;
+                self.input.update(cx, |i, cx| i.focus(window, cx));
+                self.refresh(cx);
+                cx.refresh_windows();
+            },
+            Err(crate::chat_stash::StashError::Full) => window.push_notification(
+                format!("Stash is full. The stash holds {} prompts. The message is still queued.", crate::chat_stash::MAX),
+                cx,
+            ),
+            Err(crate::chat_stash::StashError::Io(e)) => {
+                log::warn!("chat stash: {e}");
+                window.push_notification("Could not move the queued message to the stash", cx);
+            },
+        }
+    }
+
+    /// Bring stashed prompt `id` back into the message box, after what is
+    /// there; it leaves the stash.
+    fn unstash(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prompt().is_some() {
+            window.push_notification("Restore this prompt after the agent's question is answered.", cx);
+            return;
+        }
+        let Some((entry, images)) = crate::chat_stash::take(id) else { return };
+        let text = crate::chat_stash::merged(&self.input.read(cx).value(), self.pasted.len(), &entry);
+        self.pasted.extend(entry.pasted.iter().cloned());
+        for (name, image) in images {
+            self.attachments.push(Attachment { name, image: Arc::new(image) });
+        }
+        for c in &entry.citations {
+            if !self.citations.contains(c) {
+                self.citations.push(c.clone());
+            }
+        }
+        for (id, title) in &entry.chats {
+            if *id != self.session && !self.chats.iter().any(|(c, _)| c == id) {
+                self.chats.push((id.clone(), title.clone()));
+            }
+        }
+        if entry.images.len() > self.attachments.len() {
+            window.push_notification("Some attachments were not restored", cx);
+        }
+        let line = text.matches('\n').count() as u32;
+        let col = text.rsplit('\n').next().map_or(0, str::len) as u32;
+        self.input.update(cx, |i, cx| {
+            i.set_value(text, window, cx);
+            i.set_cursor_position(Position::new(line, col), window, cx);
+            i.focus(window, cx);
+        });
+        self.stash_open = false;
+        cx.refresh_windows();
+    }
+
+    /// Delete stashed prompt `id`; the list closes with the last.
+    fn drop_stashed(&mut self, id: &str, cx: &mut Context<Self>) {
+        crate::chat_stash::remove(id);
+        let left = crate::chat_stash::entries().len();
+        if left == 0 {
+            self.stash_open = false;
+        }
+        self.stash_at = self.stash_at.min(left.saturating_sub(1));
+        cx.refresh_windows();
+    }
+
+    /// Up/Down in the stash's list, when it shows.
+    fn stash_step(&mut self, by: isize, cx: &mut Context<Self>) -> bool {
+        let n = crate::chat_stash::entries().len();
+        if !self.stash_open || n == 0 {
+            return false;
+        }
+        self.stash_at = (self.stash_at as isize + by).rem_euclid(n as isize) as usize;
+        cx.notify();
+        true
+    }
+
+    /// The entry marked in the stash's list, when it shows.
+    fn stash_marked(&self) -> Option<String> {
+        self.stash_open.then(|| crate::chat_stash::entries().get(self.stash_at).map(|e| e.id.clone())).flatten()
+    }
+
+    /// The message `typed` sends: its pasted texts put back, the diff
+    /// comments after its words (T3 Code's).
+    fn outgoing(&self, typed: &str, cx: &App) -> String {
+        let comments = self
+            .diff_comments
+            .iter()
+            .filter_map(|c| Some(review_comment(self.diffs.get(&c.diff)?.state.read(cx).files().first()?.path().as_ref(), c)));
+        let text = [self.unpaste(typed)].into_iter().chain(comments).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n");
+        // The cited passages: their marks and block (T3 Code's).
+        let text = tern_chat::citations::append(&text, &self.citations);
+        // The attached chats go after it all, T3 Code's envelope.
+        let tern = tern_bridge::statusline::quote(&std::env::current_exe().unwrap_or_else(|_| "tern".into()).to_string_lossy());
+        let entries: Vec<String> = self.chats.iter().map(|(id, title)| tern_chat::attached::entry(&tern, id, title)).collect();
+        tern_chat::attached::append(&text, &entries)
+    }
+
+    /// Attach chat `id` (called `title`) to the next message.
+    pub fn attach_chat(&mut self, id: &str, title: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if id != self.session && !self.chats.iter().any(|(c, _)| c == id) {
+            self.chats.push((id.to_owned(), title.to_owned()));
+        }
+        self.input.update(cx, |i, cx| i.focus(window, cx));
+        cx.notify();
     }
 
     /// Whether user message `ix` offers "Rewind to here": an agent that can,
@@ -1546,6 +2520,7 @@ impl ChatView {
     fn rewindable(&self, ix: usize) -> bool {
         self.viewing.is_none()
             && self.driver.caps().rewind
+            && ix >= self.prior
             && matches!(self.t.entries.get(ix), Some(Entry::User { id: Some(_), images, .. }) if images.is_empty())
     }
 
@@ -1556,17 +2531,24 @@ impl ChatView {
         }
         let me = cx.entity().downgrade();
         let width = crate::style::el("dialog", cx).px("width");
+        // T3 Code's "Edit from here?": the files go back too when a snapshot
+        // of them was taken as the message was sent.
+        let files = match self.t.entries.get(ix) {
+            Some(Entry::User { id: Some(id), .. }) => tern_fs::checkpoint::exists(&self.root, id),
+            _ => false,
+        };
         window.open_dialog(cx, move |dialog, _, cx| {
+            let scope = move || template::Scope::new("rewind").var("files", files);
             let footer = template::render(
                 "dialog.rewind.footer",
-                template::Scope::new("rewind"),
+                scope(),
                 &mut |name, _, f| match (name, f) {
                     ("cancel", Framed::Button(b)) => b.on_click(|_, window, cx| window.close_dialog(cx)).into_any_element(),
-                    ("ok", Framed::Button(b)) => {
-                        let me = me.clone();
+                    (name @ ("ok" | "files"), Framed::Button(b)) => {
+                        let (me, restore) = (me.clone(), name == "files");
                         b.on_click(move |_, window, cx| {
                             window.close_dialog(cx);
-                            let _ = me.update(cx, |this, cx| this.rewind(ix, window, cx));
+                            let _ = me.update(cx, |this, cx| this.rewind(ix, restore, window, cx));
                         })
                         .into_any_element()
                     },
@@ -1576,16 +2558,17 @@ impl ChatView {
             );
             dialog
                 .w(width)
-                .title("Rewind to here?")
-                .content(move |c, _, cx| c.child(template::render_plain("dialog.rewind", template::Scope::new("rewind"), cx)))
+                .title("Edit from here?")
+                .content(move |c, _, cx| c.child(template::render_plain("dialog.rewind", scope(), cx)))
                 .footer(footer)
         });
     }
 
     /// Go back to before user message `ix`: it and all after it leave the
     /// chat, its words return to the message box, and the agent next starts
-    /// from a copy of the conversation cut there (files on disk are kept).
-    fn rewind(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// from a copy of the conversation cut there. With `restore`, the files
+    /// go back to the snapshot taken as it was sent; else they are kept.
+    fn rewind(&mut self, ix: usize, restore: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.t.busy || !self.rewindable(ix) {
             return;
         }
@@ -1596,6 +2579,11 @@ impl ChatView {
             window.push_notification("The conversation can't go back to this message. Nothing was changed.", cx);
             return;
         };
+        // The files first: if they can't go back, the chat stays as it is.
+        if restore && let Err(e) = tern_fs::checkpoint::restore(&self.root, &id) {
+            window.push_notification(format!("The files couldn't be put back ({e}). Nothing was changed."), cx);
+            return;
+        }
         // The agent of the old conversation ends; nothing it says is shown now.
         self._events = None;
         self.close();
@@ -1633,7 +2621,7 @@ impl ChatView {
             return false;
         }
         if self.t.busy && !self.driver.caps().steer {
-            self.queue.push(Queued { text, attachments: vec![], editor: None });
+            self.queue.push(Queued { text, attachments: vec![], own: false, editor: None });
             self.refresh(cx);
         } else {
             self.dispatch(text, vec![], cx);
@@ -1649,12 +2637,43 @@ impl ChatView {
         })
     }
 
-    /// Give the agent `text` and `attachments` now, as the user's message.
+    /// Send queued message `q` now: the user's own words go in as a steer
+    /// while a turn runs.
+    fn send_next(&mut self, q: Queued, cx: &mut Context<Self>) {
+        self.send_message(q.text, q.attachments, q.own, cx);
+    }
+
+    /// Give the agent `text` and `attachments` now, as a message in the
+    /// user's place (one Tern gives it, as a task's end): one sent while a
+    /// turn runs waits for its tool calls, as Claude Code's own do.
     fn dispatch(&mut self, text: String, attachments: Vec<Attachment>, cx: &mut Context<Self>) {
+        self.send_message(text, attachments, false, cx);
+    }
+
+    /// Give the agent `text` and `attachments` now; the user's own words
+    /// (`own`) sent while a turn runs go in as its CLI sends what is typed
+    /// then (see [`tern_chat::ChatDriver::steer_lines`]).
+    fn send_message(&mut self, text: String, attachments: Vec<Attachment>, own: bool, cx: &mut Context<Self>) {
+        // A new turn goes to the agent picked for it, told what was said.
+        let carried = if self.t.busy { None } else { self.commit_switch(cx) };
+        let sent = carried.as_deref().map(|c| tern_chat::carry::with_context(c, &text));
+        let sent = sent.as_deref().unwrap_or(&text);
         self.start_asked(cx);
+        (self.stuck, self.stop_wait) = (false, None);
         let images: Vec<(&str, &[u8])> = attachments.iter().map(|a| (a.image.format().mime_type(), a.image.bytes())).collect();
-        let (id, line) = self.driver.user_line(&self.session, &text, &images);
-        if !line.is_empty() {
+        let (id, lines) = if own && self.t.busy && self.driver.caps().steer {
+            let running = self.t.running_calls();
+            self.driver.steer_lines(&self.session, sent, &images, &running)
+        } else {
+            let (id, line) = self.driver.user_line(&self.session, sent, &images);
+            (id, vec![line])
+        };
+        // The files as they are before this message, for a rewind to put back.
+        let lines: Vec<String> = lines.into_iter().filter(|l| !l.is_empty()).collect();
+        if self.driver.caps().rewind && !id.is_empty() && !lines.is_empty() && self.snapshot.is_none() {
+            self.snap_files(id.clone(), cx);
+        }
+        for line in lines {
             self.write(line);
         }
         self.clearing |= text.trim() == "/clear";
@@ -1682,6 +2701,201 @@ impl ChatView {
         self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
     }
 
+    /// Keep what is typed in the conversation's draft file (none when empty),
+    /// half a second after the last key.
+    fn save_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = draft_path(&self.session) else { return };
+        let text = self.input.read(cx).value().to_string();
+        self.draft_save = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(Duration::from_millis(500)).await;
+            cx.background_spawn(async move {
+                let _ = if text.trim().is_empty() {
+                    std::fs::remove_file(&path)
+                } else {
+                    path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&path, text))
+                };
+            })
+            .await;
+        }));
+    }
+
+    /// The usage limit the card shows: the one hit, unless its card was closed.
+    fn limit(&self) -> Option<&tern_chat::LimitHit> {
+        self.t.limit.as_ref().filter(|l| self.limit_closed.as_ref() != Some(*l) && self.viewing.is_none())
+    }
+
+    /// Wake at the limit's reset: the card then says the chat can go on, and
+    /// it goes on by itself when `limit_auto`.
+    fn sync_limit(&mut self, cx: &mut Context<Self>) {
+        let at = self.limit().and_then(|l| l.resets_at).filter(|at| *at > tern_chat::now_ms());
+        let Some(at) = at else {
+            self.limit_timer = None;
+            return;
+        };
+        if self.limit_timer.as_ref().is_some_and(|(t, _)| *t == at) {
+            return;
+        }
+        let wait = Duration::from_millis(at - tern_chat::now_ms());
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                this.limit_timer = None;
+                if this.limit_auto && this.limit().is_some_and(|_| this.limit_waits()) && !this.t.busy {
+                    this.limit_continue(cx);
+                }
+                cx.notify();
+            });
+        });
+        self.limit_timer = Some((at, task));
+    }
+
+    /// Ask the agent to go on where the limit stopped it.
+    fn limit_continue(&mut self, cx: &mut Context<Self>) {
+        self.limit_auto = false;
+        self.dispatch("Continue where you left off.".to_owned(), vec![], cx);
+    }
+
+    /// The goal banner's values (Orca's `NativeChatThreadGoalBanner`): the
+    /// conversation's goal, its state, the time spent, what it offers.
+    fn goal_scope(&self, scope: template::Scope) -> template::Scope {
+        let shown = self.t.goal.as_ref().filter(|_| self.viewing.is_none()).and_then(|g| Some((g, g.label(self.t.busy)?)));
+        let Some((g, label)) = shown else { return scope.var("goaled", false) };
+        let turn = self.started.map(|s| tern_chat::now_ms().saturating_sub(s.elapsed().as_millis() as u64));
+        let time = tern_chat::goal_time(g.elapsed_s(tern_chat::now_ms(), turn.filter(|_| self.t.busy)));
+        scope
+            .var("goaled", true)
+            .var("goal_label", label)
+            .var("goal_objective", g.objective.as_str())
+            .var("goal_time", time)
+            .var("goal_open", self.goal_open)
+            .var("goal_pause", g.status == "active")
+            .var("goal_resume", matches!(g.status.as_str(), "paused" | "blocked" | "usageLimited"))
+    }
+
+    /// The limit still keeps this chat from going on: not once it moved to
+    /// another account, nor with another agent picked for the next message.
+    fn limit_waits(&self) -> bool {
+        self.switch_to.is_none() && self.limit_moved.as_ref() != self.t.limit.as_ref()
+    }
+
+    /// The Claude accounts the card offers to go on as (Orca's switcher):
+    /// none unless there are several.
+    fn limit_accounts(&self, cx: &App) -> Vec<(String, String)> {
+        let all = if self.agent().is(tern_agent::CLAUDE) { accounts::all(cx) } else { vec![] };
+        if all.len() > 1 { all } else { vec![] }
+    }
+
+    /// The card's values: whether it shows, what it says, what it offers.
+    fn limit_scope(&self, scope: template::Scope, cx: &App) -> template::Scope {
+        let Some(l) = self.limit() else { return scope.var("limited", false) };
+        let now = tern_chat::now_ms();
+        let time = l.resets_at.map(|at| timeline::message_time(Some(at)).0).unwrap_or_default();
+        let waiting = l.resets_at.is_some_and(|at| at > now) && self.limit_waits();
+        let accounts = self.limit_accounts(cx);
+        let account = accounts.iter().find(|(id, _)| *id == self.account).map(|(_, name)| name.clone()).unwrap_or_default();
+        let detail = match (&self.switch_to, l.resets_at) {
+            (Some((to, _)), _) => format!("{} can continue now", crate::agents::agent_short_name(to)),
+            _ if !self.limit_waits() => format!("{account} can continue now"),
+            (None, Some(_)) if waiting => format!("Back at {time}"),
+            (None, Some(_)) => "You can continue now".to_owned(),
+            (None, None) => "Reset time unknown".to_owned(),
+        };
+        scope
+            .var("limited", true)
+            .var("limit_detail", detail)
+            .var("limit_time", time)
+            .var("limit_waiting", waiting)
+            .var("limit_auto", self.limit_auto)
+            .var("limit_can_continue", !self.t.busy)
+            .var("limit_accounts", !accounts.is_empty())
+            .var("limit_account", account)
+    }
+
+    /// Go on as Claude account `id` (Orca's account switch at a limit): the
+    /// agent ends and starts again as it on the same conversation, which
+    /// every account shares (see [`accounts`]).
+    fn switch_account(&mut self, id: String, cx: &mut Context<Self>) {
+        if id == self.account || self.t.busy || self.viewing.is_some() {
+            return;
+        }
+        self._events = None;
+        self.close();
+        self.driver.ended(&mut self.t, None);
+        self.account = id;
+        self.limit_moved = self.t.limit.clone();
+        self.limit_auto = false;
+        self.trusted = crate::folder_trust::trusted(&self.account, &self.root);
+        self.usage = self.usage_view(cx);
+        self.settings_asked = false;
+        cx.emit(ChatEvent::Conversation);
+        cx.emit(ChatEvent::Context);
+        self.warm(cx);
+        self.refresh(cx);
+    }
+
+    /// The usage view of the chat's agent as its account, when the agent has usage.
+    fn usage_view(&self, cx: &mut Context<Self>) -> Option<Entity<UsageView>> {
+        let agent = self.agent();
+        tern_agent::registry().has(agent.as_str(), tern_agent::Capability::Usage).then(|| {
+            let usage = cx.new(|cx| UsageView::for_chat(&agent, self.account.clone(), cx));
+            cx.subscribe(&usage, |_, _, ev: &UsageEvent, cx| cx.emit(ChatEvent::Usage(ev.clone()))).detach();
+            usage
+        })
+    }
+
+    /// The turn that ended had a snapshot of the files taken as its message
+    /// went: take one of them now, and put what changed between the two in
+    /// its diff (T3 Code's checkpoint diffs: a command's changes count too).
+    fn snap_turn_end(&mut self, cx: &mut Context<Self>) {
+        let id = self.t.entries.iter().rev().find_map(|e| match e {
+            Entry::User { id, .. } => Some(id.clone()),
+            _ => None,
+        });
+        let Some(id) = id.flatten().filter(|_| self.driver.caps().rewind && self.viewing.is_none()) else { return };
+        let root = self.root.clone();
+        let key = id.clone();
+        let task = cx.background_spawn(async move {
+            if !tern_fs::checkpoint::exists(&root, &id) {
+                return Vec::new();
+            }
+            let end = format!("{id}-end");
+            if tern_fs::checkpoint::capture(&root, &end).is_err() {
+                return Vec::new();
+            }
+            tern_fs::checkpoint::changes(&root, &id, &end)
+        });
+        cx.spawn(async move |this, cx| {
+            let changes = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let files = disk_files(changes);
+                if !files.is_empty() {
+                    this.t.disk.insert(key, files);
+                    this.t.version += 1;
+                    this.refresh(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Snapshot the folder's files as checkpoint `id`; what is written to
+    /// the agent meanwhile is held, and sent once it is done.
+    fn snap_files(&mut self, id: String, cx: &mut Context<Self>) {
+        let root = self.root.clone();
+        let snap = cx.background_spawn(async move { tern_fs::checkpoint::capture(&root, &id) });
+        self.snapshot = Some(cx.spawn(async move |this, cx| {
+            if let Err(e) = snap.await {
+                log::info!("no snapshot of the files for this message: {e}");
+            }
+            let _ = this.update(cx, |this, _| {
+                this.snapshot = None;
+                for line in std::mem::take(&mut this.held) {
+                    this.write(line);
+                }
+            });
+        }));
+    }
+
     /// Send `image` (called `name`) with the next message: one of the
     /// formats Claude reads, at most [`MAX_IMAGE_BYTES`].
     fn attach(&mut self, name: String, image: Image, window: &mut Window, cx: &mut Context<Self>) {
@@ -1696,6 +2910,16 @@ impl ChatView {
             Some(p) => window.push_notification(p, cx),
             None => self.attachments.push(Attachment { name, image: Arc::new(image) }),
         }
+        cx.notify();
+    }
+
+    /// A sent image, `shown`, goes with the next message too.
+    fn attach_image(&mut self, shown: Shown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.prompt().is_some() {
+            window.push_notification("Add it after the agent's question is answered.", cx);
+            return;
+        }
+        self.attachments.push(Attachment { name: shown.name.to_string(), image: shown.image });
         cx.notify();
     }
 
@@ -1750,6 +2974,40 @@ impl ChatView {
         took
     }
 
+    /// A long text on the clipboard goes into the box as a short reference
+    /// to it, which sending puts it back in place of. False for a short one.
+    fn paste_long(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(raw) = cx.read_from_clipboard().and_then(|c| c.text()) else { return false };
+        // Orca's: characters that hide words from the person reading them
+        // (tags, bidi overrides, zero-width runs) don't go in, and it says so.
+        let (text, hidden) = strip_hidden(&raw);
+        if hidden > 0 {
+            let s = if hidden == 1 { "" } else { "s" };
+            window.push_notification(format!("Removed {hidden} hidden character{s} from what was pasted."), cx);
+        }
+        let lines = text.lines().count();
+        if lines <= PASTE_LINES && text.chars().count() <= PASTE_CHARS {
+            if hidden > 0 {
+                self.input.update(cx, |i, cx| i.insert(text, window, cx));
+            }
+            return hidden > 0;
+        }
+        self.pasted.push(text);
+        let token = format!("[Pasted text #{} +{lines} lines]", self.pasted.len());
+        self.input.update(cx, |i, cx| i.insert(token, window, cx));
+        true
+    }
+
+    /// `text` with the pasted texts back in place of their references.
+    fn unpaste(&self, text: &str) -> String {
+        let mut text = text.to_owned();
+        for (n, pasted) in self.pasted.iter().enumerate() {
+            let token = format!("[Pasted text #{} +{} lines]", n + 1, pasted.lines().count());
+            text = text.replace(&token, pasted);
+        }
+        text
+    }
+
     /// Ask for image files to attach.
     fn pick_images(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: Some("Attach".into()) });
@@ -1765,13 +3023,37 @@ impl ChatView {
             && let Some(line) = self.driver.interrupt_line()
         {
             self.write(line);
+            // T3 Code's "Agent not responding to Stop": still working a while
+            // after, it offers to end the agent.
+            self.stop_wait = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(STOP_PATIENCE).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.stuck = this.t.busy;
+                    cx.notify();
+                });
+            }));
         }
         cx.notify();
+    }
+
+    /// End the agent that doesn't stop: the turn ends here, and the next
+    /// message starts it again on the conversation.
+    fn force_stop(&mut self, cx: &mut Context<Self>) {
+        self.stuck = false;
+        self.stop_wait = None;
+        self._events = None;
+        self.close();
+        self.driver.ended(&mut self.t, Some("Force stopped".into()));
+        self.t.busy = false;
+        self.t.version += 1;
+        self.update_status(cx);
+        self.refresh(cx);
     }
 
     fn set_mode(&mut self, mode: PermissionMode, cx: &mut Context<Self>) {
         self.mode = mode;
         self.mode_picked = true;
+        self.driver.choose_mode(mode);
         if mode != PermissionMode::Plan {
             self.build_mode = mode;
         }
@@ -1815,6 +3097,7 @@ impl ChatView {
         {
             self.write(line);
         }
+        self.driver.choose_fast(on);
         self.fast = on;
         self.picked(cx);
     }
@@ -1865,17 +3148,30 @@ impl ChatView {
     /// The permission modes to pick from: full access only when the agent
     /// was started in it, it can't be switched to.
     fn modes(&self) -> Vec<PermissionMode> {
-        let full = (self.mode == PermissionMode::Bypass).then_some(PermissionMode::Bypass);
-        PermissionMode::ALL.into_iter().chain(full).collect()
+        let mut modes = self.driver.modes();
+        if self.mode == PermissionMode::Bypass && !modes.contains(&PermissionMode::Bypass) {
+            modes.push(PermissionMode::Bypass);
+        }
+        modes
     }
 
     /// What the model picker shows of this chat.
     fn picker_shown(&self, cx: &App) -> model_picker::Shown {
         let agent = self.agent();
-        let locked = !(self.is_draft() && self.movable);
+        // A chat begun goes on with another agent (Orca's harness switch);
+        // not one of a subagent's, nor a draft that stays where it is.
+        let locked = self.viewing.is_some() || (self.is_draft() && !self.movable);
         let mut agents = model_picker::chat_agents();
         if let Some(there) = self.offered.read(cx).installed() {
             agents.retain(|a| there.contains(a) || *a == agent);
+        }
+        if let Some((to, model)) = &self.switch_to {
+            return model_picker::Shown {
+                choice: model_picker::Choice { agent: Some(to.clone()), model: model.clone(), ..Default::default() },
+                agents: agents.into_iter().map(Some).collect(),
+                locked,
+                ..Default::default()
+            };
         }
         model_picker::Shown {
             choice: model_picker::Choice {
@@ -1889,6 +3185,7 @@ impl ChatView {
             locked,
             running: self.t.model.clone(),
             running_effort: self.said_effort(cx),
+            own_models: self.t.models.clone(),
             fast_blocked: self.fast_blocked.clone(),
             modes: self.driver.caps().permission_modes.then(|| (self.mode, self.modes())),
             open_in: None,
@@ -1940,6 +3237,10 @@ impl ChatView {
     fn on_picker(&mut self, ev: &PickerEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             PickerEvent::Model { agent: Some(agent), model } if *agent == self.agent() => {
+                // Back to the chat's own agent: no switch.
+                if self.switch_to.take().is_some() {
+                    self.sync_picker(cx);
+                }
                 if let Some(model) = model
                     && self.model(cx).is_none_or(|m| m.value != *model)
                 {
@@ -1949,6 +3250,11 @@ impl ChatView {
             PickerEvent::Model { agent: Some(agent), model } => {
                 if self.is_draft() && self.movable && !self.preparing {
                     cx.emit(ChatEvent::Draft(DraftAsk::Agent(agent.clone(), model.clone())));
+                } else if !self.is_draft() && self.viewing.is_none() {
+                    // It goes on with that agent from the next message.
+                    self.switch_to = Some((agent.clone(), model.clone()));
+                    self.sync_picker(cx);
+                    cx.notify();
                 }
             },
             PickerEvent::Effort(level) => self.set_effort(level.clone(), cx),
@@ -2037,6 +3343,15 @@ impl ChatView {
 
     /// The model shown on its button: the one picked, else the one Claude
     /// says it runs, else (before its first turn) its default.
+    /// The model button's words while another agent is picked for the next
+    /// message: its model, else the agent.
+    fn switch_label(&self, cx: &App) -> Option<String> {
+        let (agent, model) = self.switch_to.as_ref()?;
+        let models = self.offered.read(cx).offer(agent).models;
+        let name = model_picker::in_use(&models, model.as_deref(), None).map(|m| m.name.replace(" (recommended)", ""));
+        Some(name.unwrap_or_else(|| crate::agents::agent_short_name(agent)))
+    }
+
     fn model_label(&self, cx: &App) -> String {
         let name = match (self.model(cx), &self.model_picked) {
             (Some(m), _) => m.name,
@@ -2050,6 +3365,10 @@ impl ChatView {
     /// being typed (`/` and no space yet): those starting with it first.
     /// None hides the list.
     fn slash_matches(&self, cx: &App) -> Option<Vec<(String, String)>> {
+        if let Some((query, _)) = self.skill_query(cx) {
+            let skills: Vec<(String, String)> = self.t.skills.iter().map(|s| (s.name.clone(), s.description.clone())).collect();
+            return Some(command_matches(&skills, &query));
+        }
         let text = self.input.read(cx).value();
         let query = text.strip_prefix('/')?;
         if query.contains(char::is_whitespace) || self.slash_dismissed.as_deref() == Some(text.as_ref()) {
@@ -2061,6 +3380,22 @@ impl ChatView {
         let theirs = self.t.commands.iter().filter(|c| !OWN_COMMANDS.iter().any(|o| o.name == c.0 && self.offers(o.name)));
         commands.extend(theirs.cloned());
         Some(command_matches(&commands, query))
+    }
+
+    /// The `$skill` the cursor ends, when the agent has skills (Codex's
+    /// `$` mentions, as Orca offers them): what follows its `$`, and its
+    /// byte range from the `$`. The list over the message box offers the
+    /// skills it matches.
+    fn skill_query(&self, cx: &App) -> Option<(String, std::ops::Range<usize>)> {
+        if self.t.skills.is_empty() {
+            return None;
+        }
+        let input = self.input.read(cx);
+        let text = input.value();
+        if self.slash_dismissed.as_deref() == Some(text.as_ref()) {
+            return None;
+        }
+        word_at(&text, input.cursor(), '$')
     }
 
     /// Whether this chat runs Orca's command `name` (see [`OWN_COMMANDS`]).
@@ -2106,8 +3441,11 @@ impl ChatView {
                 self.input.update(cx, |i, cx| i.set_value(format!("/fork {rest}"), window, cx));
                 window.push_notification("Send /fork on its own, then write in the new chat.", cx);
             },
-            "fork" => self.fork_out(None, window, cx),
-            "side" | "btw" => self.fork_out(Some(rest).filter(|q| !q.is_empty()), window, cx),
+            "fork" => self.fork_out(ForkThen::Empty, window, cx),
+            "side" | "btw" => {
+                let then = if rest.is_empty() { ForkThen::Empty } else { ForkThen::Send(rest) };
+                self.fork_out(then, window, cx)
+            },
             "mcp" => self.open_tray(TrayKind::Mcp, cx),
             "usage" => self.open_tray(TrayKind::Usage, cx),
             "new" => self.new_conversation(window, cx),
@@ -2117,9 +3455,9 @@ impl ChatView {
     }
 
     /// Fork this chat from its latest response into a new tab beside it,
-    /// asking `question` there when given (`/side`, `/btw`); this one goes
-    /// on as it is.
-    fn fork_out(&mut self, question: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// with `then` in its message box (`/side`, `/btw`, Ask in side chat);
+    /// this one goes on as it is.
+    fn fork_out(&mut self, then: ForkThen, window: &mut Window, cx: &mut Context<Self>) {
         let point =
             saved_path(self.driver.agent(), &self.account, &self.root, &self.session).and_then(|saved| self.driver.fork_point(&saved));
         let Some((through, at)) = point else {
@@ -2127,29 +3465,297 @@ impl ChatView {
             return;
         };
         let fork = tern_chat::Fork { from: self.session.clone(), through: Some(through) };
-        cx.emit(ChatEvent::Fork { fork, at, question });
+        cx.emit(ChatEvent::Fork { fork, at, then });
+    }
+
+    /// The mic (⌘⇧D): start dictating, or stop and have what was said put
+    /// in the message box (T3 Code's voice input).
+    fn toggle_dictation(&mut self, cx: &mut Context<Self>) {
+        if self.viewing.is_some() {
+            return;
+        }
+        self.voice_note = None;
+        self.speech.update(cx, |s, cx| match s.status() {
+            SpeechStatus::Idle => s.start(cx),
+            SpeechStatus::Connecting | SpeechStatus::Recording => s.stop(cx),
+            // The transcript is on its way.
+            SpeechStatus::Stopping => {},
+        });
+        cx.notify();
+    }
+
+    /// Esc while dictating: the recording goes, nothing is put in; or the
+    /// note over the mic goes.
+    fn discard_dictation(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.speech.read(cx).status().is_active() {
+            self.speech.update(cx, |s, cx| s.cancel(cx));
+        } else if self.voice_note.take().is_none() {
+            return false;
+        }
+        cx.notify();
+        true
+    }
+
+    fn on_speech(&mut self, ev: &SpeechEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            SpeechEvent::Final(text) if text.trim().is_empty() => self.say_voice("No speech heard".into(), false, cx),
+            SpeechEvent::Final(text) => self.put_dictated(text.trim(), window, cx),
+            SpeechEvent::Error(e) => {
+                let why = match e {
+                    SpeechError::PermissionDenied => {
+                        "Tern can't use the microphone or speech recognition. Allow them in System Settings ▸ Privacy & Security."
+                            .to_owned()
+                    },
+                    SpeechError::NoInputDevice => "There is no microphone to record from.".to_owned(),
+                    SpeechError::Unsupported => {
+                        "Dictation is off on this Mac. Turn it on in System Settings ▸ Keyboard ▸ Dictation.".to_owned()
+                    },
+                    SpeechError::Input(e) => format!("The microphone failed: {e}"),
+                    SpeechError::Recognizer(e) => format!("Speech recognition failed: {e}"),
+                };
+                self.say_voice(why, true, cx);
+            },
+            SpeechEvent::Started | SpeechEvent::Partial(_) | SpeechEvent::Cancelled => {},
+        }
+        cx.notify();
+    }
+
+    /// Put what was said at the cursor, a space between it and a word before.
+    fn put_dictated(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |i, cx| {
+            let at = i.cursor();
+            let value = i.value();
+            let spaced = value[..at.min(value.len())].chars().next_back().is_some_and(|c| !c.is_whitespace());
+            let text = if spaced { format!(" {text}") } else { text.to_owned() };
+            i.insert(text, window, cx);
+            i.focus(window, cx);
+        });
+    }
+
+    /// Say `text` over the mic; "No speech heard" goes by itself.
+    fn say_voice(&mut self, text: String, error: bool, cx: &mut Context<Self>) {
+        self.voice_note = Some((text.clone(), error));
+        self._voice_note = (!error).then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(NO_SPEECH_NOTE).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.voice_note.as_ref().is_some_and(|(t, _)| *t == text) {
+                        this.voice_note = None;
+                        cx.notify();
+                    }
+                });
+            })
+        });
+    }
+
+    /// The mic's values: whether it shows, what it does now, its note.
+    fn voice_scope(&self, scope: template::Scope, cx: &App) -> template::Scope {
+        let speech = self.speech.read(cx);
+        let status = speech.status();
+        let (note, error) = self.voice_note.as_ref().map_or((None, false), |(t, e)| (Some(t.as_str()), *e));
+        scope
+            .var("can_dictate", speech.has_recognizer() && self.viewing.is_none())
+            .var("dictating", status.is_capturing())
+            .var("transcribing", status == SpeechStatus::Stopping)
+            .var("voice_note", note.is_some() && !status.is_active())
+            .var("voice_note_text", note.unwrap_or_default())
+            .var("voice_error", error)
+            .slot("voice_wave", SpeechWaveform::new(&self.speech).w(px(120.)).with_size(px(16.)).into_any_element())
+    }
+
+    /// Read reply `at` aloud with the system's voice, or stop reading it.
+    fn read_aloud(&mut self, at: usize, markdown: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // A click on the one reading stops it; on another, that one reads.
+        if let Some((was, mut child)) = self.speaking.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+            if was == at {
+                return cx.notify();
+            }
+        }
+        let text = spoken(markdown);
+        match speak(&text) {
+            Ok(child) => {
+                self.speaking = Some((at, child));
+                // Wake when it is done, so the button shows Read aloud again.
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(Duration::from_millis(500)).await;
+                        let done = this
+                            .update(cx, |this, cx| match &mut this.speaking {
+                                Some((a, child)) if *a == at => {
+                                    let over = child.try_wait().ok().flatten().is_some();
+                                    if over {
+                                        this.speaking = None;
+                                        cx.notify();
+                                    }
+                                    over
+                                },
+                                _ => true,
+                            })
+                            .unwrap_or(true);
+                        if done {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            },
+            Err(e) => window.push_notification(format!("Couldn't read it aloud: {e}"), cx),
+        }
+        cx.notify();
+    }
+
+    /// Fork the conversation from the reply at entry `ix` (T3 Code's "Fork
+    /// from this response"): a chat beside it goes on from a copy cut after
+    /// that reply's turn.
+    /// Go on with the agent picked for the next message (Orca's harness
+    /// switch): the one running ends, the picked one starts a conversation
+    /// of its own under a new id, after a "Switched from" divider. What the
+    /// earlier agents said stays on screen, and their conversations are
+    /// kept with the new one's (see [`chain_path`]) to show again. Returns
+    /// what the new agent is told of it before the message.
+    fn commit_switch(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        let (agent, model) = self.switch_to.take()?;
+        let driver = tern_chat::chat_driver(agent.as_str())?;
+        let from = self.agent();
+        let carried = tern_chat::carry::context(&self.t.entries);
+        // What shows of this part, where nothing else keeps it.
+        if self.keeps_lines()
+            && !self.lines.is_empty()
+            && let Err(e) = write_lines(&self.session, &std::mem::take(&mut self.lines))
+        {
+            log::warn!("chat: can't keep what {} said: {e}", self.session);
+        }
+        self._events = None;
+        self.close();
+        self.driver.ended(&mut self.t, None);
+        let mut chain = read_chain(&self.session);
+        chain.push((from.clone(), self.session.clone()));
+        let session = tern_chat::new_session_id();
+        if let Err(e) = write_chain(&session, &chain) {
+            log::warn!("chat: can't keep the agents before {session}: {e}");
+        }
+        if let Some(path) = draft_path(&self.session) {
+            let _ = std::fs::remove_file(path);
+        }
+        // The old agent's news (its models, commands, limits) isn't the new one's.
+        let mut entries = std::mem::take(&mut self.t.entries);
+        entries.push(switch_divider(&from, &agent));
+        let (disk, title, version) = (std::mem::take(&mut self.t.disk), self.t.title.take(), self.t.version);
+        self.t = Transcript { entries, disk, title, version: version + 1, ..Default::default() };
+        self.prior = self.t.entries.len();
+        self.forget_rows();
+        self.driver = driver;
+        self.session = session;
+        (self.model_picked, self.effort_picked, self.settings, self.settings_asked) = (model, None, None, false);
+        (self.fast, self.ultracode, self.fast_blocked) = (false, false, None);
+        if !self.driver.modes().contains(&self.mode) {
+            (self.mode, self.mode_picked, self.build_mode) = (PermissionMode::Default, false, PermissionMode::Default);
+        }
+        (self.context, self.handoff, self.limit_closed) = (None, Handoff::default(), None);
+        self.trusted = crate::folder_trust::trusted(&self.account, &self.root);
+        self.usage = self.usage_view(cx);
+        cx.emit(ChatEvent::Conversation);
+        cx.emit(ChatEvent::Context);
+        carried
+    }
+
+    /// The agent named its own id `new` for the conversation started under
+    /// Tern's (OpenCode's, Codex's): the agents before it go with it. Not
+    /// for one it saved under the old id (Claude's `/clear`, a handoff:
+    /// another conversation).
+    fn chain_follows(&self, new: &str) {
+        if let (Some(from), Some(to)) = (side_path(&self.session), side_path(new))
+            && from.exists()
+        {
+            let _ = std::fs::rename(&from, &to);
+        }
+        let (Some(from), Some(to)) = (chain_path(&self.session), chain_path(new)) else { return };
+        if from.exists()
+            && saved_path(self.driver.agent(), &self.account, &self.root, &self.session).is_none()
+            && let Err(e) = std::fs::rename(&from, &to)
+        {
+            log::warn!("chat: can't keep the agents before {new}: {e}");
+        }
+    }
+
+    /// The agent saves no conversation Tern reads: its lines are kept.
+    fn keeps_lines(&self) -> bool {
+        !tern_chat::sessions::saves_transcripts(self.driver.agent())
+    }
+
+    /// What the chat's earlier agents said, each part after its
+    /// conversation saved (else as its lines were kept), with the divider
+    /// of its switch.
+    fn prior_entries(&self) -> Vec<Entry> {
+        let chain = read_chain(&self.session);
+        let mut out = Vec::new();
+        for (i, (agent, session)) in chain.iter().enumerate() {
+            let saved = saved_path(agent.as_str(), &self.account, &self.root, session);
+            match (tern_chat::chat_driver(agent.as_str()), saved) {
+                (Some(mut driver), Some(path)) => {
+                    let record = record_path(session).map(|p| tern_chat::read_record(&p)).unwrap_or_default();
+                    let mut t = Transcript::default();
+                    match driver.load(&mut t, &path, None, record) {
+                        Ok(()) => out.extend(t.entries),
+                        Err(e) => log::warn!("chat: read {}: {e}", path.display()),
+                    }
+                },
+                // One that saves nothing Tern reads: the lines kept as it left.
+                (Some(mut driver), None) => {
+                    let mut t = Transcript::default();
+                    tern_chat::replay(driver.as_mut(), &mut t, &read_lines(session));
+                    driver.ended(&mut t, None);
+                    out.extend(t.entries);
+                },
+                (None, _) => {},
+            }
+            let next = chain.get(i + 1).map_or_else(|| self.agent(), |(a, _)| a.clone());
+            out.push(switch_divider(agent, &next));
+        }
+        out
+    }
+
+    fn fork_from(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.t.entries.iter().skip(ix + 1).find_map(|e| match e {
+            Entry::User { id: Some(id), at, .. } => Some((id.clone(), *at)),
+            _ => None,
+        });
+        // The latest turn's reply: as `/fork`.
+        let Some((next, at)) = next else { return self.fork_out(ForkThen::Empty, window, cx) };
+        let point = saved_path(self.driver.agent(), &self.account, &self.root, &self.session)
+            .and_then(|saved| self.driver.rewind_point(&saved, &next));
+        let Some(through) = point else {
+            window.push_notification("The conversation can't be forked from this response.", cx);
+            return;
+        };
+        let fork = tern_chat::Fork { from: self.session.clone(), through };
+        cx.emit(ChatEvent::Fork { fork, at: at.map(|a| a.saturating_sub(1)), then: ForkThen::Empty });
     }
 
     /// Begin as a copy of another conversation (see [`Self::fork_out`]): its
     /// history shows, the agent starts on the copy, and `question` is sent.
-    pub fn begin_fork(
-        &mut self,
-        fork: tern_chat::Fork,
-        at: Option<u64>,
-        question: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn begin_fork(&mut self, fork: tern_chat::Fork, at: Option<u64>, then: ForkThen, window: &mut Window, cx: &mut Context<Self>) {
         self.session = fork.from.clone();
         // Up to the cut (saved at `at`): what came after isn't in the copy.
-        self.load_history(at.map(|ms| ms + 1));
+        self.load_history(at.map(|ms| ms + 1), cx);
+        // T3 Code's "Forked from conversation" divider, after the copy.
+        if !self.t.entries.is_empty() {
+            self.t.entries.push(Entry::Notice { error: false, text: "Forked from the conversation above".into() });
+        }
         self.t.history = self.t.entries.len();
         self.t.busy = false;
+        self.side_of = matches!(then, ForkThen::Send(_) | ForkThen::Draft(_)).then(|| fork.from.clone());
         self.fork = Some(fork);
         cx.emit(ChatEvent::Title);
-        if let Some(question) = question {
-            self.input.update(cx, |i, cx| i.set_value(question, window, cx));
-            self.send(false, window, cx);
+        match then {
+            ForkThen::Empty => {},
+            ForkThen::Send(question) => {
+                self.input.update(cx, |i, cx| i.set_value(question, window, cx));
+                self.send(false, window, cx);
+            },
+            ForkThen::Draft(draft) => self.input.update(cx, |i, cx| i.set_value(draft, window, cx)),
         }
         self.refresh(cx);
         self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
@@ -2347,7 +3953,10 @@ impl ChatView {
                     | Control::TitleFor { .. }
                     | Control::Rename { .. }
                     | Control::Settings
-                    | Control::StopTask { .. } => {},
+                    | Control::StopTask { .. }
+                    | Control::ContextUsage
+                    | Control::GoalClear
+                    | Control::GoalStatus { .. } => {},
                 }
                 t.error = Some(error);
             },
@@ -2401,6 +4010,126 @@ impl ChatView {
     }
 
     /// Make the box of a sign-in waiting for its address, once there is a window.
+    /// The rail panel's filter box (Orca's "Filter your messages").
+    fn ensure_rail_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rail_filter.is_some() {
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter your messages"));
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Change => {
+                this.rail_pick = None;
+                cx.notify();
+            },
+            InputEvent::PressEnter { .. } => this.rail_choose(None, window, cx),
+            InputEvent::Blur => cx.notify(),
+            _ => {},
+        });
+        self.rail_filter = Some((input, sub));
+    }
+
+    /// The rail's messages: the row, the words (as filtered and shown, on
+    /// one line) and the time.
+    fn rail_items(&self) -> Vec<(usize, String, String)> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter_map(|(r, row)| match row {
+                Row::User(i) => match self.shown().entries.get(*i) {
+                    Some(Entry::User { text, at, .. }) => {
+                        let (words, _, _) = tern_chat::attached::shown(text);
+                        let words: String = words.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(RAIL_CHARS).collect();
+                        Some((r, words, timeline::message_time(*at).0))
+                    },
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The rail panel's values: open while the mouse is over the rail or
+    /// its filter has the keys; the messages matching the filter.
+    fn rail_panel_scope(
+        &self,
+        scope: template::Scope,
+        items: &[(usize, String, String)],
+        current: Option<usize>,
+        window: &Window,
+        cx: &App,
+    ) -> template::Scope {
+        let Some((input, _)) = &self.rail_filter else { return scope.var("rail_open", false) };
+        let open = self.rail_hover || input.read(cx).focus_handle(cx).is_focused(window);
+        if !open {
+            return scope.var("rail_open", false);
+        }
+        let query = self.rail_query(cx);
+        let results = rail_filter(items, &query);
+        let now = current.and_then(|c| results.iter().position(|(k, _)| *k == c));
+        let marked = self.rail_marked(results.len(), now, !query.is_empty());
+        let count = if query.is_empty() { String::new() } else { format!("{} of {}", results.len(), items.len()) };
+        let rows = results
+            .iter()
+            .enumerate()
+            .map(|(j, (k, at))| {
+                let (_, words, time) = &items[*k];
+                // A match further in shows from it, after an ellipsis (Orca's).
+                let label = match at {
+                    Some(at) if *at > 0 => format!("…{}", words.chars().skip(*at).collect::<String>()),
+                    _ => words.clone(),
+                };
+                template::Scope::default()
+                    .var("label", label)
+                    .var("time", time.as_str())
+                    .var("on", Some(j) == marked)
+                    .var("current", Some(*k) == current)
+            })
+            .collect();
+        scope
+            .var("rail_open", true)
+            .var("rail_count", count)
+            .var("rail_none", results.is_empty())
+            .list("rail_results", rows)
+            .slot("rail_filter", Input::new(input).appearance(false).small().w_full())
+    }
+
+    fn rail_query(&self, cx: &App) -> String {
+        self.rail_filter.as_ref().map(|(i, _)| i.read(cx).value().trim().to_owned()).unwrap_or_default()
+    }
+
+    /// The marked result: by ↑/↓, else the message at the top (no filter)
+    /// or the first match.
+    fn rail_marked(&self, results: usize, current: Option<usize>, filtered: bool) -> Option<usize> {
+        if results == 0 {
+            return None;
+        }
+        Some(self.rail_pick.unwrap_or(if filtered { 0 } else { current.unwrap_or(results - 1) }).min(results - 1))
+    }
+
+    /// Go to result `at` (the marked one when None) and close the panel.
+    fn rail_choose(&mut self, at: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.rail_items();
+        let query = self.rail_query(cx);
+        let results = rail_filter(&items, &query);
+        let top = self.scroller.read(cx).visible_top().item_ix;
+        let current = results.iter().rposition(|(k, _)| items[*k].0 <= top);
+        let Some(pick) = at.or_else(|| self.rail_marked(results.len(), current, !query.is_empty())) else { return };
+        let Some(&(k, _)) = results.get(pick) else { return };
+        let row = items[k].0;
+        self.scroller.update(cx, |s, cx| s.scroll_to_item(row, cx));
+        self.rail_close(window, cx);
+    }
+
+    fn rail_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.rail_hover = false;
+        self.rail_pick = None;
+        if let Some((input, _)) = &self.rail_filter {
+            input.update(cx, |i, cx| i.set_value("", window, cx));
+        }
+        self.input.update(cx, |i, cx| i.focus(window, cx));
+        cx.notify();
+    }
+
     fn ensure_tray_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(c) = self.tray.as_mut().and_then(|t| t.callback.as_mut()).filter(|c| c.input.is_none()) else { return };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Paste the address the browser ended on"));
@@ -2545,7 +4274,7 @@ impl ChatView {
         self.named = None;
         self.title_asked = false;
         self.title = self.untitled();
-        self.load_history(None);
+        self.load_history(None, cx);
         cx.emit(ChatEvent::Title);
         cx.emit(ChatEvent::Conversation);
         self.refresh(cx);
@@ -2555,14 +4284,19 @@ impl ChatView {
 
     /// The files the `@word` the cursor ends matches, best first; None when
     /// the cursor ends none (or the list was dismissed for this text).
-    fn mention_matches(&self, cx: &App) -> Option<Vec<String>> {
+    fn mention_matches(&self, cx: &App) -> Option<Vec<Mention>> {
         let input = self.input.read(cx);
         let text = input.value();
         if self.mention_dismissed.as_deref() == Some(text.as_ref()) {
             return None;
         }
         let (query, _) = mention_at(&text, input.cursor())?;
-        Some(mention_hits(&query, &self.files))
+        let files = mention_hits(&query, &self.files).into_iter().map(Mention::File);
+        let chats = chat_hits(&query, &self.chat_list, &self.session).into_iter().map(|(id, title)| Mention::Chat(id, title));
+        // The chats after the best few files, so the list shows them too.
+        let mut files: Vec<Mention> = files.collect();
+        let rest = files.split_off(files.len().min(3));
+        Some(files.into_iter().chain(chats).chain(rest).collect())
     }
 
     /// Read the workspace's files for `@` mentions, once one is typed.
@@ -2575,7 +4309,21 @@ impl ChatView {
             return;
         }
         let root = self.root.clone();
+        let account = self.account.clone();
+        let chats_root = root.clone();
+        let chats = cx.background_spawn(async move {
+            let mut chats: Vec<(std::time::SystemTime, String, String)> = Vec::new();
+            for agent in [tern_agent::CLAUDE, tern_agent::CODEX] {
+                if let Some(config) = agent_config(agent, &account) {
+                    chats.extend(tern_chat::sessions::saved(agent, &config, &chats_root).into_iter().map(|s| (s.modified, s.id, s.title)));
+                }
+            }
+            chats.sort_by_key(|c| std::cmp::Reverse(c.0));
+            chats.into_iter().map(|(_, id, title)| (id, title)).collect::<Vec<_>>()
+        });
         self._files = Some(cx.spawn(async move |this, cx| {
+            let chats = chats.await;
+            let _ = this.update(cx, |this, _| this.chat_list = Arc::new(chats));
             let files = cx
                 .background_spawn(async move {
                     let files = tern_fs::search::files(&root, MENTION_FILES, &std::sync::atomic::AtomicBool::new(false));
@@ -2608,8 +4356,24 @@ impl ChatView {
         let input = self.input.read(cx);
         let text = input.value().to_string();
         let Some((_, range)) = mention_at(&text, input.cursor()) else { return false };
-        let path = &matches[pick];
-        let mention = if path.contains(' ') { format!("@\"{path}\" ") } else { format!("@{path} ") };
+        let mention = match &matches[pick] {
+            Mention::File(path) if path.contains(' ') => format!("@\"{path}\" "),
+            Mention::File(path) => format!("@{path} "),
+            // A chat is attached, its chip over the box; the `@word` goes.
+            Mention::Chat(id, title) => {
+                let (id, title) = (id.clone(), title.clone());
+                let next = format!("{}{}", &text[..range.start], &text[range.end..]);
+                let col = text[..range.start].rsplit('\n').next().map_or(0, str::len) as u32;
+                let line = text[..range.start].matches('\n').count() as u32;
+                self.input.update(cx, |i, cx| {
+                    i.set_value(next, window, cx);
+                    i.set_cursor_position(Position::new(line, col), window, cx);
+                });
+                self.mention = 0;
+                self.attach_chat(&id, &title, window, cx);
+                return true;
+            },
+        };
         let before = format!("{}{mention}", &text[..range.start]);
         let line = before.matches('\n').count() as u32;
         let col = before.rsplit('\n').next().map_or(0, str::len) as u32;
@@ -2637,6 +4401,21 @@ impl ChatView {
     fn slash_complete(&mut self, send: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(matches) = self.slash_matches(cx) else { return false };
         let Some((name, _)) = matches.get(self.slash.min(matches.len().saturating_sub(1))) else { return false };
+        // A skill goes in place of the `$word`, where it is typed.
+        if let Some((_, range)) = self.skill_query(cx) {
+            let text = self.input.read(cx).value().to_string();
+            let before = format!("{}${name} ", &text[..range.start]);
+            let line = before.matches('\n').count() as u32;
+            let col = before.rsplit('\n').next().map_or(0, str::len) as u32;
+            let next = format!("{before}{}", &text[range.end..]);
+            self.input.update(cx, |i, cx| {
+                i.set_value(next, window, cx);
+                i.set_cursor_position(Position::new(line, col), window, cx);
+            });
+            self.slash = 0;
+            cx.notify();
+            return true;
+        }
         let text = format!("/{name}");
         if send && self.input.read(cx).value().as_ref() == text {
             return false;
@@ -2793,6 +4572,7 @@ impl ChatView {
         let in_chat = window.focused(cx).is_none_or(|f| ours.contains(&f));
         self.prompt_for = id;
         self.q = prompt::Question::default();
+        self.ask_folded = false;
         self._advance = None;
         let short = crate::agents::agent_short_name(&self.agent());
         let placeholder = match ask {
@@ -2846,7 +4626,10 @@ impl ChatView {
         } else if !self.reply.read(cx).value().is_empty() {
             self.reply.update(cx, |i, cx| i.set_value("", window, cx));
         } else {
-            self.cancel_prompt(cx);
+            // Orca's: the card folds to a strip; Deny is on the card.
+            self.ask_folded = true;
+            self.card_focus.focus(window, cx);
+            cx.notify();
         }
         true
     }
@@ -2959,13 +4742,32 @@ impl ChatView {
     /// Lay the timeline out again; rows from the first that changed on are
     /// measured again.
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.sync_limit(cx);
+        // A session read back (or cut short) comes in many entries at once.
+        let n = self.t.entries.len();
+        if n < self.entries_seen || n - self.entries_seen > LIVE_BURST {
+            self.live_from = n;
+        }
+        self.entries_seen = n;
         self.update_thumbs();
-        let rows = self.build();
+        let rows = self.build(cx);
         self.update_texts(&rows, cx);
         self.update_diffs(&rows, cx);
         self.update_outputs(&rows);
+        self.update_prs(&rows, cx);
         let gaps = timeline::row_gaps(&rows);
-        let sigs: Vec<u64> = rows.iter().zip(&gaps).map(|(r, g)| self.sig(r, *g)).collect();
+        if self.changed_at.is_none() && self.seen_mark() != self.seen {
+            self.changed_at = Some(Instant::now());
+        }
+        self.new_row = self.new_row_of(&rows);
+        let marked = self.new_row;
+        // The marker makes its row taller: a row of its own to measure.
+        let sigs: Vec<u64> = rows
+            .iter()
+            .zip(&gaps)
+            .enumerate()
+            .map(|(i, (r, g))| self.sig(r, *g) ^ if Some(i) == marked { 0x9e37_79b9_7f4a_7c15 } else { 0 })
+            .collect();
         let (redrawn, replaced, new) = row_changes(&self.rows, &self.sigs, &rows, &sigs);
         self.rows = rows;
         self.gaps = gaps;
@@ -2976,6 +4778,11 @@ impl ChatView {
         if !replaced.is_empty() || new > 0 {
             self.scroller.update(cx, |s, cx| s.splice(replaced, new, cx));
         }
+        if let Some((entry, offset)) = self.restore.take_if(|_| !self.rows.is_empty())
+            && let Some(item_ix) = self.rows.iter().position(|r| row_entry(r).is_some_and(|e| e >= entry))
+        {
+            self.scroller.update(cx, |s, cx| s.hold(gpui_kit::ListOffset { item_ix, offset_in_item: offset }, cx));
+        }
         self.update_status(cx);
         cx.notify();
     }
@@ -2985,19 +4792,35 @@ impl ChatView {
         for row in rows {
             let Row::Text { ix, .. } = row else { continue };
             let Some(Entry::Text { text, .. }) = shown_of(&self.t, self.viewing.as_deref()).entries.get(*ix) else { continue };
+            if self.texts.get(ix).is_some_and(|(_, had, _)| had == text) {
+                continue;
+            }
+            // A path in a code span opens with a click, as T3 Code's do.
+            let (cache, root) = (&mut self.code_paths, &self.root);
+            // Only files found are kept: one named before it is written is
+            // looked for again as the text grows.
+            let given = crate::links::link_code_paths(text, |p| {
+                if let Some(found) = cache.get(p) {
+                    return Some(found.clone());
+                }
+                let found = crate::links::resolve_here(p, std::slice::from_ref(root))?;
+                cache.insert(p.to_owned(), found.clone());
+                Some(found)
+            })
+            .into_owned();
             match self.texts.get_mut(ix) {
-                Some((_, had)) if had == text => {},
-                Some((state, had)) => {
+                Some((state, had, was)) => {
                     // Streamed text grows at its end; anything else is new text.
-                    match text.strip_prefix(had.as_str()) {
+                    match given.strip_prefix(was.as_str()) {
                         Some(more) => state.update(cx, |s, cx| s.push_str(more, cx)),
-                        None => state.update(cx, |s, cx| s.set_text(text, cx)),
+                        None => state.update(cx, |s, cx| s.set_text(&given, cx)),
                     }
                     *had = text.clone();
+                    *was = given;
                 },
                 None => {
-                    let state = cx.new(|cx| TextViewState::markdown(text, cx).selectable(true));
-                    self.texts.insert(*ix, (state, text.clone()));
+                    let state = cx.new(|cx| TextViewState::markdown(&given, cx).selectable(true));
+                    self.texts.insert(*ix, (state, text.clone(), given));
                 },
             }
         }
@@ -3055,7 +4878,7 @@ impl ChatView {
         if self.find.take().is_none() {
             return;
         }
-        for (state, _) in self.texts.values() {
+        for (state, ..) in self.texts.values() {
             state.update(cx, |s, cx| s.clear_range_highlights(cx));
         }
         self.input.update(cx, |i, cx| i.focus(window, cx));
@@ -3073,7 +4896,7 @@ impl ChatView {
             for row in &self.rows {
                 match row {
                     Row::Text { ix, .. } => {
-                        if let Some((state, _)) = self.texts.get(ix) {
+                        if let Some((state, ..)) = self.texts.get(ix) {
                             let text = state.read(cx).rendered_text();
                             hits.extend(find_in(text.as_str(), &query).into_iter().map(|r| Hit { entry: *ix, range: Some(r) }));
                         }
@@ -3129,7 +4952,7 @@ impl ChatView {
                 marks.entry(h.entry).or_default().push(RangeHighlight::new(r.clone(), bg));
             }
         }
-        for (ix, (state, _)) in &self.texts {
+        for (ix, (state, ..)) in &self.texts {
             let mine = marks.remove(ix);
             state.update(cx, |s, cx| match mine {
                 Some(m) => {
@@ -3145,7 +4968,7 @@ impl ChatView {
                     s.scroll_to_item(row, cx);
                 });
             }
-            if let (Some(r), Some((state, _))) = (hit.range, self.texts.get(&hit.entry)) {
+            if let (Some(r), Some((state, ..))) = (hit.range, self.texts.get(&hit.entry)) {
                 state.update(cx, |s, cx| {
                     let _ = s.reveal_range(r, cx);
                 });
@@ -3163,7 +4986,7 @@ impl ChatView {
     fn thumbs_of(&self, images: &[UserImage], name: &str, me: &WeakEntity<Self>) -> Vec<template::Scope> {
         let shown = |(_, image): &(Arc<[u8]>, Arc<Image>)| Shown { image: image.clone(), name: name.to_owned().into() };
         let images: Rc<Vec<Shown>> = Rc::new(images.iter().filter_map(|i| self.thumbs.get(&thumb_key(i))).map(shown).collect());
-        (0..images.len()).map(|at| template::Scope::default().slot("thumb", thumb(&images, at, me))).collect()
+        (0..images.len()).map(|at| template::Scope::default().slot("thumb", thumb(&images, at, me, false))).collect()
     }
 
     /// Keep an image to draw for each one sent or a tool gave, and only those.
@@ -3215,6 +5038,9 @@ impl ChatView {
                     for (n, file) in self.turn_files(*body).iter().enumerate() {
                         if !self.open.contains(&Open::DiffFile(*body, n)) {
                             continue;
+                        }
+                        if let Some(patch) = file.patch.clone().filter(|p| !p.is_empty()) {
+                            want.insert(disk_key(*body, n), (patch, file.path.clone(), false));
                         }
                         for &ix in &file.edits {
                             if let Some(Entry::Tool(t)) = self.shown().entries.get(ix)
@@ -3353,6 +5179,118 @@ impl ChatView {
         }));
     }
 
+    /// Start a comment on `range` of diff `diff` (T3 Code's add-comment
+    /// button beside a line): a box opens under its last line.
+    fn open_comment(&mut self, diff: usize, range: DiffLineRange, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(2, 8).submit_on_enter(true).placeholder("Comment on these lines"));
+        input.update(cx, |i, cx| i.focus(window, cx));
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| match ev {
+            InputEvent::PressEnter { secondary: false, shift: false } => this.save_comment(cx),
+            InputEvent::Change => {
+                this.comment_typed = this.comment_typed.wrapping_add(1);
+                this.refresh(cx);
+            },
+            _ => {},
+        });
+        self.comment_draft = Some(CommentDraft { diff, range, input, _sub: sub });
+        self.refresh(cx);
+    }
+
+    /// Keep the comment being written, for the next message; an empty one
+    /// is left.
+    fn save_comment(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.comment_draft.take() else { return };
+        let text = draft.input.read(cx).value().trim().to_owned();
+        if let Some(d) = self.diffs.get(&draft.diff).filter(|_| !text.is_empty()) {
+            let excerpt = d.state.read(cx).range_text(&draft.range);
+            self.next_comment += 1;
+            self.diff_comments.push(DiffComment {
+                id: self.next_comment,
+                diff: draft.diff,
+                label: range_label(&draft.range),
+                range: draft.range,
+                excerpt,
+                text,
+            });
+        }
+        self.refresh(cx);
+    }
+
+    /// The comments on diff `ix` and the one being written there, as the
+    /// diff annotates its lines, with the height they add where 1rem is `rem`.
+    fn comment_annotations(&self, ix: usize, rem: f32) -> (Vec<DiffAnnotation>, f32) {
+        let at = |r: &DiffLineRange| DiffLinePosition::new(r.path().clone(), r.end_side(), r.end());
+        let mut notes: Vec<DiffAnnotation> = self
+            .diff_comments
+            .iter()
+            .filter(|c| c.diff == ix)
+            .map(|c| DiffAnnotation::line(SharedString::from(format!("comment-{}", c.id)), at(&c.range)))
+            .collect();
+        // A comment: the annotation's padding and border, its own, its
+        // head line and its words (a line each 1.6rem, at most 3 before it scrolls).
+        let mut height: f32 =
+            self.diff_comments.iter().filter(|c| c.diff == ix).map(|c| rem * (5. + 1.6 * c.text.lines().count().clamp(1, 3) as f32)).sum();
+        if let Some(d) = self.comment_draft.as_ref().filter(|d| d.diff == ix) {
+            notes.push(DiffAnnotation::line("comment-draft", at(&d.range)));
+            height += rem * 11.;
+        }
+        (notes, height)
+    }
+
+    /// `diff` (diff `ix`) with its lines open to comments: the add button
+    /// beside each, the comments under theirs (template `chat.diff.comment`).
+    fn commentable(&self, diff: Diff, ix: usize, me: &WeakEntity<Self>) -> Diff {
+        let (notes, _) = self.comment_annotations(ix, 0.);
+        let comments: HashMap<String, (String, String)> =
+            self.diff_comments.iter().map(|c| (format!("comment-{}", c.id), (c.label.clone(), c.text.clone()))).collect();
+        let draft = self.comment_draft.as_ref().filter(|d| d.diff == ix).map(|d| (d.input.clone(), range_label(&d.range)));
+        let (add, me) = (me.clone(), me.clone());
+        diff.annotations(notes)
+            .on_add_annotation(move |range, window, cx| {
+                let range = range.clone();
+                let _ = add.update(cx, |this, cx| this.open_comment(ix, range, window, cx));
+            })
+            .render_annotation(move |note, _, cx| {
+                let id = note.id().to_string();
+                let scope = match (&draft, comments.get(&id)) {
+                    (Some((input, label)), _) if id == "comment-draft" => template::Scope::new("comment")
+                        .var("draft", true)
+                        .var("label", label.as_str())
+                        .slot("input", Textarea::new(input).appearance(false).w_full()),
+                    (_, Some((label, text))) => {
+                        template::Scope::new("comment").var("draft", false).var("label", label.as_str()).var("text", text.as_str())
+                    },
+                    _ => return div().into_any_element(),
+                };
+                let me = me.clone();
+                template::render(
+                    "chat.diff.comment",
+                    scope,
+                    &mut |name, _, f| match (name, f) {
+                        ("comment_cancel", Framed::Button(b)) => b
+                            .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| {
+                                this.comment_draft = None;
+                                this.refresh(cx);
+                            }))
+                            .into_any_element(),
+                        ("comment_save", Framed::Button(b)) => {
+                            b.on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| this.save_comment(cx))).into_any_element()
+                        },
+                        ("comment_delete", Framed::Button(b)) => {
+                            let id = id.clone();
+                            b.on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, _, cx| {
+                                this.diff_comments.retain(|c| format!("comment-{}", c.id) != id);
+                                this.refresh(cx);
+                            }))
+                            .into_any_element()
+                        },
+                        (_, f) => f.into_any_element(),
+                    },
+                    cx,
+                )
+            })
+    }
+
     /// Diff `ix`'s element and its height where 1rem is `rem`, if it has one.
     fn diff_view(&self, ix: usize, rem: Pixels, cx: &App) -> Option<(Diff, f64)> {
         let d = self.diffs.get(&ix)?;
@@ -3421,6 +5359,11 @@ impl ChatView {
                     }
                 }
                 self.open.contains(&Open::DiffAll(*body)).hash(&mut h);
+                // Its comments, and the one being written.
+                for c in &self.diff_comments {
+                    (c.id, c.diff).hash(&mut h);
+                }
+                self.comment_draft.as_ref().map(|d| (d.diff, format!("{:?}", d.range), self.comment_typed)).hash(&mut h);
             },
             Row::Run(ixs) => {
                 self.shown().busy.hash(&mut h);
@@ -3439,6 +5382,13 @@ impl ChatView {
                 (self.t.busy, self.stopped(), self.queue.len()).hash(&mut h);
             },
             Row::QueueMore => (self.queue.len(), self.queue_all).hash(&mut h),
+            Row::PullRequests(body) => {
+                for pr in self.turn_prs(*body) {
+                    let look = self.prs.get(&pr.key());
+                    (pr.key(), look.map(|l| (&l.info, l.settled))).hash(&mut h);
+                }
+                self.open.contains(&Open::PullRequests(*body)).hash(&mut h);
+            },
             Row::Bar { .. } => {},
             // A subagent's card: as it stands, its time by the second.
             Row::Agent { .. } | Row::Agents(_) => {
@@ -3448,7 +5398,7 @@ impl ChatView {
         }
         for o in &self.open {
             let start = match row {
-                Row::Line(ix) | Row::Tasks(ix) | Row::Reasoning { ix, .. } | Row::Raw(ix) | Row::Receipt(ix) => Some(*ix),
+                Row::Line(ix) | Row::Tasks(ix) | Row::Reasoning { ix, .. } | Row::Raw(ix) | Row::Receipt(ix) | Row::User(ix) => Some(*ix),
                 Row::Run(ixs) | Row::Agents(ixs) => ixs.first().copied(),
                 Row::Bar { user, .. } => Some(*user),
                 Row::Activity => self.shown().entries.len().checked_sub(1),
@@ -3462,9 +5412,10 @@ impl ChatView {
                 | Open::Turn(i)
                 | Open::Prompt(i)
                 | Open::Receipt(i)
-                | Open::Agents(i) => *i,
-                // The diff row hashes its own opens.
-                Open::DiffFile(..) | Open::DiffAll(_) => continue,
+                | Open::Agents(i)
+                | Open::Message(i) => *i,
+                // The diff and pull request rows hash their own opens.
+                Open::DiffFile(..) | Open::DiffAll(_) | Open::PullRequests(_) => continue,
             }) == start
             {
                 format!("{o:?}").hash(&mut h);
@@ -3476,8 +5427,11 @@ impl ChatView {
     /// The timeline's rows, from the entries, then the waiting messages,
     /// where they will land; a long queue shows its first ones (and the one
     /// being edited) until Show all.
-    fn build(&self) -> Vec<Row> {
+    fn build(&self, cx: &App) -> Vec<Row> {
         let mut rows = timeline::build(self.shown(), &self.open);
+        if !chat_flags(cx).0 {
+            rows.retain(|r| !matches!(r, Row::PullRequests(_)));
+        }
         if self.viewing.is_some() {
             return rows;
         }
@@ -3498,6 +5452,324 @@ impl ChatView {
         timeline::turn_files(self.shown(), timeline::turn_range(self.shown(), body))
     }
 
+    /// The pull requests the turn at `body` opened.
+    fn turn_prs(&self, body: usize) -> Vec<OpenedPr> {
+        pull_requests::turn_prs(self.shown(), timeline::turn_range(self.shown(), body))
+    }
+
+    /// Ask `gh` of the cards' pull requests that are due, and wake when the
+    /// next one is (see [`crate::pr_card::Look::wait`]).
+    fn update_prs(&mut self, rows: &[Row], cx: &mut Context<Self>) {
+        let changes = pull_requests::changes(self.shown());
+        let changed = std::mem::replace(&mut self.pr_changes, changes) != changes;
+        let now = Instant::now();
+        let mut next: Option<Duration> = None;
+        for row in rows {
+            let Row::PullRequests(body) = row else { continue };
+            for pr in self.turn_prs(*body) {
+                // Only GitHub's are read; a GitLab one shows its name.
+                let look = self.prs.entry(pr.key()).or_default();
+                if pr.host != pull_requests::Host::GitHub {
+                    look.settled = true;
+                    continue;
+                }
+                if look.asking {
+                    continue;
+                }
+                match look.wait(now, changed) {
+                    Some(d) if d.is_zero() => {
+                        look.asking = true;
+                        let (key, url, dir) = (pr.key(), pr.url.clone(), self.root.clone());
+                        cx.spawn(async move |this, cx| {
+                            let info = cx.background_spawn(async move { crate::pr_card::read(&url, &dir) }).await;
+                            let _ = this.update(cx, |this, cx| {
+                                this.prs.entry(key).or_default().got(info, Instant::now());
+                                this.refresh(cx);
+                            });
+                        })
+                        .detach();
+                    },
+                    Some(d) => next = Some(next.map_or(d, |n| n.min(d))),
+                    None => {},
+                }
+            }
+        }
+        self._pr_wake = next.map(|d| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(d).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.pr_due = true;
+                    cx.notify();
+                });
+            })
+        });
+    }
+
+    /// The mouse entered or left a link: a card for it opens after a moment
+    /// on it (350 ms, as Orca's), and closes a moment after the mouse left
+    /// both the link and the card.
+    fn link_hovered(&mut self, cx: &mut Context<Self>) {
+        let here = self.transcript_at.get();
+        let hover =
+            gpui_kit::component::text::hovered_link(cx).filter(|h| h.window == self.peek_window && here.contains(&h.bounds.center()));
+        let Some((h, target)) = hover.and_then(|h| link_peek::target(&h.url).map(|t| (h, t))) else {
+            match &self.peek {
+                None => {},
+                Some(p) if !p.shown => {
+                    self.peek = None;
+                    self._peek_wait = None;
+                },
+                Some(_) => self.close_peek_soon(cx),
+            }
+            return;
+        };
+        if let Some(p) = &mut self.peek
+            && p.url == h.url.as_ref()
+        {
+            p.at = h.bounds;
+            if p.shown {
+                self._peek_wait = None;
+            }
+            return;
+        }
+        let was_shown = self.peek.as_ref().is_some_and(|p| p.shown);
+        self.peek = Some(Peek { url: h.url.to_string(), target, at: h.bounds, shown: false, found: None, image: None, icon: None });
+        self._peek_load = None;
+        if was_shown {
+            cx.notify();
+        }
+        self._peek_wait = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(350)).await;
+            let _ = this.update(cx, |this, cx| this.show_peek(cx));
+        }));
+    }
+
+    /// Close the card in a moment, unless the mouse comes back to it.
+    fn close_peek_soon(&mut self, cx: &mut Context<Self>) {
+        self._peek_wait = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(150)).await;
+            let _ = this.update(cx, |this, cx| {
+                let on_link = gpui_kit::component::text::hovered_link(cx)
+                    .is_some_and(|h| this.peek.as_ref().is_some_and(|p| p.url == h.url.as_ref()));
+                if !this.peek_hovered && !on_link {
+                    this.close_peek(cx);
+                }
+            });
+        }));
+    }
+
+    fn close_peek(&mut self, cx: &mut Context<Self>) {
+        if self.peek.take().is_some_and(|p| p.shown) {
+            cx.notify();
+        }
+        (self._peek_wait, self._peek_load, self.peek_hovered) = (None, None, false);
+    }
+
+    /// Open the card, and read what it shows: kept from a moment ago, or
+    /// asked of `gh` / the page now.
+    fn show_peek(&mut self, cx: &mut Context<Self>) {
+        let web = chat_flags(cx).1;
+        let Some(p) = &mut self.peek else { return };
+        p.shown = true;
+        cx.notify();
+        if let Some(found) = link_peek::cached(&p.url) {
+            p.set(found);
+            return;
+        }
+        p.found = None;
+        let (url, target, dir) = (p.url.clone(), p.target.clone(), self.root.clone());
+        self._peek_load = Some(cx.spawn(async move |this, cx| {
+            let key = url.clone();
+            let found = cx.background_spawn(async move { link_peek::load(&url, &target, &dir, web) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(p) = this.peek.as_mut().filter(|p| p.url == key) {
+                    p.set(found);
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    /// The card's Retry: ask again.
+    fn retry_peek(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = &self.peek {
+            link_peek::forget(&p.url);
+            self.show_peek(cx);
+        }
+    }
+
+    /// The open link card, over the transcript beside its link.
+    fn render_peek(&self, me: &WeakEntity<Self>, cx: &App) -> Option<AnyElement> {
+        let p = self.peek.as_ref().filter(|p| p.shown)?;
+        let mut scope = template::Scope::new("chat-peek").var("mono", crate::platform::terminal_font(cx).to_string());
+        let web = |scope: template::Scope, w: Option<&link_peek::WebPreview>| {
+            let host = p.url.split("://").nth(1).and_then(|r| r.split(['/', '?', ':']).next()).unwrap_or_default();
+            let host = host.strip_prefix("www.").unwrap_or(host).to_owned();
+            scope
+                .var("site", w.and_then(|w| w.site_name.clone()).unwrap_or(host))
+                .var("globe", p.icon.is_none())
+                .var("title", w.and_then(|w| w.title.clone()).unwrap_or_default())
+                .var("description", w.and_then(|w| w.description.clone()).unwrap_or_default())
+        };
+        scope = match (&p.target, &p.found) {
+            (link_peek::Target::GitHub(link), found) if !matches!(found, Some(Some(link_peek::Found::Web(_)))) => {
+                scope = scope
+                    .var("github", true)
+                    .var("site", format!("{}/{}", link.owner, link.repo))
+                    .var("number", format!("#{}", link.number));
+                match found {
+                    Some(Some(link_peek::Found::GitHub(item))) => {
+                        let mut foot: Vec<String> = item.author.iter().cloned().collect();
+                        foot.extend(item.updated.as_deref().and_then(|u| link_peek::updated_label(u, std::time::SystemTime::now())));
+                        if let Some(n) = item.comments {
+                            foot.push(if n == 1 { "1 comment".to_owned() } else { format!("{n} comments") });
+                        }
+                        let counts = link.pr && (item.added > 0 || item.removed > 0);
+                        if counts && !foot.is_empty() {
+                            foot.push(String::new());
+                        }
+                        let checks = item.checks.filter(|_| matches!(item.state, link_peek::ItemState::Open | link_peek::ItemState::Draft));
+                        let labels = item.labels.iter().map(|l| template::Scope::default().var("name", l.as_str())).collect();
+                        let mut s = scope
+                            .var("state", item.state.label())
+                            .var(item.state.flag(), true)
+                            .var("title", item.title.as_str())
+                            .var("labels", !item.labels.is_empty())
+                            .list("labels", labels)
+                            .var("foot", foot.join(" \u{b7} "))
+                            .var("adds", if counts && item.added > 0 { format!("+{}", item.added) } else { String::new() })
+                            .var("dels", if counts && item.removed > 0 { format!("\u{2212}{}", item.removed) } else { String::new() });
+                        if let Some((c, passed, total)) = checks {
+                            s = s.var("checks", format!("{passed}/{total}")).var(c.flag(), true);
+                        }
+                        s
+                    },
+                    Some(_) => scope.var("unavailable", "Preview unavailable.").var("retry", true),
+                    None => scope.var("loading", true),
+                }
+            },
+            (_, Some(Some(link_peek::Found::Web(w)))) => {
+                web(scope, Some(w)).var("has_image", p.image.is_some()).var("has_icon", p.icon.is_some())
+            },
+            (_, Some(_)) => web(scope, None).var("unavailable", "No preview for this page."),
+            (_, None) => web(scope, None).var("loading", true),
+        };
+        if let Some(image) = &p.image {
+            scope = scope.slot("image", img(ImageSource::Image(image.clone())).object_fit(ObjectFit::Cover).size_full());
+        }
+        if let Some(icon) = &p.icon {
+            scope = scope.slot("icon", img(ImageSource::Image(icon.clone())).size(px(14.)).rounded_sm());
+        }
+        let url = p.url.clone();
+        let me = me.clone();
+        let card = template::render(
+            "chat.peek",
+            scope,
+            &mut |name, _, f| match (name, f) {
+                ("peek", Framed::Box(d)) => {
+                    let url = url.clone();
+                    d.id("chat-peek")
+                        .occlude()
+                        .cursor_pointer()
+                        .on_hover(on_event(&me, |this: &mut Self, hovered: &bool, _, cx| {
+                            this.peek_hovered = *hovered;
+                            if !*hovered {
+                                this.close_peek_soon(cx);
+                            }
+                        }))
+                        .on_click(on_event(&me, move |this: &mut Self, ev: &ClickEvent, window, cx| {
+                            this.close_peek(cx);
+                            crate::browser::open(&url, crate::browser::system_held(&ev.modifiers()), window, cx);
+                        }))
+                        .into_any_element()
+                },
+                ("peek_retry", Framed::Button(b)) => b
+                    .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.retry_peek(cx);
+                    }))
+                    .into_any_element(),
+                (_, f) => f.into_any_element(),
+            },
+            cx,
+        );
+        // Above the link, or below it when there is no room above (Orca's
+        // side "top"): never over it. How tall it is, roughly: its image
+        // and three lines, or two to five lines.
+        let tall = px(if p.image.is_some() { 340. } else { 150. });
+        let (y, anchor) = if p.at.top() - px(12.) >= tall {
+            (p.at.top() - px(4.), Anchor::BottomLeft)
+        } else {
+            (p.at.bottom() + px(4.), Anchor::TopLeft)
+        };
+        let at = anchored().position(point(p.at.left(), y)).anchor(anchor).snap_to_window_with_margin(px(8.));
+        Some(deferred(at.child(card)).with_priority(2).into_any_element())
+    }
+
+    /// Orca's "Opened tern#12 · title" line under a turn: one pull request,
+    /// or "Opened N pull requests" opening into their list. A click opens
+    /// one in the browser.
+    fn render_prs(&self, body: usize, scope: template::Scope, me: &WeakEntity<Self>, cx: &App) -> AnyElement {
+        let prs = self.turn_prs(body);
+        let one = prs.len() == 1;
+        let open = self.open.contains(&Open::PullRequests(body));
+        let items: Vec<template::Scope> = prs
+            .iter()
+            .map(|pr| {
+                let look = self.prs.get(&pr.key());
+                let info = look.and_then(|l| l.info.as_ref());
+                let (icon, state) = crate::pr_card::icon(info);
+                let name = if one { format!("Opened {}", pr.name()) } else { pr.name() };
+                let (adds, dels) = info.map_or((0, 0), |i| (i.added, i.removed));
+                template::Scope::default()
+                    .var("icon", icon)
+                    .var(state, true)
+                    .var("name", name.as_str())
+                    .var("title", info.map_or("", |i| i.title.as_str()))
+                    .var("has_title", info.is_some())
+                    .var("loading", info.is_none() && !look.is_some_and(|l| l.settled))
+                    .var("adds", if adds > 0 { format!("+{adds}") } else { String::new() })
+                    .var("dels", if dels > 0 { format!("−{dels}") } else { String::new() })
+            })
+            .collect();
+        let heading = format!("Opened {} pull requests", prs.len());
+        let scope =
+            scope.var("one", one).var("open", open).var("many_open", !one && open).var("heading", heading.as_str()).list("prs", items);
+        let urls: Vec<String> = prs.iter().map(|pr| pr.url.clone()).collect();
+        let me = me.clone();
+        template::render(
+            "chat.prs",
+            scope,
+            &mut |name, item, f| match (name, f) {
+                ("pr_open", Framed::Box(d)) => {
+                    let Some(url) = item.and_then(|n| urls.get(n)).cloned() else { return d.into_any_element() };
+                    d.id(SharedString::from(format!("chat-pr-{body}-{}", item.unwrap_or(0))))
+                        .cursor_pointer()
+                        .on_click(move |ev: &ClickEvent, window, cx| {
+                            crate::browser::open(&url, crate::browser::system_held(&ev.modifiers()), window, cx)
+                        })
+                        .into_any_element()
+                },
+                ("prs_hide", Framed::Button(b)) => b
+                    .on_click(|_: &ClickEvent, window, cx| {
+                        crate::settings::set_value(&["agents", "show_opened_prs"], Some(false.into()), cx);
+                        window.push_notification(
+                            "Tern won't show opened pull requests anymore. Settings \u{25B8} Agents brings them back.",
+                            cx,
+                        );
+                    })
+                    .into_any_element(),
+                ("prs_toggle", Framed::Box(d)) => d
+                    .id(SharedString::from(format!("chat-prs-toggle-{body}")))
+                    .cursor_pointer()
+                    .on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, _, cx| this.toggle(Open::PullRequests(body), cx)))
+                    .into_any_element(),
+                (_, f) => f.into_any_element(),
+            },
+            cx,
+        )
+    }
+
     /// The files the turn at `body` changed, as a card: each file's name,
     /// folder and counts; opened, its edits' diffs.
     fn render_diff(&self, body: usize, vars: timeline::Vars, scope: template::Scope, me: &WeakEntity<Self>, cx: &App) -> AnyElement {
@@ -3508,7 +5780,14 @@ impl ChatView {
             let patches = if self.open.contains(&Open::DiffFile(body, n)) {
                 f.edits
                     .iter()
-                    .filter_map(|ix| self.diff_view(*ix, chat_settings::scale(cx).text, cx))
+                    .copied()
+                    .chain(f.patch.as_ref().map(|_| disk_key(body, n)))
+                    .filter_map(|ix| {
+                        let rem = chat_settings::scale(cx).text;
+                        let (diff, height) = self.diff_view(ix, rem, cx)?;
+                        let (_, more) = self.comment_annotations(ix, f32::from(rem));
+                        Some((self.commentable(diff, ix, me), height + f64::from(more)))
+                    })
                     .map(|(diff, height)| template::Scope::default().var("diff_height", height).slot("diff", diff))
                     .collect()
             } else {
@@ -3569,8 +5848,12 @@ impl ChatView {
         let copied = self.copied;
         let me = me.clone();
         let wrapped = wraps.clone();
-        markdown_extras(view, cx).code_block_wrap(move |block, _| wrapped.contains(&block.span.map_or(0, |s| s.start))).code_block_actions(
-            move |block, _, cx| {
+        // A diagram is drawn once the reply has its whole source.
+        let streaming = matches!(self.t.entries.get(at), Some(Entry::Text { streaming: true, .. }));
+        markdown_extras(view, cx)
+            .code_block_body(move |block, window, cx| mermaid_body(block, !streaming, window, cx))
+            .code_block_wrap(move |block, _| wrapped.contains(&block.span.map_or(0, |s| s.start)))
+            .code_block_actions(move |block, _, cx| {
                 let code = block.code();
                 let start = block.span.map_or(0, |s| s.start);
                 let lang = block.lang().unwrap_or_default();
@@ -3579,7 +5862,9 @@ impl ChatView {
                     .var("lang", lang.as_ref())
                     .var("sans", sans)
                     .var("wrapped", wraps.contains(&start))
-                    .var("can_wrap", true)
+                    // A diagram has no lines to wrap.
+                    .var("can_wrap", !crate::mermaid::is_mermaid(&lang))
+                    .var("runs", shell_lang(&lang))
                     .var("copied", copied == Some(code_key(at, start)));
                 template::render(
                     "chat.code",
@@ -3595,12 +5880,119 @@ impl ChatView {
                         ("wrap_code", Framed::Button(b)) => b
                             .on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, _, cx| this.toggle_wrap(at, start, cx)))
                             .into_any_element(),
+                        ("run_code", Framed::Button(b)) => {
+                            let code = code.clone();
+                            b.on_click(move |_, window, cx| window.dispatch_action(Box::new(RunInTerminal(code.to_string().into())), cx))
+                                .into_any_element()
+                        },
                         (_, f) => f.into_any_element(),
                     },
                     cx,
                 )
+            })
+    }
+
+    /// The look of call `ix`'s result (`tern_chat::tool_view`), read once
+    /// for what it is now and the theme's colors.
+    fn result_view(&self, ix: usize, tool: &tern_chat::Tool, cx: &App) -> Option<Rc<ResultView>> {
+        let theme = cx.theme().highlight_theme.clone();
+        let mut h = DefaultHasher::new();
+        (tool.result.as_ref().map(String::len), tool.error, Arc::as_ptr(&theme) as usize).hash(&mut h);
+        let key = h.finish();
+        if let Some((k, v)) = self.results.borrow().get(&ix)
+            && *k == key
+        {
+            return Some(v.clone());
+        }
+        let view = tern_chat::tool_view::view(tool)?;
+        let shown = Rc::new(ResultView::new(view, cx));
+        self.results.borrow_mut().insert(ix, (key, shown.clone()));
+        Some(shown)
+    }
+
+    /// The vars and slots of a call's result look; with none, says so.
+    fn result_scope(&self, scope: template::Scope, ix: usize, result: Option<&ResultView>, cx: &App) -> template::Scope {
+        use tern_chat::tool_view::ToolView;
+        let scope = scope.var("read", false).var("search", false).var("web", false);
+        let Some(r) = result else { return scope };
+        let root = Rc::<[PathBuf]>::from([self.root.clone()]);
+        let lines = |id: String, l: &Lines| -> AnyElement {
+            let code = div()
+                .whitespace_nowrap()
+                .child(crate::link_text::link_text(id, l.text.clone(), root.clone()).with_highlights(l.marks.clone()));
+            template::render_plain("chat.result.lines", template::Scope::default().var("numbers", l.numbers.clone()).slot("code", code), cx)
+        };
+        match &r.view {
+            ToolView::Read(read) => scope
+                .var("read", true)
+                .var("read_path", self.shown_path(&read.path))
+                .var("read_range", read.range_label().unwrap_or_default())
+                .var("read_note", read.note.clone().unwrap_or_default())
+                .slot("read_lines", lines(format!("chat-read-{ix}"), &r.lines[0])),
+            ToolView::Search(search) => {
+                let groups = search
+                    .groups
+                    .iter()
+                    .zip(&r.lines)
+                    .enumerate()
+                    .map(|(g, (group, l))| {
+                        let n = group.count.or_else(|| (group.lines.len() > 1).then_some(group.lines.len() as u32));
+                        let count = n.map(|n| if n == 1 { "1 match".to_owned() } else { format!("{n} matches") }).unwrap_or_default();
+                        let item = template::Scope::default().var("path", self.shown_path(&group.path)).var("count", count);
+                        let item = item.var("has_lines", !group.lines.is_empty());
+                        if group.lines.is_empty() { item } else { item.slot("hit_lines", lines(format!("chat-hits-{ix}-{g}"), l)) }
+                    })
+                    .collect();
+                scope.var("search", true).list("search_groups", groups).var("search_note", search.note.clone().unwrap_or_default())
             },
-        )
+            ToolView::Web(links) => {
+                let items =
+                    links.iter().map(|l| template::Scope::default().var("title", l.title.as_str()).var("url", l.url.as_str())).collect();
+                scope.var("web", true).list("web_links", items)
+            },
+        }
+    }
+
+    /// What a result's file names and links do when clicked: open the file
+    /// at its line, or the page.
+    fn result_frame(
+        name: &str,
+        item: Option<usize>,
+        d: Div,
+        result: Option<Rc<ResultView>>,
+        root: &std::path::Path,
+        at: usize,
+    ) -> AnyElement {
+        use tern_chat::tool_view::ToolView;
+        let Some(result) = result else { return d.into_any_element() };
+        let open = |path: &str, line: Option<u32>| crate::link_text::OpenPath { path: root.join(path), line, col: None };
+        let (id, target): (SharedString, Option<Result<crate::link_text::OpenPath, String>>) = match (&result.view, name, item) {
+            (ToolView::Read(r), "open_read", _) => (format!("chat-read-file-{at}").into(), Some(Ok(open(&r.path, r.start)))),
+            (ToolView::Search(s), "open_hit", Some(g)) => {
+                let group = s.groups.get(g);
+                (format!("chat-hit-file-{at}-{g}").into(), group.map(|g| Ok(open(&g.path, g.lines.first().and_then(|l| l.0)))))
+            },
+            (ToolView::Web(links), "web_link", Some(l)) => {
+                (format!("chat-web-link-{at}-{l}").into(), links.get(l).map(|l| Err(l.url.clone())))
+            },
+            _ => return d.into_any_element(),
+        };
+        let Some(target) = target else { return d.into_any_element() };
+        d.id(id)
+            .cursor_pointer()
+            .on_click(move |ev, window, cx| {
+                cx.stop_propagation();
+                match &target {
+                    Ok(path) => window.dispatch_action(Box::new(path.clone()), cx),
+                    Err(url) => crate::browser::open(url, crate::browser::system_held(&ev.modifiers()), window, cx),
+                }
+            })
+            .into_any_element()
+    }
+
+    /// `path` as the chat shows it: from its folder when inside it.
+    fn shown_path(&self, path: &str) -> String {
+        std::path::Path::new(path).strip_prefix(&self.root).map_or_else(|_| path.to_owned(), |p| p.to_string_lossy().into_owned())
     }
 
     /// Wrap code block `block` of reply `at`, or stop wrapping it.
@@ -3618,7 +6010,7 @@ impl ChatView {
         let Some(q) = self.queue.get(at) else { return div().into_any_element() };
         let images: Rc<Vec<Shown>> =
             Rc::new(q.attachments.iter().map(|a| Shown { image: a.image.clone(), name: a.name.clone().into() }).collect());
-        let thumbs = (0..images.len()).map(|i| template::Scope::default().slot("thumb", thumb(&images, i, me))).collect();
+        let thumbs = (0..images.len()).map(|i| template::Scope::default().slot("thumb", thumb(&images, i, me, false))).collect();
         let (steer_icon, steer_label, steer_tip) = if self.t.busy {
             ("corner-down-right", "Steer", "Send now, while the agent keeps working")
         } else {
@@ -3678,6 +6070,15 @@ impl ChatView {
     }
 
     fn render_row(&self, ix: usize, me: &WeakEntity<Self>, cx: &App) -> AnyElement {
+        let row = self.render_row_inner(ix, me, cx);
+        if self.new_row != Some(ix) {
+            return row;
+        }
+        // Orca's "New" line, over the first row that came while away.
+        div().flex().flex_col().child(template::render_plain("chat.new", template::Scope::default(), cx)).child(row).into_any_element()
+    }
+
+    fn render_row_inner(&self, ix: usize, me: &WeakEntity<Self>, cx: &App) -> AnyElement {
         let Some(row) = self.rows.get(ix) else { return div().into_any_element() };
         let gap = self.gaps.get(ix).copied().unwrap_or(16.);
         // The first row keeps clear of the top, as the timeline starts.
@@ -3685,13 +6086,24 @@ impl ChatView {
         let id = me.entity_id();
         let mono = crate::platform::terminal_font(cx);
         let entry = |i: usize| self.shown().entries.get(i);
-        let scope = |name: &str| template::Scope::new(name.to_owned()).var("gap", f64::from(gap)).var("top", f64::from(top));
+        let link_root = self.root.to_string_lossy().into_owned();
+        // A row new to the chat rises in: its own scope, so it does once.
+        let fresh = self.viewing.is_none().then(|| row_entry(row)).flatten().filter(|e| *e >= self.live_from);
+        let scope = |name: &str| {
+            let key = fresh.map_or_else(|| name.to_owned(), |e| format!("{name}#{id}-{e}"));
+            template::Scope::new(key)
+                .var("fresh", fresh.is_some())
+                .var("gap", f64::from(gap))
+                .var("top", f64::from(top))
+                .var("link_root", link_root.as_str())
+        };
         // The row's template and the values the transcript gives it.
         let look = timeline::Look { t: self.shown(), open: &self.open, root: &self.root, working_ms: self.working_ms() };
         let Some((name, vars)) = look.row(row) else {
             return match row {
                 Row::Queued(at) => self.render_queued(*at, scope("chat.queued"), me, cx),
                 Row::QueueMore => self.render_queue_more(scope("chat.queue_more"), me, cx),
+                Row::PullRequests(body) => self.render_prs(*body, scope("chat.prs"), me, cx),
                 Row::Elicit(i) => match entry(*i) {
                     Some(Entry::Elicit(e)) => self.render_elicit(*i, e, me, mono, cx),
                     _ => div().into_any_element(),
@@ -3732,12 +6144,29 @@ impl ChatView {
         match row {
             Row::User(i) => {
                 let Some(Entry::User { text, images, at, .. }) = entry(*i) else { return div().into_any_element() };
+                // The chats it attached show as their titles beside it.
+                let (words, chats, citations) = tern_chat::attached::shown(text);
+                let text = &words;
                 let thumbs = self.thumbs_of(images, "Image", me);
                 let (_, full) = timeline::message_time(*at);
+                let shown = match timeline::folded(text) {
+                    Some(head) if !self.open.contains(&Open::Message(*i)) => head,
+                    _ => text.clone(),
+                };
+                let md = markdown_selected(
+                    SharedString::from(format!("chat-user-{id}-{i}")),
+                    timeline::user_markdown(&shown),
+                    Some(crate::style::el("chat.user", cx).color("selection")),
+                    cx,
+                )
+                .selectable(true);
                 let scope = scope
+                    .slot("markdown", md)
                     .var("rewind", self.rewindable(*i))
                     .var("copied", self.copied == Some(copy_key(text)))
                     .var("found", self.found_message(*i))
+                    .var("has_chats", !chats.is_empty())
+                    .list("chats", chats.iter().map(|t| template::Scope::default().var("title", t.as_str())).collect())
                     .list("images", thumbs);
                 let mut base = frames(None, Some(text.clone()));
                 template::render(
@@ -3750,6 +6179,25 @@ impl ChatView {
                             b.on_click(on_event(me, move |this: &mut Self, _: &ClickEvent, window, cx| this.ask_rewind(i, window, cx)))
                                 .into_any_element()
                         },
+                        ("fold", Framed::Button(b)) => {
+                            let i = *i;
+                            b.on_click(on_event(me, move |this: &mut Self, _: &ClickEvent, _, cx| this.toggle(Open::Message(i), cx)))
+                                .into_any_element()
+                        },
+                        // A cited passage: to the reply it is from (T3 Code's
+                        // "Go to quoted response").
+                        ("cite_card", Framed::Box(d)) => {
+                            let (i, k) = (*i, s.unwrap_or(0));
+                            let quote = citations.get(k).map(|c| c.text.clone()).unwrap_or_default();
+                            d.id(SharedString::from(format!("chat-cite-{i}-{k}")))
+                                .cursor_pointer()
+                                .on_click(on_event(me, move |this: &mut Self, _: &ClickEvent, _, cx| {
+                                    if let Some(row) = this.cited_row(i, &quote) {
+                                        this.scroller.update(cx, |s, cx| s.scroll_to_item(row, cx));
+                                    }
+                                }))
+                                .into_any_element()
+                        },
                         (_, f) => base(name, s, f),
                     },
                     cx,
@@ -3760,19 +6208,45 @@ impl ChatView {
                 let Some(Entry::Text { text, streaming, at }) = entry(*i) else { return div().into_any_element() };
                 let (_, full) = timeline::message_time(*at);
                 let md = match self.texts.get(i) {
-                    Some((state, _)) => self.code_blocks(TextView::new(state), *i, me, cx),
+                    Some((state, ..)) => self.code_blocks(TextView::new(state), *i, me, cx),
                     None => markdown(SharedString::from(format!("chat-{id}-{i}")), text.clone(), cx),
                 }
                 .selectable(true)
                 .stream_fade(*streaming);
-                let scope = scope.var("copied", self.copied == Some(copy_key(text))).slot("markdown", md);
+                let can_fork = self.driver.caps().rewind && self.viewing.is_none() && !*streaming;
+                let speaking = self.speaking.as_ref().is_some_and(|(at, _)| at == i);
+                let scope = scope
+                    .var("copied", self.copied == Some(copy_key(text)))
+                    .var("can_fork", can_fork)
+                    .var("can_speak", SPEAKS && !*streaming)
+                    .var("speaking", speaking)
+                    .slot("markdown", md);
                 let mut base = frames(None, Some(text.clone()));
+                let said = text.clone();
                 let me = me.clone();
                 template::render(
                     name,
                     scope,
                     &mut |name, s, f| match (name, f) {
                         ("time", Framed::Box(d)) => time_tip(d, ix, &full),
+                        ("speak", Framed::Button(b)) => {
+                            let (at, said) = (*i, said.clone());
+                            b.on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, window, cx| {
+                                this.read_aloud(at, &said, window, cx)
+                            }))
+                            .into_any_element()
+                        },
+                        ("fork", Framed::Button(b)) => {
+                            let at = *i;
+                            b.on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, window, cx| this.fork_from(at, window, cx)))
+                                .into_any_element()
+                        },
+                        // Orca's Reply: the response, quoted in the message box.
+                        ("reply", Framed::Button(b)) => {
+                            let said = said.clone();
+                            b.on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, window, cx| this.quote(&said, window, cx)))
+                                .into_any_element()
+                        },
                         // Orca's "Scroll this message to top": the reply's row at the top.
                         ("to_top", Framed::Button(b)) => b
                             .on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, _, cx| {
@@ -3793,7 +6267,9 @@ impl ChatView {
                 let Some(Entry::Tool(t)) = entry(*i) else { return div().into_any_element() };
                 let open = self.open.contains(&Open::Tool(*i));
                 let diff = if open { self.diff_view(*i, chat_settings::scale(cx).text, cx) } else { None };
-                let output = self.outputs.get(i).filter(|_| open && (diff.is_none() || t.error));
+                // A result with a look of its own shows so, not as text (T3 Code's inspector).
+                let result = if open && diff.is_none() { self.result_view(*i, t, cx) } else { None };
+                let output = self.outputs.get(i).filter(|_| open && (diff.is_none() || t.error) && result.is_none());
                 let file = t.input.get("file_path").and_then(Value::as_str).and_then(|p| p.rsplit('/').next()).unwrap_or("Image");
                 let thumbs = if open { self.thumbs_of(&t.images, file, me) } else { Vec::new() };
                 // The images drawn stand for their "[image]" lines.
@@ -3812,7 +6288,9 @@ impl ChatView {
                     .var("truncated", output.is_some_and(|o| o.truncated))
                     .var("has_images", !thumbs.is_empty())
                     .list("images", thumbs)
-                    .var("has_diff", diff.is_some());
+                    .var("has_diff", diff.is_some())
+                    .var("exit", tern_chat::tool_view::exit_code(t).map(|(code, _)| format!("exit {code}")).unwrap_or_default());
+                let scope = self.result_scope(scope, *i, result.as_deref(), cx);
                 // An edit is a card: its file opens from its name, its diff
                 // copies from the right.
                 let edit = summary::category(&t.name) == summary::Category::Edit;
@@ -3824,7 +6302,8 @@ impl ChatView {
                 // A running command's output follows its end, unless scrolled up.
                 let follow = output.is_some_and(|o| o.live());
                 if let Some(o) = output {
-                    scope = scope.slot("output", chat_output::element(o, cx).into_any_element());
+                    let id = SharedString::from(format!("chat-output-{id}-{i}"));
+                    scope = scope.slot("output", chat_output::element(o, id, Rc::from([self.root.clone()]), cx).into_any_element());
                 }
                 let path = t.input.get("file_path").and_then(Value::as_str).filter(|p| !p.is_empty()).map(|p| self.root.join(p));
                 let mut inner = frames(look.toggle(row), patch);
@@ -3846,6 +6325,9 @@ impl ChatView {
                                 .into_any_element(),
                             None => d.into_any_element(),
                         },
+                        ("open_read" | "open_hit" | "web_link", Framed::Box(d)) => {
+                            Self::result_frame(name, item, d, result.clone(), &self.root, at)
+                        },
                         ("scroll_output", Framed::Box(d)) if follow => {
                             let key = format!("chat-scroll_output-{:?}-{ix}", Some(Open::Tool(at)));
                             let handle = scrolls.borrow_mut().entry(key.clone()).or_default().clone();
@@ -3860,7 +6342,57 @@ impl ChatView {
                     cx,
                 )
             },
-            Row::Notice(_) | Row::Ended(_) => template::render_plain(name, scope, cx),
+            // "Forked from the conversation above": a click opens that conversation.
+            Row::Notice(i) => {
+                let from = match (entry(*i), &self.fork) {
+                    (Some(Entry::Notice { text, .. }), Some(fork)) if text.starts_with("Forked from") => Some(fork.from.clone()),
+                    _ => None,
+                };
+                let Some(from) = from else { return template::render_plain(name, scope, cx) };
+                let agent = self.driver.agent().to_owned();
+                template::render(
+                    name,
+                    scope.var("source", true),
+                    &mut |frame, _, f| match (frame, f) {
+                        ("notice_open", Framed::Box(d)) => {
+                            let (from, agent) = (from.clone(), agent.clone());
+                            d.id("chat-fork-source")
+                                .cursor_pointer()
+                                .on_click(on_event(me, move |_: &mut Self, _: &ClickEvent, _, cx| {
+                                    cx.emit(ChatEvent::OpenSession { agent: agent.clone(), id: from.clone() })
+                                }))
+                                .into_any_element()
+                        },
+                        (_, f) => f.into_any_element(),
+                    },
+                    cx,
+                )
+            },
+            // The last turn failed: Retry sends its message again (T3 Code's).
+            Row::Ended(i) => {
+                let last = !self.t.busy
+                    && self.viewing.is_none()
+                    && self.rows.iter().skip(ix + 1).all(|r| !matches!(r, Row::User(_) | Row::Text { .. }));
+                let asked = self.shown().entries[..*i].iter().rev().find_map(|e| match e {
+                    Entry::User { text, .. } if !text.trim().is_empty() => Some(text.clone()),
+                    _ => None,
+                });
+                let retry = asked.filter(|_| last && matches!(entry(*i), Some(Entry::TurnEnd(tern_chat::TurnEnd { error: Some(_), .. }))));
+                let me = me.clone();
+                template::render(
+                    name,
+                    scope.var("retry", retry.is_some()),
+                    &mut |name, _, f| match (name, f, retry.clone()) {
+                        ("retry", Framed::Button(b), Some(text)) => b
+                            .on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, _, cx| {
+                                this.send_message(text.clone(), vec![], true, cx)
+                            }))
+                            .into_any_element(),
+                        (_, f, _) => f.into_any_element(),
+                    },
+                    cx,
+                )
+            },
             Row::Raw(_) => template::render(name, scope.var("mono", mono), &mut *frames(look.toggle(row), None), cx),
             Row::Receipt(i) => {
                 let Some(Entry::Ask(ask)) = entry(*i) else { return div().into_any_element() };
@@ -3900,7 +6432,7 @@ impl ChatView {
                 )
             },
             Row::Agents(_) => template::render(name, scope, &mut *frames(look.toggle(row), None), cx),
-            Row::Elicit(_) | Row::Diff(_) | Row::Queued(_) | Row::QueueMore => div().into_any_element(),
+            Row::Elicit(_) | Row::Diff(_) | Row::Queued(_) | Row::QueueMore | Row::PullRequests(_) => div().into_any_element(),
         }
     }
 
@@ -4180,6 +6712,7 @@ impl ChatView {
             ask.agent.as_deref().and_then(|id| self.t.agent_by_task(id)).map(|a| format!("{} asks", timeline::display_title(&a.title)));
         let mut scope = scope
             .vars(prompt::approval_vars(ask, &self.root, open, words, diff.is_some()))
+            .var("ask_folded", self.ask_folded)
             .var("ask_from", from.unwrap_or_default())
             .slot("reply", Textarea::new(&self.reply).appearance(false).w_full());
         if let Some((diff, height)) = diff {
@@ -4219,9 +6752,11 @@ impl ChatView {
         "ok".into()
     }
 
-    pub fn debug_send(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Send `text` from the message box: Enter, or ⌘Enter (`now`: into the
+    /// running turn).
+    pub fn debug_send(&mut self, text: &str, now: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |i, cx| i.set_value(text.to_owned(), window, cx));
-        self.send(false, window, cx);
+        self.send(now, window, cx);
     }
 
     /// Put `text` in the message box (the open request's reply box, the
@@ -4244,6 +6779,19 @@ impl ChatView {
     }
 
     /// Pick effort `level`, as the model menu does; an error when the model takes no such level.
+    /// Pick agent `agent` for the next message, as the model menu does.
+    pub fn debug_switch(&mut self, agent: &str, window: &mut Window, cx: &mut Context<Self>) -> String {
+        let agent = AgentId::new(agent.trim());
+        if !model_picker::chat_agents().contains(&agent) {
+            return format!("error: no chat agent {:?}", agent.as_str());
+        }
+        self.on_picker(&PickerEvent::Model { agent: Some(agent), model: None }, window, cx);
+        match &self.switch_to {
+            Some((a, _)) => format!("ok: switches to {}", a.as_str()),
+            None => "ok: no switch".into(),
+        }
+    }
+
     pub fn debug_effort(&mut self, level: &str, cx: &mut Context<Self>) -> String {
         let levels = self.model(cx).map(|m| m.efforts).unwrap_or_default();
         if !levels.iter().any(|l| l == level.trim()) {
@@ -4266,6 +6814,22 @@ impl ChatView {
         "ok".into()
     }
 
+    /// Show the usage-limit card as a limit hit `minutes` from its reset does.
+    pub fn debug_limit(&mut self, minutes: &str, cx: &mut Context<Self>) -> String {
+        let Ok(m) = minutes.trim().parse::<u64>() else { return "error: chat-limit MINUTES".into() };
+        let resets_at = Some(tern_chat::now_ms() + m * 60_000);
+        self.t.limit = Some(tern_chat::LimitHit { resets_at, text: "You've hit your session limit".into() });
+        self.sync_limit(cx);
+        self.refresh(cx);
+        "ok".into()
+    }
+
+    /// Go on as account `id`, as the limit card's account menu does.
+    pub fn debug_account(&mut self, id: &str, cx: &mut Context<Self>) -> String {
+        self.switch_account(id.trim().to_owned(), cx);
+        format!("account {}", self.account)
+    }
+
     pub fn debug_trust(&mut self, cx: &mut Context<Self>) {
         self.trust_folder(cx);
     }
@@ -4274,7 +6838,10 @@ impl ChatView {
         let rows: Vec<String> = self.rows.iter().map(|r| format!("{r:?}")).collect();
         let slash = self.slash_matches(cx).map(|m| m.iter().take(SLASH_ROWS).map(|c| c.0.clone()).collect::<Vec<_>>());
         format!(
-            "fork={:?} queue={:?} trusted={} busy={} live={} chat={:?} mode={} model={:?} picked={:?} effort={:?} commands={} models={} slash={:?}@{} session={} entries={} open={:?} scrolls={:?} rows=[{}]",
+            "agent={} prior={} switch={:?} fork={:?} queue={:?} trusted={} busy={} live={} chat={:?} mode={} model={:?} picked={:?} effort={:?} commands={} models={} slash={:?}@{} session={} entries={} open={:?} scrolls={:?} rows=[{}]",
+            self.driver.agent(),
+            self.prior,
+            self.switch_to.as_ref().map(|(a, _)| a.as_str()),
             self.fork,
             self.queue.iter().map(|q| format!("{}{}", if q.editor.is_some() { "*" } else { "" }, q.text)).collect::<Vec<_>>(),
             self.trusted,
@@ -4485,7 +7052,9 @@ fn time_tip(d: Div, row: usize, full: &str) -> AnyElement {
 
 /// Image `at` of `images` filling its box: a click shows it large (see
 /// [`crate::image_viewer`]), from where chat `me` opens it in a tab.
-fn thumb(images: &Rc<Vec<Shown>>, at: usize, me: &WeakEntity<ChatView>) -> AnyElement {
+/// An image's thumbnail, which shows it large; `drawable` (one going with
+/// the next message) can be drawn on there, the drawing taking its place.
+fn thumb(images: &Rc<Vec<Shown>>, at: usize, me: &WeakEntity<ChatView>, drawable: bool) -> AnyElement {
     let image = images[at].image.clone();
     let (images, me) = (images.clone(), me.clone());
     div()
@@ -4497,11 +7066,29 @@ fn thumb(images: &Rc<Vec<Shown>>, at: usize, me: &WeakEntity<ChatView>) -> AnyEl
         .cursor_pointer()
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
-            let me = me.clone();
+            let opener = me.clone();
             let open = Rc::new(move |path: PathBuf, _: &mut Window, cx: &mut App| {
-                let _ = me.update(cx, |_, cx| cx.emit(ChatEvent::OpenFile(path)));
+                let _ = opener.update(cx, |_, cx| cx.emit(ChatEvent::OpenFile(path)));
             });
-            crate::image_viewer::show(images.clone(), at, open, window, cx);
+            let me = me.clone();
+            let offer = if drawable {
+                crate::image_viewer::Offer::Draw(Rc::new(move |at: usize, drawn: Shown, _: &mut Window, cx: &mut App| {
+                    let _ = me.update(cx, |this, cx| {
+                        if let Some(a) = this.attachments.get_mut(at) {
+                            a.name = drawn.name.to_string();
+                            a.image = drawn.image;
+                        }
+                        cx.notify();
+                    });
+                }))
+            } else {
+                // A sent image goes with the next message; the viewer stays
+                // open (T3 Code's "Add to chat").
+                crate::image_viewer::Offer::Attach(Rc::new(move |shown: Shown, window: &mut Window, cx: &mut App| {
+                    let _ = me.update(cx, |this, cx| this.attach_image(shown, window, cx));
+                }))
+            };
+            crate::image_viewer::show(images.clone(), at, open, Some(offer), window, cx);
         })
         // Out of the flow: its own shape (a tall image) would stretch it past the box.
         .child(img(ImageSource::Image(image)).absolute().inset_0().size_full().object_fit(ObjectFit::Cover))
@@ -4519,17 +7106,138 @@ pub fn scroll_box(d: Div, id: String, handle: ScrollHandle) -> AnyElement {
     div().relative().min_w_0().child(d.id(id).overflow_y_scroll().track_scroll(&handle)).child(mask).child(bar).into_any_element()
 }
 
+/// A diff comment's lines as its message names them (T3 Code's range
+/// labels): `L3`, `L3 to L5`; a removed line's (the old side) with `-`.
+fn range_label(r: &DiffLineRange) -> String {
+    let mark = |s: DiffSide| if s == DiffSide::Original { "-L" } else { "L" };
+    let (a, b) = if r.side() == r.end_side() { (r.start().min(r.end()), r.start().max(r.end())) } else { (r.start(), r.end()) };
+    if a == b && r.side() == r.end_side() {
+        format!("{}{a}", mark(r.side()))
+    } else {
+        format!("{}{a} to {}{b}", mark(r.side()), mark(r.end_side()))
+    }
+}
+
+/// A diff comment as the message carries it (T3 Code's `review_comment`
+/// block): the file, the lines, the words, and the lines quoted.
+/// The most a message may hold, in UTF-16 units as T3 Code counts
+/// (`PROVIDER_SEND_TURN_MAX_INPUT_CHARS`).
+const MAX_MESSAGE_CHARS: usize = 120_000;
+
+/// What to say of a message over [`MAX_MESSAGE_CHARS`], T3 Code's words.
+fn too_long(text: &str) -> Option<String> {
+    let over = text.trim().encode_utf16().count().checked_sub(MAX_MESSAGE_CHARS).filter(|&n| n > 0)?;
+    let unit = if over == 1 { "character" } else { "characters" };
+    Some(format!(
+        "Prompt is {} {unit} over the {}-character limit. Shorten or split it before sending.",
+        thousands(over),
+        thousands(MAX_MESSAGE_CHARS)
+    ))
+}
+
+/// `n` with a comma between thousands, as `toLocaleString` writes it in English.
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn review_comment(path: &str, c: &DiffComment) -> String {
+    let attr = |v: &str| v.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
+    let fence = if c.excerpt.contains("```") { "````" } else { "```" };
+    format!(
+        "<review_comment filePath=\"{}\" rangeLabel=\"{}\">\n{}\n\n{fence}\n{}\n{fence}\n</review_comment>",
+        attr(path),
+        attr(&c.label),
+        c.text,
+        c.excerpt.trim_end_matches('\n')
+    )
+}
+
+/// What a turn changed on disk, as the transcript keeps it.
+fn disk_files(changes: Vec<tern_fs::checkpoint::FileChange>) -> Vec<tern_chat::DiskFile> {
+    changes
+        .into_iter()
+        .map(|c| tern_chat::DiskFile { path: c.path.to_string_lossy().into_owned(), added: c.added, removed: c.removed, patch: c.patch })
+        .collect()
+}
+
 /// The `@word` that ends at byte `cursor` of `text`: what follows its `@`,
 /// and its byte range from the `@`.
 fn mention_at(text: &str, cursor: usize) -> Option<(String, std::ops::Range<usize>)> {
+    word_at(text, cursor, '@')
+}
+
+/// The word that `sigil` starts and byte `cursor` of `text` ends: what
+/// follows the sigil, and its byte range from it.
+fn word_at(text: &str, cursor: usize, sigil: char) -> Option<(String, std::ops::Range<usize>)> {
     let before = text.get(..cursor)?;
     let start = before.char_indices().rev().find(|(_, c)| c.is_whitespace()).map_or(0, |(i, c)| i + c.len_utf8());
-    let query = before[start..].strip_prefix('@')?;
+    let query = before[start..].strip_prefix(sigil)?;
     (!query.starts_with('"')).then(|| (query.to_owned(), start..cursor))
 }
 
 /// The paths of `files` (shortest first) that `query` fuzzy matches, best
 /// first, at most [`MENTION_HITS`].
+/// How many characters of a message the rail filters and shows (Orca's
+/// outline preview).
+const RAIL_CHARS: usize = 200;
+
+/// The rail's messages matching `query` (case aside), with where the match
+/// starts, in chars; all of them when it is empty.
+fn rail_filter(items: &[(usize, String, String)], query: &str) -> Vec<(usize, Option<usize>)> {
+    let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let needle: Vec<char> = query.trim().chars().map(fold).collect();
+    if needle.is_empty() {
+        return (0..items.len()).map(|k| (k, None)).collect();
+    }
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(k, (_, words, _))| {
+            let hay: Vec<char> = words.chars().map(fold).collect();
+            let at = hay.windows(needle.len()).position(|w| w == needle.as_slice())?;
+            Some((k, Some(at)))
+        })
+        .collect()
+}
+
+/// How much there is of an entry, to tell one still growing.
+fn entry_size(e: &Entry) -> usize {
+    match e {
+        Entry::Text { text, .. } | Entry::Thinking { text, .. } => text.len(),
+        Entry::Tool(t) => t.result.as_ref().map_or(0, String::len) + t.streamed as usize,
+        _ => 0,
+    }
+}
+
+/// What an `@` mention names: a file of the folder, or a chat saved in it.
+#[derive(Clone, Debug, PartialEq)]
+enum Mention {
+    File(String),
+    Chat(String, String),
+}
+
+/// The chats an `@` mention could name: their titles matching `query`,
+/// latest first, this chat itself left out.
+fn chat_hits(query: &str, chats: &[(String, String)], own: &str) -> Vec<(String, String)> {
+    const CHAT_HITS: usize = 5;
+    let others = chats.iter().filter(|(id, title)| id != own && !title.trim().is_empty());
+    if query.is_empty() {
+        return others.take(CHAT_HITS).cloned().collect();
+    }
+    let mut found: Vec<(i32, usize, &(String, String))> =
+        others.enumerate().filter_map(|(i, c)| tern_fs::fuzzy::score(query, &c.1).map(|(s, _)| (s, i, c))).collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    found.into_iter().take(CHAT_HITS).map(|(_, _, c)| c.clone()).collect()
+}
+
 fn mention_hits(query: &str, files: &[String]) -> Vec<String> {
     if query.is_empty() {
         return files.iter().take(MENTION_HITS).cloned().collect();
@@ -4541,7 +7249,13 @@ fn mention_hits(query: &str, files: &[String]) -> Vec<String> {
 }
 
 fn markdown(id: SharedString, text: impl Into<SharedString>, cx: &App) -> TextView {
-    markdown_extras(TextView::markdown(id, text.into()), cx)
+    markdown_selected(id, text, None, cx)
+}
+
+/// [`markdown`] with its own selection wash, for text on a filled surface
+/// where the theme's selection doesn't show.
+fn markdown_selected(id: SharedString, text: impl Into<SharedString>, selection: Option<Hsla>, cx: &App) -> TextView {
+    markdown_extras_selected(TextView::markdown(id, text.into()), selection, cx)
 }
 
 /// What a copy button copied, to show its check: the copied text's hash.
@@ -4608,17 +7322,204 @@ fn find_in(text: &str, query: &str) -> Vec<std::ops::Range<usize>> {
     out
 }
 
+/// Run this command in a new terminal tab (a code block's "Run in terminal",
+/// T3 Code's).
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = workspace, no_json)]
+pub struct RunInTerminal(pub SharedString);
+
+/// Quote this text in a chat's message box (a terminal's "Add to chat"):
+/// the shown chat, else the last chat tab.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = workspace, no_json)]
+pub struct QuoteInChat(pub SharedString);
+
+/// A code block in `lang` is a shell's: it runs in a terminal (T3 Code's
+/// "Run in terminal").
+fn shell_lang(lang: &str) -> bool {
+    matches!(lang.to_ascii_lowercase().as_str(), "sh" | "bash" | "zsh" | "shell" | "console" | "fish" | "powershell" | "ps1" | "pwsh")
+}
+
+/// The message rail shows from this many messages the user sent.
+const RAIL_FROM: usize = 3;
+/// How far the rail sits from the transcript's right edge: past its
+/// scrollbar (16 wide), with a little air.
+const RAIL_RIGHT: Pixels = px(20.);
+/// The rail's ticks (`xsmall` icon buttons).
+const RAIL_WIDTH: Pixels = px(20.);
+/// The least space between the rail and the rows' text.
+const RAIL_GAP: Pixels = px(12.);
+
+/// The right padding of rows in a chat `width` wide, whose lane is at most
+/// `lane` wide with `pad` inside it on each side and centered in what the
+/// padding leaves, so their text keeps `need` clear on the right: `inset`
+/// when it does already, else as little more as does it.
+fn rail_row_pad(width: Pixels, lane: Pixels, pad: Pixels, inset: Pixels, need: Pixels) -> Pixels {
+    let margin = |p: Pixels| ((width - p - lane) / 2.).max(Pixels::ZERO);
+    let short = need - (inset + margin(inset) + pad);
+    if short <= Pixels::ZERO {
+        inset
+    } else if margin(inset) >= short {
+        // Still centered: each pixel of padding moves the text half as far.
+        inset + short * 2.
+    } else {
+        need - pad
+    }
+}
+
+/// `text` without the characters that hide words from a reader (Orca's
+/// `stripHiddenPromptCharacters`, its plain cases): Unicode tags (but an
+/// emoji flag's), bidi overrides and isolates, zero-width spaces and the
+/// like, control characters but tab and newlines. How many went.
+fn strip_hidden(text: &str) -> (String, usize) {
+    let mut out = String::with_capacity(text.len());
+    let mut gone = 0;
+    let mut flag = false;
+    for c in text.chars() {
+        let u = c as u32;
+        let tag = (0xE0000..=0xE007F).contains(&u);
+        flag = c == '\u{1F3F4}' || (flag && tag && u != 0xE007F);
+        let hides = (tag && !(flag || (u == 0xE007F && out.ends_with(|p: char| (0xE0020..=0xE007E).contains(&(p as u32))))))
+            || matches!(u, 0x202A..=0x202E | 0x2066..=0x2069 | 0x200B | 0x2060..=0x2064 | 0xFEFF | 0x00AD | 0x034F | 0x180E)
+            || (c.is_control() && !matches!(c, '\t' | '\n' | '\r'));
+        if hides {
+            gone += 1;
+        } else {
+            out.push(c);
+        }
+    }
+    (out, gone)
+}
+
+/// A paste longer than this many lines (or chars) goes in as a reference.
+const PASTE_LINES: usize = 30;
+const PASTE_CHARS: usize = 3000;
+
+/// Where the diff of file `n` of turn `body`'s disk changes is kept among
+/// the tool calls' (by entry): past any entry.
+fn disk_key(body: usize, n: usize) -> usize {
+    (1 << 40) + (body << 12) + n
+}
+
+/// The system has a voice to read replies with.
+const SPEAKS: bool = cfg!(target_os = "macos");
+
+/// A reply's Markdown as it is read: code blocks left out, marks dropped.
+fn spoken(markdown: &str) -> String {
+    let mut out = String::new();
+    let mut fence = false;
+    for line in markdown.lines() {
+        if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
+            fence = !fence;
+            continue;
+        }
+        if !fence {
+            let l = line.trim_start_matches(['#', '>', '-', '*', ' ']).replace(['`', '*', '_'], "");
+            out.push_str(&l);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Start reading `text` aloud: macOS's `say`, fed on its input.
+fn speak(text: &str) -> std::io::Result<std::process::Child> {
+    use std::io::Write as _;
+    let mut child = std::process::Command::new("say").stdin(std::process::Stdio::piped()).spawn()?;
+    if let Some(mut input) = child.stdin.take() {
+        input.write_all(text.as_bytes())?;
+    }
+    Ok(child)
+}
+
+/// `agents.show_opened_prs` and `agents.link_previews`.
+fn chat_flags(cx: &App) -> (bool, bool) {
+    cx.try_global::<crate::settings::AgentsConfig>().map_or((true, true), |a| (a.show_opened_prs, a.link_previews))
+}
+
+/// The message box sends with ⌘Enter, not Enter (`agents.send_with_cmd_enter`).
+fn cmd_enter(cx: &App) -> bool {
+    cx.try_global::<crate::settings::AgentsConfig>().is_some_and(|a| a.send_with_cmd_enter)
+}
+
+/// How long a turn may go on after Stop before Force stop is offered.
+const STOP_PATIENCE: Duration = Duration::from_secs(8);
+
+/// `text` as a Markdown quote, each line `> `, then a blank line for the
+/// words that answer it (Orca's `formatNativeChatQuote`).
+fn quote_of(text: &str) -> String {
+    let text = text.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<String> = text
+        .split(['\n', '\u{2028}', '\u{2029}'])
+        .map(|l| l.trim_end_matches('\r'))
+        .map(|l| if l.trim().is_empty() { ">".to_owned() } else { format!("> {l}") })
+        .collect();
+    format!("{}\n\n", lines.join("\n"))
+}
+
 /// A chat's Markdown: web links open, code blocks have their Copy and go
 /// with the chat's text size.
 fn markdown_extras(view: TextView, cx: &App) -> TextView {
+    markdown_extras_selected(view, None, cx)
+}
+
+fn markdown_extras_selected(view: TextView, selection: Option<Hsla>, cx: &App) -> TextView {
     // The theme's code size in rems: by itself it is in pixels, the same
     // whatever the rem the chat is drawn at.
     let code = rems(cx.theme().mono_font_size / cx.theme().font_size);
-    view.style(TextViewStyle::default().code_block(StyleRefinement::default().text_size(code)))
+    let mut style = TextViewStyle::default().code_block(StyleRefinement::default().text_size(code));
+    if let Some(color) = selection {
+        style = style.selection(color);
+    }
+    view.style(style)
+        .code_block_body(|block, window, cx| mermaid_body(block, true, window, cx))
         .on_link_click(|url, ev, window, cx| {
             if web_url(url) {
                 crate::browser::open(url, crate::browser::system_held(&ev.modifiers()), window, cx);
+            } else if url.starts_with("file://")
+                && let Some(crate::links::Link::Path { path, line, col }) = crate::links::from_uri(url)
+            {
+                // A code span naming a file (`update_texts`).
+                window.dispatch_action(Box::new(crate::link_text::OpenPath { path: path.into(), line, col }), cx);
             }
+        })
+        // A table's Copy menu, T3 Code's formats (`chat.table`).
+        .table_actions(|table, _, cx| {
+            let table = Arc::new(table.clone());
+            template::render(
+                "chat.table",
+                template::Scope::default(),
+                &mut |name, _, f| match (name, f) {
+                    ("copy_table", Framed::Button(b)) => {
+                        let table = table.clone();
+                        b.dropdown_menu(move |m, window, cx| {
+                            let table = table.clone();
+                            let items: template::MenuItems = Rc::new(move |name, _| {
+                                if name == "png" {
+                                    let table = table.clone();
+                                    return Some(Rc::new(move |_, window: &mut Window, cx: &mut App| copy_table_png(&table, window, cx)));
+                                }
+                                let format: fn(&gpui_kit::component::text::TableData) -> String = match name {
+                                    "markdown" => crate::table_copy::markdown,
+                                    "csv" => crate::table_copy::csv,
+                                    "html" => crate::table_copy::html,
+                                    "chat" => crate::table_copy::for_chat,
+                                    _ => return None,
+                                };
+                                let text = format(&table);
+                                Some(Rc::new(move |_, _, cx: &mut App| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))))
+                            });
+                            template::menu("menu.chat.table", template::Scope::new("chat-table"), m, items, window, cx)
+                        })
+                        .into_any_element()
+                    },
+                    (_, f) => f.into_any_element(),
+                },
+                cx,
+            )
         })
         // Each code block has its language and a Copy of its own (`chat.code`);
         // a reply's blocks also wrap (`ChatView::code_blocks`).
@@ -4626,7 +7527,7 @@ fn markdown_extras(view: TextView, cx: &App) -> TextView {
             let code = block.code();
             let lang = block.lang().unwrap_or_default();
             let sans = cx.theme().font_family.to_string();
-            let scope = template::Scope::default().var("lang", lang.as_ref()).var("sans", sans);
+            let scope = template::Scope::default().var("lang", lang.as_ref()).var("sans", sans).var("runs", shell_lang(&lang));
             template::render(
                 "chat.code",
                 scope,
@@ -4635,6 +7536,11 @@ fn markdown_extras(view: TextView, cx: &App) -> TextView {
                         let code = code.clone();
                         b.on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()))).into_any_element()
                     },
+                    ("run_code", Framed::Button(b)) => {
+                        let code = code.clone();
+                        b.on_click(move |_, window, cx| window.dispatch_action(Box::new(RunInTerminal(code.to_string().into())), cx))
+                            .into_any_element()
+                    },
                     (_, f) => f.into_any_element(),
                 },
                 cx,
@@ -4642,11 +7548,254 @@ fn markdown_extras(view: TextView, cx: &App) -> TextView {
         })
 }
 
+/// A call's result read for its own look, with its lines ready to draw:
+/// a read's one block, or each search group's.
+pub(crate) struct ResultView {
+    view: tern_chat::tool_view::ToolView,
+    lines: Vec<Lines>,
+}
+
+/// Lines of a result as drawn: their numbers (padded to one width, in a
+/// column of their own), their text, and its colors or marked matches.
+struct Lines {
+    numbers: SharedString,
+    text: SharedString,
+    marks: Vec<(std::ops::Range<usize>, HighlightStyle)>,
+}
+
+/// The most lines of one result drawn.
+const RESULT_LINES: usize = 2_000;
+
+impl ResultView {
+    fn new(view: tern_chat::tool_view::ToolView, cx: &App) -> Self {
+        use tern_chat::tool_view::{self, ToolView};
+        let numbered = |numbers: &[Option<u32>]| -> SharedString {
+            let width = numbers.iter().flatten().map(|n| n.to_string().len()).max().unwrap_or(0);
+            if width == 0 {
+                return SharedString::default();
+            }
+            numbers.iter().map(|n| n.map_or_else(|| " ".repeat(width), |n| format!("{n:>width$}"))).collect::<Vec<_>>().join("\n").into()
+        };
+        let lines = match &view {
+            ToolView::Read(r) => {
+                let text = r.lines.iter().take(RESULT_LINES).cloned().collect::<Vec<_>>().join("\n");
+                let nums: Vec<Option<u32>> = match r.start {
+                    Some(start) => (0..r.lines.len().min(RESULT_LINES) as u32).map(|i| Some(start + i)).collect(),
+                    None => Vec::new(),
+                };
+                let marks = highlight(&r.path, &text, cx);
+                vec![Lines { numbers: numbered(&nums), text: text.into(), marks }]
+            },
+            ToolView::Search(s) => {
+                let all: Vec<&str> = s.groups.iter().flat_map(|g| g.lines.iter().map(|l| l.1.as_str())).collect();
+                let matcher = s.pattern.as_deref().and_then(|p| tool_view::matcher(p, &all));
+                let mark = HighlightStyle {
+                    background_color: Some(cx.theme().warning.opacity(0.25)),
+                    color: Some(cx.theme().foreground),
+                    ..Default::default()
+                };
+                s.groups
+                    .iter()
+                    .map(|g| {
+                        let shown: Vec<&str> = g.lines.iter().take(RESULT_LINES).map(|l| l.1.trim()).collect();
+                        let mut marks = Vec::new();
+                        let mut at = 0;
+                        for line in &shown {
+                            if let Some(m) = &matcher {
+                                marks.extend(tool_view::marks(m, line).into_iter().map(|r| (r.start + at..r.end + at, mark)));
+                            }
+                            at += line.len() + 1;
+                        }
+                        let nums: Vec<Option<u32>> = g.lines.iter().take(RESULT_LINES).map(|l| l.0).collect();
+                        Lines { numbers: numbered(&nums), text: shown.join("\n").into(), marks }
+                    })
+                    .collect()
+            },
+            ToolView::Web(_) => Vec::new(),
+        };
+        Self { view, lines }
+    }
+}
+
+/// `code` of file `path` in the theme's syntax colors.
+fn highlight(path: &str, code: &str, cx: &App) -> Vec<(std::ops::Range<usize>, HighlightStyle)> {
+    use gpui_kit::component::highlighter::SyntaxHighlighter;
+    let lang = crate::diff_pane::language_for(std::path::Path::new(path));
+    let mut h = SyntaxHighlighter::new(&lang);
+    h.update(None, &gpui_kit::component::input::Rope::from(code), None);
+    h.styles(&(0..code.len()), &*cx.theme().highlight_theme)
+}
+
+/// Table `table` as a PNG on the clipboard, drawn off the UI thread in the
+/// theme's look (T3 Code's "Copy as PNG"); a notice says when it can't be.
+fn copy_table_png(table: &Arc<gpui_kit::component::text::TableData>, window: &mut Window, cx: &mut App) {
+    // The colors the chat's tables are drawn in (gpui-base's own theme).
+    let base = cx.try_global::<gpui_kit::base::Theme>().cloned().unwrap_or_default();
+    let style = gpui_kit::base::text::TextViewStyle::from_theme(&base);
+    let theme = cx.theme();
+    // Colors with their alpha laid over what is under them, as drawn.
+    let over = |c: Hsla, under: Rgba| {
+        let c = c.to_rgb();
+        let mix = |v: f32, u: f32| (v * c.a + u * (1. - c.a)).clamp(0., 1.);
+        Rgba { r: mix(c.r, under.r), g: mix(c.g, under.g), b: mix(c.b, under.b), a: 1. }
+    };
+    let hex = |c: Rgba| {
+        let b = |v: f32| (v * 255.).round() as u8;
+        format!("#{:02x}{:02x}{:02x}", b(c.r), b(c.g), b(c.b))
+    };
+    let page = over(theme.background, Rgba { r: 0., g: 0., b: 0., a: 1. });
+    let surface = over(base.tokens.colors.surface, page);
+    let look = crate::table_png::Look {
+        font: theme.font_family.to_string(),
+        size: f32::from(theme.font_size) * 0.875,
+        text: hex(over(style.foreground(), surface)),
+        background: hex(surface),
+        head: hex(over(style.code_background(), surface)),
+        border: hex(over(style.border(), surface)),
+    };
+    let (table, scale) = (table.clone(), window.scale_factor());
+    let task = cx.background_spawn(async move { crate::table_png::png(&table, &look, scale) });
+    window
+        .spawn(cx, async move |cx| {
+            let drawn = task.await;
+            let _ = cx.update(|window, cx| match drawn {
+                Ok(image) => cx.write_to_clipboard(ClipboardItem::new_image(&image)),
+                Err(e) => {
+                    log::warn!("table png: {e}");
+                    window.push_notification("Could not copy the table as an image", cx);
+                },
+            });
+        })
+        .detach();
+}
+
+/// A `mermaid` code block as its diagram (T3 Code's `MermaidDiagram`), once
+/// its source is whole (`settled`): a click opens it bigger; one that
+/// can't be drawn says why over its source. None for other blocks.
+fn mermaid_body(block: &gpui_kit::base::text::CodeBlock, settled: bool, window: &mut Window, cx: &mut App) -> Option<AnyElement> {
+    if !settled || !block.lang().is_some_and(|l| crate::mermaid::is_mermaid(l.as_ref())) {
+        return None;
+    }
+    let source = block.code();
+    let sans = cx.theme().font_family.to_string();
+    let scope = template::Scope::default().var("sans", sans).var("source", source.as_ref());
+    let drawn = crate::mermaid::diagram(&source, window.scale_factor(), cx);
+    let (name, scope) = match &drawn {
+        Ok(d) => {
+            let picture = img(ImageSource::Image(d.image.clone()))
+                .w(px(d.width))
+                .max_w_full()
+                .aspect_ratio(d.width / d.height)
+                .object_fit(ObjectFit::Contain)
+                .into_any_element();
+            ("chat.mermaid", scope.slot("diagram", picture))
+        },
+        Err(e) => ("chat.mermaid.error", scope.var("error", e.as_str())),
+    };
+    let element = template::render(
+        name,
+        scope,
+        &mut |name, _, f| match (name, f, &drawn) {
+            ("diagram_box", Framed::Box(d), Ok(diagram)) => {
+                let image = diagram.backed.clone();
+                d.id("mermaid")
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        let shown = Rc::new(vec![crate::image_viewer::Shown { image: image.clone(), name: "Mermaid diagram".into() }]);
+                        let open = Rc::new(|path: PathBuf, window: &mut Window, cx: &mut App| {
+                            window.dispatch_action(Box::new(crate::link_text::OpenPath { path, line: None, col: None }), cx);
+                        });
+                        crate::image_viewer::show(shown, 0, open, None, window, cx);
+                    })
+                    .into_any_element()
+            },
+            (_, f, _) => f.into_any_element(),
+        },
+        cx,
+    );
+    Some(element)
+}
+
 /// Where the daemon keeps conversation `session`'s MCP forms, which Claude
 /// doesn't save (see `ChatSpec::record`).
 pub(crate) fn record_path(session: &str) -> Option<PathBuf> {
     let safe = !session.is_empty() && session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
     safe.then(|| crate::dirs::data().join("chats").join(format!("{session}.jsonl")))
+}
+
+/// Where the agents conversation `session` went on from are kept (a line
+/// each, oldest first: the agent, a tab, its conversation): the chat
+/// switched agents (see `ChatView::commit_switch`).
+fn side_path(session: &str) -> Option<PathBuf> {
+    file_id(session).then(|| crate::dirs::data().join("chats").join(format!("{session}.side")))
+}
+
+/// The main chat side chat `session` was asked from.
+fn read_side(session: &str) -> Option<String> {
+    let text = std::fs::read_to_string(side_path(session)?).ok()?;
+    let parent = text.trim();
+    file_id(parent).then(|| parent.to_owned())
+}
+
+fn write_side(session: &str, parent: &str) {
+    let Some(path) = side_path(session) else { return };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&path, parent) {
+        log::warn!("chat: can't keep the main chat of {session}: {e}");
+    }
+}
+
+fn chain_path(session: &str) -> Option<PathBuf> {
+    file_id(session).then(|| crate::dirs::data().join("chats").join(format!("{session}.before")))
+}
+
+/// A conversation id that names a file of its own: Tern's and Claude's
+/// (uuids), OpenCode's (`ses_…`), Codex's.
+fn file_id(session: &str) -> bool {
+    !session.is_empty() && session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Where the lines of conversation `session` are kept, its agent saving
+/// none Tern reads (see [`ChatView::lines`]).
+fn lines_path(session: &str) -> Option<PathBuf> {
+    file_id(session).then(|| crate::dirs::data().join("chats").join(format!("{session}.lines")))
+}
+
+fn read_lines(session: &str) -> Vec<String> {
+    let Some(text) = lines_path(session).and_then(|p| std::fs::read_to_string(p).ok()) else { return Vec::new() };
+    text.lines().map(str::to_owned).collect()
+}
+
+fn write_lines(session: &str, lines: &[String]) -> std::io::Result<()> {
+    let path = lines_path(session).ok_or_else(|| std::io::Error::other("no place for it"))?;
+    path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+    std::fs::write(path, lines.iter().map(|l| format!("{l}\n")).collect::<String>())
+}
+
+pub(crate) fn read_chain(session: &str) -> Vec<(AgentId, String)> {
+    let Some(text) = chain_path(session).and_then(|p| std::fs::read_to_string(p).ok()) else { return Vec::new() };
+    text.lines().filter_map(|l| l.split_once('\t')).map(|(a, s)| (AgentId::new(a), s.to_owned())).collect()
+}
+
+fn write_chain(session: &str, chain: &[(AgentId, String)]) -> std::io::Result<()> {
+    let path = chain_path(session).ok_or_else(|| std::io::Error::other("no place for it"))?;
+    let text: String = chain.iter().map(|(a, s)| format!("{}\t{s}\n", a.as_str())).collect();
+    path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
+    std::fs::write(path, text)
+}
+
+/// The divider where the chat went on with agent `to` (Orca's "Switched from").
+fn switch_divider(from: &AgentId, to: &AgentId) -> Entry {
+    let name = crate::agents::agent_short_name;
+    Entry::Notice { text: format!("Switched from {} to {}", name(from), name(to)), error: false }
+}
+
+/// Where conversation `session`'s unsent text is kept between runs.
+fn draft_path(session: &str) -> Option<PathBuf> {
+    file_id(session).then(|| crate::dirs::data().join("chats").join(format!("{session}.draft")))
 }
 
 pub(crate) fn saved_path(agent: &str, account: &str, root: &std::path::Path, id: &str) -> Option<PathBuf> {
@@ -4668,6 +7817,56 @@ fn own_command(text: &str) -> Option<(&'static str, &str)> {
 
 /// An unseen element over its parent that has `set` keep where that is
 /// drawn, when neither its width nor its top is as it `was`.
+/// Entries that come in together, at most, and still count as live (rise in).
+const LIVE_BURST: usize = 3;
+
+/// Where the reader is in each conversation, by session, for its tab opened
+/// again: T3 Code's remembered timeline positions (in memory, the latest 100).
+#[derive(Default)]
+struct ReadingPlaces(Vec<(String, Option<(usize, Pixels)>)>);
+
+impl Global for ReadingPlaces {}
+
+impl ReadingPlaces {
+    /// None when the reader was at the end (it opens there anyway).
+    fn get(&self, session: &str) -> Option<(usize, Pixels)> {
+        self.0.iter().find(|(s, _)| s == session).and_then(|(_, at)| *at)
+    }
+
+    fn set(&mut self, session: &str, at: Option<(usize, Pixels)>) {
+        self.0.retain(|(s, _)| s != session);
+        self.0.push((session.to_owned(), at));
+        if self.0.len() > 100 {
+            self.0.remove(0);
+        }
+    }
+}
+
+/// The entry a row shows, when it is one of the rows that rise in.
+fn row_entry(row: &Row) -> Option<usize> {
+    match row {
+        Row::User(i) | Row::Text { ix: i, .. } | Row::Reasoning { ix: i, .. } => Some(*i),
+        Row::Run(entries) => entries.first().copied(),
+        _ => None,
+    }
+}
+
+/// Where the conversation fades out under the tab bar: into element
+/// `name`'s `color` over its `height`, in T3 Code's easing, by bands (a
+/// gradient has two stops).
+fn fade_bands(name: &'static str, cx: &App) -> Div {
+    const EASE: [(f32, f32); 7] = [(0., 1.), (2., 0.9), (6., 0.7), (10., 0.42), (15., 0.18), (20., 0.04), (24., 0.)];
+    let el = crate::style::el(name, cx);
+    let (color, height) = (el.color("color"), f32::from(el.px("height")));
+    let scale = height / 24.;
+    let bands = EASE.windows(2).map(|w| {
+        let ((from, a), (to, b)) = (w[0], w[1]);
+        let fill = linear_gradient(180., linear_color_stop(color.opacity(a), 0.), linear_color_stop(color.opacity(b), 1.));
+        div().absolute().left_0().right_0().top(px(from * scale)).h(px((to - from) * scale)).bg(fill)
+    });
+    div().absolute().left_0().right_0().h(px(height)).children(bands)
+}
+
 fn tell_spot(
     me: &WeakEntity<ChatView>,
     was: (Option<Pixels>, Option<Pixels>),
@@ -4699,6 +7898,13 @@ fn shown_of<'a>(t: &'a Transcript, viewing: Option<&str>) -> &'a Transcript {
 
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.track_reading(window, cx);
+        if std::mem::take(&mut self.pr_due) {
+            let rows = std::mem::take(&mut self.rows);
+            self.update_prs(&rows, cx);
+            self.rows = rows;
+        }
+        self.ensure_rail_filter(window, cx);
         self.ensure_form_inputs(window, cx);
         self.ensure_tray_input(window, cx);
         self.sync_prompt(window, cx);
@@ -4719,13 +7925,30 @@ impl Render for ChatView {
         let clear = self.rows.is_empty() && self.foot.is_none_or(|top| top > self.card_end);
         let room = if clear { Pixels::ZERO } else { self.room };
         let inset = self.width.map_or(Pixels::ZERO, |w| details_card::inset(w, lane, room));
-        if self.inset != inset {
-            // Narrower or wider rows: they break elsewhere.
-            self.scroller.update(cx, |s, cx| s.remeasure(cx));
-            self.inset = inset;
-        }
+        let rail_room = if self.width.is_some_and(|w| details_card::fits(w, self.room)) { self.room } else { Pixels::ZERO };
         let me = cx.entity().downgrade();
         let empty = self.rows.is_empty();
+        // Orca's message rail: a tick per message the user sent, its words
+        // on hover, a click goes to it.
+        let rail_all = self.rail_items();
+        // The rows keep clear of the rail (a full-width lane would run under it).
+        let row_pad = match self.width {
+            Some(w) if rail_all.len() >= RAIL_FROM => {
+                let pad = crate::style::el("chat.lane", cx).px("padding_x");
+                rail_row_pad(w, lane, pad, inset, rail_room + RAIL_RIGHT + RAIL_WIDTH + RAIL_GAP)
+            },
+            _ => inset,
+        };
+        if self.inset != row_pad {
+            // Narrower or wider rows: they break elsewhere.
+            self.scroller.update(cx, |s, cx| s.remeasure(cx));
+            self.inset = row_pad;
+        }
+        let rail: Vec<(usize, String)> = rail_all.iter().map(|(r, words, _)| (*r, words.chars().take(80).collect())).collect();
+        let rail_rows: Vec<usize> = rail.iter().map(|(r, _)| *r).collect();
+        // The message whose turn is at the top of the transcript.
+        let top = self.scroller.read(cx).visible_top().item_ix;
+        let rail_now = rail_rows.iter().rposition(|r| *r <= top).or((!rail_rows.is_empty()).then_some(0));
         let list = (!empty).then(|| {
             let me = me.clone();
             MessageScroller::new("chat-timeline", self.scroller.clone(), move |ix, _, cx| {
@@ -4733,22 +7956,117 @@ impl Render for ChatView {
             })
             // The rows' templates space them (`chat.row`, `chat.work`); the
             // scroller's own gap and inset would add to it.
-            .with_row_style(StyleRefinement::default().pl_0().pr(inset).pb_0())
+            .with_row_style(StyleRefinement::default().pl_0().pr(row_pad).pb_0())
+            // The foot lies over the bottom: the last row ends above it.
+            .with_list_style(StyleRefinement::default().pb(self.foot_h + px(8.)))
             // Centered on the conversation, not on the window.
-            .with_jump_button_style(StyleRefinement::default().mr(inset))
+            .with_jump_button_style(StyleRefinement::default().mr(inset).mb(self.foot_h))
             .size_full()
         });
-        let list = list.map(|l| chat_settings::with_rem(scale.text, l));
+        // Right-click on selected text: copy it, quote it in the message box,
+        // or ask about it in a side chat.
+        let can_side = self.offers("side");
+        let selection_bar = self.selection_bar(can_side, &me, window, cx);
+        let peek = self.render_peek(&me, cx);
+        let list = list.map(|l| {
+            let me = me.clone();
+            let reading = self.reading_focus.clone();
+            let at = self.transcript_at.clone();
+            div()
+                .id("chat-transcript")
+                .size_full()
+                .track_focus(&reading)
+                .child(chat_settings::with_rem(scale.text, l))
+                .child(canvas(move |bounds, _, _| at.set(bounds), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+                .children(selection_bar)
+                .children(peek)
+                // A press or a scroll puts the link card away (a click opens its link).
+                .on_mouse_down(MouseButton::Left, on_event(&me, |this: &mut Self, _: &MouseDownEvent, _, cx| this.close_peek(cx)))
+                .on_scroll_wheel(on_event(&me, |this: &mut Self, _: &ScrollWheelEvent, _, cx| this.close_peek(cx)))
+                .context_menu(move |menu, window, cx| {
+                    use crate::link_text::Target;
+                    let text = gpui_kit::base::TextSelection::selected_text(window, cx);
+                    // A link under the mouse gets Orca's rows: open it each
+                    // way, reveal it, copy it.
+                    let link = crate::link_text::right_clicked(window, cx);
+                    if text.trim().is_empty() && link.is_none() {
+                        return menu;
+                    }
+                    let folder = matches!(&link, Some(Target::Path { path, .. }) if path.is_dir());
+                    let scope = template::Scope::new("chat-selection")
+                        .var("can_side", can_side)
+                        .var("selected", !text.trim().is_empty())
+                        .var("url", matches!(link, Some(Target::Url(_))))
+                        .var("path", matches!(link, Some(Target::Path { .. })))
+                        .var("folder", folder)
+                        .var("reveal", crate::platform::REVEAL);
+                    let me = me.clone();
+                    let items: template::MenuItems = Rc::new(move |name, _| {
+                        let (me, text) = (me.clone(), text.clone());
+                        match (name, link.clone()) {
+                            ("open_tern", Some(Target::Url(url))) => {
+                                return Some(Rc::new(move |_, window: &mut Window, cx: &mut App| {
+                                    crate::browser::open(&url, false, window, cx)
+                                }));
+                            },
+                            ("open_system", Some(Target::Url(url))) => {
+                                return Some(Rc::new(move |_, window: &mut Window, cx: &mut App| {
+                                    crate::browser::open(&url, true, window, cx)
+                                }));
+                            },
+                            ("copy_link", Some(Target::Url(url))) => {
+                                return Some(Rc::new(move |_, _, cx: &mut App| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(url.clone()))
+                                }));
+                            },
+                            ("open_file", Some(Target::Path { path, line, col })) => {
+                                return Some(Rc::new(move |_, window: &mut Window, cx: &mut App| {
+                                    window.dispatch_action(Box::new(crate::link_text::OpenPath { path: path.clone(), line, col }), cx)
+                                }));
+                            },
+                            ("open_default", Some(Target::Path { path, .. })) => {
+                                return Some(Rc::new(move |_, _, cx: &mut App| cx.open_with_system(&path)));
+                            },
+                            ("reveal", Some(Target::Path { path, .. })) => {
+                                return Some(Rc::new(move |_, _, cx: &mut App| cx.reveal_path(&path)));
+                            },
+                            ("copy_path", Some(Target::Path { path, .. })) => {
+                                let path = path.to_string_lossy().into_owned();
+                                return Some(Rc::new(move |_, _, cx: &mut App| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
+                                }));
+                            },
+                            _ => {},
+                        }
+                        match name {
+                            "copy" => {
+                                Some(Rc::new(move |_, _, cx: &mut App| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))))
+                            },
+                            "quote" => Some(Rc::new(move |_, window: &mut Window, cx: &mut App| {
+                                let _ = me.update(cx, |this, cx| this.quote(&text, window, cx));
+                            })),
+                            "side" => Some(Rc::new(move |_, window: &mut Window, cx: &mut App| {
+                                let _ = me.update(cx, |this, cx| this.ask_aside(&text, window, cx));
+                            })),
+                            _ => None,
+                        }
+                    });
+                    template::menu("menu.chat.selection", scope, menu, items, window, cx)
+                })
+        });
         // The popups over the box stay at the window's size.
         let rem = cx.theme().font_size;
-        let typed = !self.input.read(cx).value().trim().is_empty() || !self.attachments.is_empty();
+        let typed = !self.input.read(cx).value().trim().is_empty()
+            || !self.attachments.is_empty()
+            || !self.diff_comments.is_empty()
+            || !self.chats.is_empty();
         let images: Rc<Vec<Shown>> =
             Rc::new(self.attachments.iter().map(|a| Shown { image: a.image.clone(), name: a.name.clone().into() }).collect());
         let attachments = self
             .attachments
             .iter()
             .enumerate()
-            .map(|(at, a)| template::Scope::default().var("name", a.name.as_str()).slot("thumb", thumb(&images, at, &me)))
+            .map(|(at, a)| template::Scope::default().var("name", a.name.as_str()).slot("thumb", thumb(&images, at, &me, true)))
             .collect();
         // Drawn over the empty box in its placeholder's place: it is cut to
         // the box's width, with the key that takes it after it.
@@ -4784,6 +8102,7 @@ impl Render for ChatView {
             chat_settings::with_rem(scale.text, drawn)
         });
         let docked = tasks::docked(&self.t.entries);
+        let stash = crate::chat_stash::entries();
         let mentions = self.mention_matches(cx);
         let (mention_rows, mention_first) = match &mentions {
             Some(m) => {
@@ -4794,9 +8113,14 @@ impl Render for ChatView {
                     .enumerate()
                     .skip(first)
                     .take(SLASH_ROWS)
-                    .map(|(i, path)| {
-                        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
-                        template::Scope::default().var("name", name).var("dir", dir).var("on", i == pick)
+                    .map(|(i, m)| match m {
+                        Mention::File(path) => {
+                            let (dir, name) = path.rsplit_once('/').unwrap_or(("", path.as_str()));
+                            template::Scope::default().var("name", name).var("dir", dir).var("on", i == pick).var("chat", false)
+                        },
+                        Mention::Chat(_, title) => {
+                            template::Scope::default().var("name", title.as_str()).var("dir", "Chat").var("on", i == pick).var("chat", true)
+                        },
                     })
                     .collect();
                 (rows, first)
@@ -4804,6 +8128,7 @@ impl Render for ChatView {
             None => (Vec::new(), 0),
         };
         let slash = self.slash_matches(cx);
+        let skilling = self.skill_query(cx).is_some();
         // The window of matches around the picked one.
         let (commands, first) = match &slash {
             Some(m) => {
@@ -4824,14 +8149,19 @@ impl Render for ChatView {
         };
         let agent = AgentId::new(self.driver.agent());
         let caps = self.driver.caps();
-        let mut scope = template::Scope::new("chat");
+        // Its own motion: another chat in the window eases its own box.
+        let mut scope = template::Scope::new(format!("chat-{}", me.entity_id()));
         let context = self.context_shown();
         if let Some(shown) = &context {
             scope = shown.scope(scope);
         }
         let scope = scope
             .var("empty", empty)
+            .var("lifted", self.lifted && !empty)
             .var("inset", f64::from(f32::from(inset)))
+            // The rail sits beside the details card, never under it, and
+            // left of the transcript's scrollbar.
+            .var("rail_right", f64::from(f32::from(rail_room + RAIL_RIGHT)))
             .var("busy", self.t.busy)
             .var("typed", typed)
             .var("agent", crate::agents::agent_name(&agent))
@@ -4847,21 +8177,26 @@ impl Render for ChatView {
             .var("stops", self.t.busy && !typed && caps.interrupt)
             .var(
                 "send_tip",
-                match (self.t.busy, caps.steer) {
-                    (true, true) => format!("Queue (Enter) · send now ({})", crate::platform::shortcut("⌘↩")),
-                    (true, false) => "Queue (Enter)".to_owned(),
-                    (false, _) => "Send (Enter)".to_owned(),
+                match (self.t.busy, caps.steer, self.driver.steers_on_enter()) {
+                    (true, true, true) => "Send now, while it works (Enter)".to_owned(),
+                    (true, true, false) => format!("Queue (Enter) · send now ({})", crate::platform::shortcut("⌘↩")),
+                    (true, false, _) => "Queue (Enter)".to_owned(),
+                    (false, ..) => "Send (Enter)".to_owned(),
                 },
             )
             .slot_opt("usage", self.usage.clone())
             .var("mono", crate::platform::terminal_font(cx))
-            .var("model", self.model_label(cx))
-            .var("effort", self.effort(cx).as_deref().map(model_picker::effort_label).unwrap_or_default())
+            .var("model", self.switch_label(cx).unwrap_or_else(|| self.model_label(cx)))
+            // Another agent picked: its own level, not this one's.
+            .var(
+                "effort",
+                self.effort(cx).filter(|_| self.switch_to.is_none()).as_deref().map(model_picker::effort_label).unwrap_or_default(),
+            )
             .var("fast", self.fast)
             .var("ultracode", self.ultracode)
             .var("picker", self.picker.is_some())
             .slot_opt("model_picker", self.picker.as_ref().map(|(p, _)| chat_settings::with_rem(rem, p.clone())))
-            .slot("agent_icon", crate::agents::agent_icon(&agent, cx.theme()))
+            .slot("agent_icon", crate::agents::agent_icon(self.switch_to.as_ref().map_or(&agent, |(a, _)| a), cx.theme()))
             .var("movable", self.movable)
             .var("place", empty && self.movable && self.can_worktree)
             .var("in_worktree", self.in_worktree)
@@ -4874,6 +8209,8 @@ impl Render for ChatView {
             .var("mention_matched", mentions.as_ref().is_some_and(|m| !m.is_empty()))
             .list("mentions", mention_rows)
             .var("slash", slash.is_some() && mentions.is_none())
+            .var("skills", skilling)
+            .var("sigil", if skilling { "$" } else { "/" })
             .var("slash_loading", self.t.commands.is_empty())
             .var("matched", slash.as_ref().is_some_and(|m| !m.is_empty()))
             .list("commands", commands)
@@ -4904,12 +8241,96 @@ impl Render for ChatView {
             .var("queue_paused", !self.queue.is_empty() && !self.t.busy)
             .var("queue_title", format!("Paused · {} waiting", self.queue.len()))
             .slot_opt("list", list)
+            .var("rail", rail.len() >= RAIL_FROM)
+            .list(
+                "rail",
+                rail.iter()
+                    .enumerate()
+                    .map(|(k, (_, label))| template::Scope::default().var("label", label.as_str()).var("current", Some(k) == rail_now))
+                    .collect(),
+            )
             .var("untrusted", !may_start_asked(self.driver.agent(), self.trusted) && self.chat_id.is_none())
             .var("folder", crate::dirs::tilde(&self.root))
+            .var("link_root", self.root.to_string_lossy().into_owned())
             .slot("input", input)
             .var("suggested", suggestion.is_some())
+            .var("too_long", self.too_long.clone().unwrap_or_default())
+            .var("stashed", !stash.is_empty())
+            .var("stash_count", stash.len().to_string())
+            .var("stash_pulse", self.stash_pulse.to_string())
+            .var("stash_pulsed", self.stash_pulse > 0)
+            .var("stash_open", self.stash_open && self.prompt().is_none())
+            .var("stash_key", if cfg!(target_os = "macos") { "⌘S" } else { "Ctrl+S" })
+            .list(
+                "stash",
+                stash
+                    .iter()
+                    .enumerate()
+                    .map(|(k, e)| {
+                        let images = match e.images.len() {
+                            0 => String::new(),
+                            1 => "1 image".to_owned(),
+                            n => format!("{n} images"),
+                        };
+                        template::Scope::default()
+                            .var("snippet", crate::chat_stash::snippet(e))
+                            .var("images", images)
+                            .var("age", crate::chat_stash::age(e))
+                            .var("on", k == self.stash_at)
+                    })
+                    .collect(),
+            )
             .slot_opt("suggestion", suggestion);
         let scope = self.prompt_scope(scope, cx);
+        let scope = self.rail_panel_scope(scope, &rail_all, rail_now, window, cx);
+        let comments: Vec<template::Scope> = self
+            .diff_comments
+            .iter()
+            .map(|c| {
+                let path = self.diffs.get(&c.diff).and_then(|d| d.state.read(cx).files().first().map(|f| f.path().to_string()));
+                let file = path.as_deref().map_or("", |p| p.rsplit('/').next().unwrap_or(p)).to_owned();
+                template::Scope::default().var("file", file).var("label", c.label.as_str()).var("text", c.text.as_str())
+            })
+            .collect();
+        let scope = self
+            .goal_scope(self.limit_scope(self.voice_scope(scope, cx), cx))
+            .var("has_comments", !comments.is_empty())
+            .list("review_comments", comments)
+            .var("has_cites", !self.citations.is_empty())
+            .list(
+                "cites",
+                self.citations
+                    .iter()
+                    .map(|c| {
+                        template::Scope::default()
+                            .var("label", tern_chat::citations::label(c))
+                            .var("comment_tip", if c.comment.is_some() { "Edit citation comment" } else { "Add comment to citation" })
+                    })
+                    .collect(),
+            )
+            .var("cite_editing", self.cite_edit.is_some())
+            .var(
+                "cite_editing_quote",
+                self.cite_edit
+                    .as_ref()
+                    .and_then(|(at, _, _)| self.citations.get(*at))
+                    .map(|c| format!("“{}”", tern_chat::citations::label(&tern_chat::citations::with_comment(c, ""))))
+                    .unwrap_or_default(),
+            )
+            .slot_opt("cite_editor", self.cite_edit.as_ref().map(|(_, e, _)| Textarea::new(e).w_full()))
+            .var("has_chats", !self.chats.is_empty())
+            .list("attached_chats", self.chats.iter().map(|(_, t)| template::Scope::default().var("title", t.as_str())).collect())
+            .var("side_chat", self.side_of.is_some() && self.viewing.is_none())
+            .var("side_ready", self.t.entries[self.t.history.min(self.t.entries.len())..].iter().any(|e| matches!(e, Entry::User { .. })))
+            .var("stuck", self.stuck && self.t.busy);
+        let scope = match &self.switch_to {
+            Some((to, _)) if self.viewing.is_none() => scope
+                .var("switch_pending", true)
+                .var("switch_agent", crate::agents::agent_short_name(to))
+                .var("switch_from", crate::agents::agent_short_name(&self.agent()))
+                .slot("switch_icon", crate::agents::agent_icon_sized(to, 14., cx.theme())),
+            _ => scope.var("switch_pending", false),
+        };
         let scope = self.tray_scope(scope);
         let scope = self.agent_scope(scope);
         let chat = template::render(
@@ -4924,22 +8345,104 @@ impl Render for ChatView {
                         this.width = Some(b.size.width);
                     }))
                     .on_action(on_event(&me, |this, _: &FindInChat, window, cx| this.open_find(window, cx)))
+                    .on_action(on_event(&me, |this, _: &Dictate, _, cx| this.toggle_dictation(cx)))
+                    // Orca's typing redirect: a letter typed with the chat
+                    // itself focused (after a click in the transcript) goes
+                    // into the message box.
+                    .on_key_down(on_event(&me, |this, e: &KeyDownEvent, window, cx| {
+                        let k = &e.keystroke;
+                        let plain = !(k.modifiers.platform || k.modifiers.control || k.modifiers.function);
+                        let Some(ch) = k.key_char.as_deref().filter(|c| plain && !c.is_empty() && c.chars().all(|c| !c.is_control()))
+                        else {
+                            return;
+                        };
+                        // Only when the transcript itself has the keys: any box
+                        // in the chat (a reply, find, a queued message or a diff
+                        // comment being edited, a card) keeps its own.
+                        if !this.reading_focus.is_focused(window) || this.prompt().is_some() || this.viewing.is_some() {
+                            return;
+                        }
+                        let ch = ch.to_owned();
+                        this.input.update(cx, |i, cx| {
+                            i.focus(window, cx);
+                            i.insert(ch, window, cx);
+                        });
+                        cx.stop_propagation();
+                    }))
+                    .on_action(on_event(&me, |this, _: &PickModel, window, cx| {
+                        if this.driver.caps().models {
+                            this.toggle_picker(window, cx);
+                        }
+                    }))
+                    .on_action(on_event(&me, |this, _: &NextEffort, _, cx| {
+                        let levels = this.model(cx).map(|m| m.efforts).unwrap_or_default();
+                        if !levels.is_empty() {
+                            let at = this.effort(cx).and_then(|e| levels.iter().position(|l| *l == e));
+                            let next = levels[at.map_or(0, |i| (i + 1) % levels.len())].clone();
+                            this.set_effort(Some(next), cx);
+                        }
+                    }))
+                    .on_action(on_event(&me, |this, _: &NextMode, _, cx| {
+                        let modes = this.modes();
+                        if this.driver.caps().permission_modes && !modes.is_empty() {
+                            let at = modes.iter().position(|m| *m == this.mode);
+                            this.set_mode(modes[at.map_or(0, |i| (i + 1) % modes.len())], cx);
+                        }
+                    }))
+                    // In a message box short enough to need no paging, the
+                    // keys page the transcript.
+                    .capture_action(on_event(&me, |this, _: &MovePageUp, _, cx| {
+                        if this.input.read(cx).value().lines().count() <= 12 {
+                            this.scroller.update(cx, |s, cx| s.scroll_pages(-1., cx));
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(on_event(&me, |this, _: &MovePageDown, _, cx| {
+                        if this.input.read(cx).value().lines().count() <= 12 {
+                            this.scroller.update(cx, |s, cx| s.scroll_pages(1., cx));
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .on_action(on_event(&me, |this, _: &PageUp, _, cx| this.scroller.update(cx, |s, cx| s.scroll_pages(-1., cx))))
+                    .on_action(on_event(&me, |this, _: &PageDown, _, cx| this.scroller.update(cx, |s, cx| s.scroll_pages(1., cx))))
+                    .on_action(on_event(&me, |this, _: &ToStart, _, cx| this.scroller.update(cx, |s, cx| s.scroll_to_start(cx))))
+                    .on_action(on_event(&me, |this, _: &ToEnd, _, cx| this.scroller.update(cx, |s, cx| s.scroll_to_end(cx))))
+                    .on_action(on_event(&me, |this, _: &StashPrompt, window, cx| this.stash_key(window, cx)))
+                    // ⌘⌫ deletes the marked stashed prompt (T3 Code's).
+                    .capture_action(on_event(&me, |this, _: &DeleteToBeginningOfLine, _, cx| {
+                        if let Some(id) = this.stash_marked() {
+                            this.drop_stashed(&id, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .on_action(on_event(&me, |this, _: &EditQueued, window, cx| match this.queue.len() {
+                        0 => cx.propagate(),
+                        n => this.edit_queued(n - 1, window, cx),
+                    }))
                     .on_drop(on_event(&me, |this, paths: &ExternalPaths, window, cx| {
                         this.attach_paths(paths.paths(), window, cx);
                     }))
                     // Images on the clipboard are attached; text goes on to the box.
                     .capture_action(on_event(&me, |this, _: &Paste, window, cx| {
-                        if this.paste_images(window, cx) {
+                        if this.paste_images(window, cx) || this.paste_long(window, cx) {
                             cx.stop_propagation();
                         }
                     }))
                     .capture_action(on_event(&me, |this, _: &MoveUp, window, cx| {
-                        if this.mention_step(-1, cx) || this.slash_step(-1, cx) || this.recall_step(true, window, cx) {
+                        if this.stash_step(-1, cx)
+                            || this.mention_step(-1, cx)
+                            || this.slash_step(-1, cx)
+                            || this.recall_step(true, window, cx)
+                        {
                             cx.stop_propagation();
                         }
                     }))
                     .capture_action(on_event(&me, |this, _: &MoveDown, window, cx| {
-                        if this.mention_step(1, cx) || this.slash_step(1, cx) || this.recall_step(false, window, cx) {
+                        if this.stash_step(1, cx)
+                            || this.mention_step(1, cx)
+                            || this.slash_step(1, cx)
+                            || this.recall_step(false, window, cx)
+                        {
                             cx.stop_propagation();
                         }
                     }))
@@ -4947,7 +8450,13 @@ impl Render for ChatView {
                         if this.mention_complete(None, window, cx)
                             || this.slash_complete(false, window, cx)
                             || this.take_suggestion_by_key(window, cx)
+                            || this.markdown_key(Some(false), window, cx)
                         {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .capture_action(on_event(&me, |this, _: &OutdentInline, window, cx| {
+                        if this.markdown_key(Some(true), window, cx) {
                             cx.stop_propagation();
                         }
                     }))
@@ -4957,13 +8466,28 @@ impl Render for ChatView {
                         }
                     }))
                     .capture_action(on_event(&me, |this, e: &Enter, window, cx| {
+                        if let Some(id) = this.stash_marked().filter(|_| !e.shift) {
+                            this.unstash(&id, window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
                         if !e.shift && (this.mention_complete(None, window, cx) || this.slash_complete(true, window, cx)) {
+                            cx.stop_propagation();
+                        } else if !e.shift && !e.secondary && this.markdown_key(None, window, cx) {
+                            // In a list, a quote or a code block, Enter goes on
+                            // with it (T3 Code's rich composer); ⌘↩ still sends.
                             cx.stop_propagation();
                         }
                     }))
                     .capture_action(on_event(&me, |this, _: &Escape, window, cx| {
                         // Esc while a queued message is edited cancels the edit.
-                        if this.tray.take().is_some() {
+                        if this.discard_dictation(cx) {
+                            cx.stop_propagation();
+                        } else if this.stash_open {
+                            this.stash_open = false;
+                            cx.stop_propagation();
+                            cx.notify();
+                        } else if this.tray.take().is_some() {
                             cx.stop_propagation();
                             cx.notify();
                         } else if this.queue.iter().any(|q| q.editor.is_some()) {
@@ -4992,9 +8516,9 @@ impl Render for ChatView {
                     }))
                     .into_any_element(),
                 ("foot", Framed::Box(d)) => d
-                    .relative()
                     .child(tell_spot(&me, (None, self.foot), |this, b| {
                         this.foot = Some(b.top());
+                        this.foot_h = b.size.height;
                     }))
                     .into_any_element(),
                 ("find", Framed::Box(d)) => d
@@ -5090,6 +8614,63 @@ impl Render for ChatView {
                 ("mcp_callback_send", Framed::Button(b)) => {
                     b.on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| this.mcp_callback_send(cx))).into_any_element()
                 },
+                ("rail_box", Framed::Box(d)) => d
+                    .id("chat-rail")
+                    .on_hover(on_event(&me, |this: &mut Self, on: &bool, _, cx| {
+                        if this.rail_hover != *on {
+                            this.rail_hover = *on;
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element(),
+                // ↑/↓ mark, Enter goes, Esc clears the filter, then closes.
+                ("rail_panel", Framed::Box(d)) => d
+                    .capture_action(on_event(&me, |this: &mut Self, _: &MoveUp, _, cx| {
+                        this.rail_pick = Some(this.rail_pick.unwrap_or(0).saturating_sub(1));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .capture_action(on_event(&me, |this: &mut Self, _: &MoveDown, _, cx| {
+                        this.rail_pick = Some(this.rail_pick.map_or(0, |p| p + 1));
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .capture_action(on_event(&me, |this: &mut Self, _: &Escape, window, cx| {
+                        cx.stop_propagation();
+                        match &this.rail_filter {
+                            Some((input, _)) if !input.read(cx).value().is_empty() => {
+                                input.update(cx, |i, cx| i.set_value("", window, cx));
+                                this.rail_pick = None;
+                            },
+                            _ => this.rail_close(window, cx),
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                ("rail_list", Framed::Box(d)) => d.id("chat-rail-list").overflow_y_scroll().max_h(px(360.)).into_any_element(),
+                ("rail_row", Framed::Box(d)) => {
+                    let at = item.unwrap_or(0);
+                    d.id(SharedString::from(format!("chat-rail-row-{at}")))
+                        .cursor_pointer()
+                        .on_hover(on_event(&me, move |this: &mut Self, on: &bool, _, cx| {
+                            if *on && this.rail_pick != Some(at) {
+                                this.rail_pick = Some(at);
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, window, cx| this.rail_choose(Some(at), window, cx)))
+                        .into_any_element()
+                },
+                ("rail_tick", Framed::Button(b)) => {
+                    let row = item.and_then(|k| rail_rows.get(k).copied()).unwrap_or(0);
+                    b.on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, window, cx| {
+                        this.scroller.update(cx, |s, cx| s.scroll_to_item(row, cx));
+                        // The panel would lie over the message it went to; it
+                        // opens again once the pointer comes back to the rail.
+                        this.rail_close(window, cx);
+                    }))
+                    .into_any_element()
+                },
                 ("queue_clear", Framed::Button(b)) => b
                     .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| {
                         this.queue.clear();
@@ -5099,6 +8680,191 @@ impl Render for ChatView {
                 ("queue_resume", Framed::Button(b)) => {
                     b.on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| this.send_queued(0, cx))).into_any_element()
                 },
+                // T3 Code's plan card: Copy, and Save to the workspace.
+                (name @ ("plan_copy" | "plan_save"), Framed::Button(b)) => {
+                    let save = name == "plan_save";
+                    b.on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, window, cx| {
+                        let Some(plan) = this.prompt().and_then(|ix| match this.t.entries.get(ix) {
+                            Some(Entry::Ask(a)) => a.input.get("plan").and_then(Value::as_str).map(str::to_owned),
+                            _ => None,
+                        }) else {
+                            return;
+                        };
+                        if !save {
+                            return cx.write_to_clipboard(ClipboardItem::new_string(plan));
+                        }
+                        let name = format!("plan-{}.md", chrono::Local::now().format("%Y%m%d-%H%M%S"));
+                        let path = this.root.join(&name);
+                        match std::fs::write(&path, plan) {
+                            Ok(()) => {
+                                window.push_notification(format!("Saved {name}"), cx);
+                                cx.emit(ChatEvent::OpenFile(path));
+                            },
+                            Err(e) => window.push_notification(format!("Couldn't save the plan: {e}"), cx),
+                        }
+                    }))
+                    .into_any_element()
+                },
+                ("switch_cancel", Framed::Button(b)) => b
+                    .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.switch_to = None;
+                        this.sync_picker(cx);
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                ("force_stop", Framed::Button(b)) => {
+                    b.on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| this.force_stop(cx))).into_any_element()
+                },
+                ("dictate", Framed::Button(b)) => {
+                    b.on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| this.toggle_dictation(cx))).into_any_element()
+                },
+                ("voice_dismiss", Framed::Button(b)) => b
+                    .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.discard_dictation(cx);
+                    }))
+                    .into_any_element(),
+                ("limit_continue", Framed::Button(b)) => {
+                    b.on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| this.limit_continue(cx))).into_any_element()
+                },
+                ("limit_auto", Framed::Button(b)) => b
+                    .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.limit_auto = !this.limit_auto;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                // Orca's More menu: hand off to another agent, copy the error.
+                ("limit_more", Framed::Button(b)) => {
+                    let (me, text) = (me.clone(), self.limit().map(|l| l.text.clone()).unwrap_or_default());
+                    let can_hand_off = self.viewing.is_none() && !self.t.busy;
+                    b.dropdown_menu(move |m, window, cx| {
+                        let (me, text) = (me.clone(), text.clone());
+                        let items: template::MenuItems = Rc::new(move |name, _| match name {
+                            "hand_off" => {
+                                let me = me.clone();
+                                Some(Rc::new(move |_, window: &mut Window, cx: &mut App| {
+                                    let _ = me.update(cx, |this, cx| {
+                                        if this.picker.is_none() {
+                                            this.toggle_picker(window, cx);
+                                        }
+                                    });
+                                }))
+                            },
+                            "copy" => {
+                                let text = text.clone();
+                                Some(Rc::new(move |_, _, cx: &mut App| cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))))
+                            },
+                            _ => None,
+                        });
+                        let scope = template::Scope::new("chat-limit").var("can_hand_off", can_hand_off);
+                        template::menu("menu.chat.limit", scope, m, items, window, cx)
+                    })
+                    .anchor(Anchor::BottomRight)
+                    .into_any_element()
+                },
+                // Orca's account switcher: the chat goes on as another Claude account.
+                ("limit_account", Framed::Button(b)) => {
+                    let me = me.clone();
+                    let (accounts, current) = (self.limit_accounts(cx), self.account.clone());
+                    b.dropdown_menu(move |m, window, cx| {
+                        let list = accounts
+                            .iter()
+                            .map(|(id, name)| template::Scope::default().var("name", name.as_str()).var("on", *id == current))
+                            .collect();
+                        let (me, ids) = (me.clone(), accounts.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>());
+                        let items: template::MenuItems = Rc::new(move |name, entry| {
+                            let id = ids.get(entry?).filter(|_| name == "account")?.clone();
+                            let me = me.clone();
+                            Some(Rc::new(move |_, _, cx: &mut App| {
+                                let _ = me.update(cx, |this, cx| this.switch_account(id.clone(), cx));
+                            }))
+                        });
+                        let scope = template::Scope::new("chat-accounts").list("accounts", list);
+                        template::menu("menu.chat.accounts", scope, m, items, window, cx)
+                    })
+                    .anchor(Anchor::BottomRight)
+                    .into_any_element()
+                },
+                ("cite_remove", Framed::Button(b)) => {
+                    let at = item.unwrap_or(0);
+                    b.on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        if at < this.citations.len() {
+                            this.citations.remove(at);
+                        }
+                        this.cite_edit = None;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+                },
+                ("cite_comment", Framed::Button(b)) => {
+                    let at = item.unwrap_or(0);
+                    b.on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, window, cx| this.edit_citation(at, window, cx)))
+                        .into_any_element()
+                },
+                ("cite_cancel", Framed::Button(b)) => b
+                    .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, window, cx| this.end_citation_edit(false, window, cx)))
+                    .into_any_element(),
+                ("cite_save", Framed::Button(b)) => b
+                    .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, window, cx| this.end_citation_edit(true, window, cx)))
+                    .into_any_element(),
+                ("chat_remove", Framed::Button(b)) => {
+                    let at = item.unwrap_or(0);
+                    b.on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        if at < this.chats.len() {
+                            this.chats.remove(at);
+                        }
+                        cx.notify();
+                    }))
+                    .into_any_element()
+                },
+                ("side_add", Framed::Button(b)) => b
+                    .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| {
+                        let Some(parent) = this.side_of.clone() else { return };
+                        let ready =
+                            this.t.entries[this.t.history.min(this.t.entries.len())..].iter().any(|e| matches!(e, Entry::User { .. }));
+                        if ready {
+                            cx.emit(ChatEvent::AddToChat {
+                                parent,
+                                id: this.session.clone(),
+                                title: format!("Side chat: {}", this.title()),
+                            });
+                        }
+                    }))
+                    .into_any_element(),
+                ("comment_remove", Framed::Button(b)) => {
+                    let at = item.unwrap_or(0);
+                    b.on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        if at < this.diff_comments.len() {
+                            this.diff_comments.remove(at);
+                        }
+                        this.refresh(cx);
+                    }))
+                    .into_any_element()
+                },
+                ("goal_clear", Framed::Button(b)) => b
+                    .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.control(tern_chat::Control::GoalClear, cx);
+                    }))
+                    .into_any_element(),
+                (name @ ("goal_pause" | "goal_resume"), Framed::Button(b)) => {
+                    let status = if name == "goal_pause" { "paused" } else { "active" };
+                    b.on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.control(tern_chat::Control::GoalStatus { status: status.to_owned() }, cx);
+                    }))
+                    .into_any_element()
+                },
+                ("goal_expand", Framed::Button(b)) => b
+                    .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.goal_open = !this.goal_open;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                ("limit_close", Framed::Button(b)) => b
+                    .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.limit_closed = this.t.limit.clone();
+                        this.limit_auto = false;
+                        this.refresh(cx);
+                    }))
+                    .into_any_element(),
                 ("attach", Framed::Button(b)) => {
                     b.on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, window, cx| this.pick_images(window, cx))).into_any_element()
                 },
@@ -5133,18 +8899,7 @@ impl Render for ChatView {
                         }))
                         .into_any_element()
                 },
-                ("fade", Framed::Box(d)) => {
-                    // T3 Code's easing, in bands: a gradient has two stops.
-                    const EASE: [(f32, f32); 7] = [(0., 1.), (2., 0.9), (6., 0.7), (10., 0.42), (15., 0.18), (20., 0.04), (24., 0.)];
-                    let el = crate::style::el("chat.fade", cx);
-                    let (color, scale) = (el.color("color"), f32::from(el.px("height")) / 24.);
-                    let bands = EASE.windows(2).map(|w| {
-                        let ((from, a), (to, b)) = (w[0], w[1]);
-                        let fill = linear_gradient(180., linear_color_stop(color.opacity(a), 0.), linear_color_stop(color.opacity(b), 1.));
-                        div().absolute().left_0().right_0().top(px(from * scale)).h(px((to - from) * scale)).bg(fill)
-                    });
-                    d.children(bands).into_any_element()
-                },
+                ("fade", Framed::Box(d)) => d.child(fade_bands("chat.fade", cx).top_0()).into_any_element(),
                 ("place_where", Framed::Button(b)) => Self::place_menu(b, &self.root, self.new_worktree, &me),
                 ("place_base", Framed::Button(b)) => Self::base_menu(b, &self.root, self.base.clone(), &me),
                 ("model", Framed::Box(d)) => d
@@ -5160,6 +8915,54 @@ impl Render for ChatView {
                     .into_any_element(),
                 ("send", Framed::Button(b)) => {
                     b.on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, window, cx| this.send(false, window, cx))).into_any_element()
+                },
+                ("stash_toggle", Framed::Box(d)) => d
+                    .id("chat-stash-toggle")
+                    .cursor_pointer()
+                    // The message box keeps the keys (T3 Code's tab takes no
+                    // focus): Up/Down/Enter move and pick in the list.
+                    .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, window, cx| {
+                        this.stash_open = !this.stash_open;
+                        this.stash_at = 0;
+                        this.input.update(cx, |i, cx| i.focus(window, cx));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                ("stash_menu", Framed::Box(d)) => d
+                    .on_mouse_down_out(on_event(&me, |this: &mut Self, _: &MouseDownEvent, _, cx| {
+                        this.stash_open = false;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                ("stash_close", Framed::Box(d)) => d
+                    .id("chat-stash-close")
+                    .cursor_pointer()
+                    .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.stash_open = false;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+                ("stash_row", Framed::Box(d)) => {
+                    let Some(id) = item.and_then(|k| stash.get(k)).map(|e| e.id.clone()) else { return d.into_any_element() };
+                    let k = item.unwrap_or_default();
+                    d.id(SharedString::from(format!("chat-stash-{id}")))
+                        .cursor_pointer()
+                        .on_hover(on_event(&me, move |this: &mut Self, on: &bool, _, cx| {
+                            if *on && this.stash_at != k {
+                                this.stash_at = k;
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, window, cx| this.unstash(&id, window, cx)))
+                        .into_any_element()
+                },
+                ("stash_delete", Framed::Button(b)) => {
+                    let Some(id) = item.and_then(|k| stash.get(k)).map(|e| e.id.clone()) else { return b.into_any_element() };
+                    b.on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.drop_stashed(&id, cx);
+                    }))
+                    .into_any_element()
                 },
                 ("trust", Framed::Button(b)) => {
                     b.on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| this.trust_folder(cx))).into_any_element()
@@ -5260,6 +9063,22 @@ impl Render for ChatView {
                         }
                     }))
                     .into_any_element(),
+                ("ask_strip", Framed::Box(d)) => d
+                    .id("chat-ask-strip")
+                    .cursor_pointer()
+                    .track_focus(&self.card_focus)
+                    .on_key_down(on_event(&me, |this, e: &KeyDownEvent, _, cx| {
+                        if e.keystroke.key == "enter" {
+                            this.ask_folded = false;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.ask_folded = false;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
                 ("q_strip", Framed::Box(d)) => d
                     .id("chat-q-strip")
                     .cursor_pointer()
@@ -5296,9 +9115,59 @@ fn may_start_asked(agent: &str, trusted: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Row, command_matches, find_in, may_start_asked, mention_at, mention_hits, row_changes};
+    use super::{
+        DiffComment, DiffLineRange, DiffSide, MAX_MESSAGE_CHARS, Row, command_matches, find_in, may_start_asked, mention_at, mention_hits,
+        quote_of, rail_row_pad, range_label, review_comment, row_changes, strip_hidden, thousands, too_long,
+    };
+    use gpui::px;
     use tern_chat::prompt::web_url;
     use tern_chat::timeline::{Holder, time_label};
+
+    #[test]
+    fn rows_keep_clear_of_the_rail() {
+        // A narrow lane in a wide chat leaves room already.
+        assert_eq!(rail_row_pad(px(1400.), px(784.), px(24.), px(0.), px(52.)), px(0.));
+        // A full-width lane: the rows' padding makes the room.
+        assert_eq!(rail_row_pad(px(1000.), px(100_000.), px(24.), px(0.), px(52.)), px(28.));
+        // Beside the details card: past the card too.
+        assert_eq!(rail_row_pad(px(1000.), px(100_000.), px(24.), px(300.), px(352.)), px(328.));
+        // A lane centered with a little margin: as much as moves the text far enough.
+        let pad = rail_row_pad(px(900.), px(800.), px(24.), px(0.), px(84.));
+        assert_eq!(pad + ((px(900.) - pad - px(800.)) / 2.).max(px(0.)) + px(24.), px(84.));
+    }
+
+    #[test]
+    fn a_message_over_the_limit_says_by_how_much() {
+        assert_eq!(too_long(&"a".repeat(MAX_MESSAGE_CHARS)), None);
+        assert_eq!(
+            too_long(&"a".repeat(MAX_MESSAGE_CHARS + 1)).as_deref(),
+            Some("Prompt is 1 character over the 120,000-character limit. Shorten or split it before sending.")
+        );
+        // UTF-16 units, as T3 Code counts: an emoji is two.
+        assert!(too_long(&"😀".repeat(MAX_MESSAGE_CHARS / 2 + 1)).is_some_and(|m| m.starts_with("Prompt is 2 characters")));
+        assert_eq!(thousands(1_234_567), "1,234,567");
+        assert_eq!(thousands(999), "999");
+    }
+
+    #[test]
+    fn a_diff_comment_names_its_lines_and_quotes_them() {
+        let range = |side, a, b| DiffLineRange::new("kept.txt", side, a, b);
+        assert_eq!(range_label(&range(DiffSide::Modified, 3, 3)), "L3");
+        assert_eq!(range_label(&range(DiffSide::Modified, 5, 3)), "L3 to L5");
+        assert_eq!(range_label(&range(DiffSide::Original, 2, 2)), "-L2");
+        let c = DiffComment {
+            id: 1,
+            diff: 0,
+            range: range(DiffSide::Modified, 1, 1),
+            label: "L1".into(),
+            excerpt: "ONE\n".into(),
+            text: "keep it".into(),
+        };
+        assert_eq!(
+            review_comment("src/\"a\".txt", &c),
+            "<review_comment filePath=\"src/&quot;a&quot;.txt\" rangeLabel=\"L1\">\nkeep it\n\n```\nONE\n```\n</review_comment>"
+        );
+    }
 
     #[test]
     fn a_growing_reply_is_remeasured_in_place_not_replaced() {
@@ -5404,6 +9273,27 @@ mod tests {
         // A quoted path is typed out, not looked up.
         assert_eq!(mention_at("@\"my fi", 7), None);
         assert_eq!(mention_at("é @x", 5), Some(("x".to_owned(), 3..5)));
+    }
+
+    #[test]
+    fn pastes_lose_hidden_characters_and_quotes_read_as_orca_writes_them() {
+        assert_eq!(strip_hidden("a\u{200B}b\u{202E}c\u{E0041}\u{E0042}d\te"), ("abcd\te".to_owned(), 4));
+        // A flag's tags draw it; a joiner in an emoji stays.
+        let wales = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}";
+        assert_eq!(strip_hidden(wales), (wales.to_owned(), 0));
+        assert_eq!(strip_hidden("\u{1F468}\u{200D}\u{1F469} Tiếng Việt").1, 0);
+        assert_eq!(quote_of("  one\n\ntwo  "), "> one\n>\n> two\n\n");
+        assert_eq!(quote_of("  "), "");
+    }
+
+    #[test]
+    fn chat_mentions_match_titles_and_leave_out_this_chat() {
+        let chats: Vec<(String, String)> = [("a", "Ping reply"), ("b", "Mermaid diagram"), ("me", "Ping me"), ("c", " ")]
+            .iter()
+            .map(|(i, t)| (i.to_string(), t.to_string()))
+            .collect();
+        assert_eq!(super::chat_hits("", &chats, "me").len(), 2);
+        assert_eq!(super::chat_hits("ping", &chats, "me"), vec![("a".to_owned(), "Ping reply".to_owned())]);
     }
 
     #[test]

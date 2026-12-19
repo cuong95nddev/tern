@@ -23,7 +23,7 @@ use crate::template::{Framed, on_event};
 
 const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 
-actions!(viewer, [Save, ToggleDiff, TogglePreview, OpenExternal, ToggleWordWrap, GoToImplementation, GoToSuper]);
+actions!(viewer, [Save, ToggleDiff, TogglePreview, OpenExternal, ToggleWordWrap, GoToImplementation, GoToSuper, AddSelectionToChat]);
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
@@ -1019,6 +1019,25 @@ impl Viewer {
         }
     }
 
+    /// The selected lines, as the file's path and lines over them in a
+    /// code fence, quoted in a chat's message box (Orca's editor "Add to
+    /// chat").
+    fn add_to_chat(&mut self, _: &AddSelectionToChat, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.path.clone() else { return };
+        let (text, range) = {
+            let e = self.editor.read(cx);
+            (e.value().to_string(), e.selected_range())
+        };
+        if range.is_empty() || range.end > text.len() {
+            return;
+        }
+        let rel = relative(&self.root, &path);
+        let rel = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+        let lang = fence_language(&path);
+        let quote = selection_reference(&rel, &lang, &text, range);
+        window.dispatch_action(Box::new(crate::chat_view::QuoteInChat(quote.into())), cx);
+    }
+
     fn save(&mut self, _: &Save, _: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.path.clone() else { return };
         let text = self.editor.read(cx).value().to_string();
@@ -1172,7 +1191,9 @@ impl Render for Viewer {
                     }),
             )
         } else {
-            scope.slot("editor", crate::style::el("editor", cx).apply(Editor::new(&self.editor).bordered(false).h_full()))
+            let editor = self.editor.clone();
+            let editor = Editor::new(&self.editor).bordered(false).h_full().context_menu(move |menu, _, cx| editor_menu(menu, &editor, cx));
+            scope.slot("editor", crate::style::el("editor", cx).apply(editor))
         };
         let focus = self.focus.clone();
         crate::template::render(
@@ -1183,6 +1204,7 @@ impl Render for Viewer {
                     .key_context("Viewer")
                     .track_focus(&focus)
                     .on_action(cx.listener(Self::save))
+                    .on_action(cx.listener(Self::add_to_chat))
                     .on_action(cx.listener(Self::toggle_diff))
                     .on_action(cx.listener(Self::toggle_preview))
                     .on_action(cx.listener(Self::open_external))
@@ -1220,8 +1242,64 @@ impl Render for Viewer {
     }
 }
 
+/// The editor's right-click menu: the built-in items, and Add to chat
+/// with the copy ones (Orca's).
+fn editor_menu(
+    menu: gpui_kit::component::native_menu::NativeMenu,
+    editor: &Entity<EditorState>,
+    cx: &App,
+) -> gpui_kit::component::native_menu::NativeMenu {
+    use gpui_kit::component::input::{Copy, Cut, Paste, SelectAll, ToggleCodeActions};
+    let caps = editor.read(cx).context_menu_capabilities();
+    let enabled = !caps.is_disabled();
+    let editable = enabled && !caps.is_readonly();
+    menu.menu_with_disabled("Go to Definition", !(enabled && caps.has_definition()), Box::new(GoToDefinition))
+        .menu_with_disabled("Show Code Actions", !(editable && caps.has_code_actions()), Box::new(ToggleCodeActions))
+        .separator()
+        .menu_with_disabled("Cut", !(editable && caps.is_copyable()), Box::new(Cut))
+        .menu_with_disabled("Copy", !caps.is_copyable(), Box::new(Copy))
+        .menu_with_disabled("Paste", !editable, Box::new(Paste))
+        .menu_with_disabled("Add to chat", !caps.is_copyable(), Box::new(AddSelectionToChat))
+        .separator()
+        .menu("Select All", Box::new(SelectAll))
+}
+
+/// A code fence's language for `path`: its extension.
+fn fence_language(path: &Path) -> String {
+    path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase()
+}
+
+/// `path:lines` and the selected `range` of `text` in a fence longer than
+/// any backtick run in it (Orca's `formatSelectionReference`). A selection
+/// ending at a line's start doesn't take that line.
+fn selection_reference(path: &str, lang: &str, text: &str, range: std::ops::Range<usize>) -> String {
+    let selected = &text[range.clone()];
+    let start = text[..range.start].matches('\n').count() + 1;
+    let mut end = text[..range.end].matches('\n').count() + 1;
+    if selected.ends_with('\n') && end > start {
+        end -= 1;
+    }
+    let lines = if start == end { start.to_string() } else { format!("{start}-{end}") };
+    let mut longest = 0;
+    let mut run = 0;
+    for c in selected.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat((longest + 1).max(3));
+    format!("{path}:{lines}\n{fence}{lang}\n{}\n{fence}", selected.strip_suffix('\n').unwrap_or(selected))
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_selection_goes_as_its_path_lines_and_a_fence() {
+        let text = "a\nb ```x```\nc\n";
+        assert_eq!(super::selection_reference("src/m.rs", "rs", text, 2..12), "src/m.rs:2\n````rs\nb ```x```\n````");
+        assert_eq!(super::selection_reference("m", "", text, 0..text.len()), "m:1-3\n````\na\nb ```x```\nc\n````");
+    }
+
     use super::{
         Found, Path, PathBuf, can_show, find_image, image_format, image_markdown, is_markdown, normalize, percent_decode, relative,
     };

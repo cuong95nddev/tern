@@ -36,6 +36,8 @@ enum Section {
     Agents,
     Connections,
     Workspaces,
+    /// The worktree cleanup rules (Orca's Workspace Cleanup pane).
+    Cleanup,
     Scripts,
     /// macOS only.
     Permissions,
@@ -50,6 +52,7 @@ const SECTIONS: &[(Section, &str, &str)] = &[
     (Section::Agents, "Agents", "bot"),
     (Section::Connections, "Connections", "globe"),
     (Section::Workspaces, "Workspaces", "folder"),
+    (Section::Cleanup, "Cleanup", "sparkles"),
     (Section::Scripts, "Scripts", "play"),
     (Section::Permissions, "Permissions", "shield-check"),
 ];
@@ -59,7 +62,7 @@ fn nav_group(s: Section) -> &'static str {
     match s {
         Section::General | Section::Appearance | Section::Terminal | Section::Editor => "Preferences",
         Section::Agents => "Agents",
-        Section::Workspaces | Section::Scripts => "Code",
+        Section::Workspaces | Section::Cleanup | Section::Scripts => "Code",
         Section::Connections => "Connections",
         Section::Permissions => "More",
     }
@@ -104,6 +107,18 @@ pub fn open_workspaces(cx: &mut App) {
     if let Err(e) = open_at(Section::Workspaces, cx) {
         log::error!("can't show the Workspaces page: {e}");
     }
+}
+
+/// Open Settings at the page of the project `root` is (a folder, or a
+/// worktree of it), as T3 Code's Project settings.
+pub fn open_project(root: PathBuf, cx: &mut App) {
+    let root = crate::workspaces_page::head_of(&dunce::canonicalize(&root).unwrap_or(root));
+    cx.defer(move |cx| {
+        open_now(cx);
+        if let Some((_, view)) = cx.default_global::<Open>().0.clone() {
+            let _ = view.update(cx, |v, cx| v.show_project(root, cx));
+        }
+    });
 }
 
 /// Open Settings at `section` (once the window that asked is done updating).
@@ -514,14 +529,33 @@ pub struct SettingsView {
     modal: bool,
     /// The Workspaces page, made when it first shows.
     workspaces: Option<Entity<crate::workspaces_page::WorkspacesPage>>,
+    _workspaces_sub: Option<Subscription>,
+    /// The project whose page shows in place of the Workspaces list, and
+    /// what was looked up about it (None while looking).
+    project: Option<(PathBuf, Option<ProjectInfo>)>,
     scripts: Option<Entity<crate::scripts::ScriptsPage>>,
     _refresh: Task<()>,
+    _cleanup_sub: Subscription,
 }
 
 impl SettingsView {
     fn new(_: &mut Window, cx: &mut Context<Self>) -> Self {
         let refresh = cx.spawn(async move |this, cx| {
+            let mut tick = 0u32;
             loop {
+                tick = tick.wrapping_add(1);
+                // A project's files edited meanwhile (its scripts, .worktreeinclude).
+                if tick.is_multiple_of(3)
+                    && this
+                        .update(cx, |v, cx| {
+                            if v.section == Section::Workspaces {
+                                v.load_project(cx)
+                            }
+                        })
+                        .is_err()
+                {
+                    break;
+                }
                 let Ok(look) = this.update(cx, |v, _| v.section == Section::Connections && !v.remote.busy) else { break };
                 if look {
                     let found = cx.background_spawn(async move { look_up() }).await;
@@ -558,8 +592,11 @@ impl SettingsView {
             backdrop: crate::style::Backdrop::default(),
             modal: false,
             workspaces: None,
+            _workspaces_sub: None,
+            project: None,
             scripts: None,
             _refresh: refresh,
+            _cleanup_sub: cx.observe_global::<crate::worktree_cleanup::State>(|_, cx| cx.notify()),
         }
     }
 
@@ -587,13 +624,44 @@ impl SettingsView {
         }
         // Anew each time it shows: folders and worktrees change meanwhile.
         if section == Section::Workspaces
-            && self.section != section
+            && (self.section != section || self.project.is_some())
             && let Some(page) = &self.workspaces
         {
             page.update(cx, |p, cx| p.rescan(cx));
         }
+        if section == Section::Cleanup && self.section != section {
+            // Counted again: worktrees changed meanwhile.
+            cx.global_mut::<crate::worktree_cleanup::State>().preview = None;
+        }
+        // Its side list entry leads back to the list from a project's page.
+        self.project = None;
         self.section = section;
         cx.notify();
+    }
+
+    /// Show the page of the project at `root` (Settings ▸ Workspaces ▸ it).
+    fn show_project(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        self.select(Section::Workspaces, cx);
+        self.project = Some((root.clone(), None));
+        self.load_project(cx);
+    }
+
+    /// Look the project up again (off the UI thread): its branches, scripts.
+    fn load_project(&mut self, cx: &mut Context<Self>) {
+        let Some((root, _)) = self.project.clone() else { return };
+        let open = crate::main_window::open_roots(cx).into_iter().map(|(p, _)| p).collect::<Vec<_>>();
+        cx.spawn(async move |this, cx| {
+            let info = cx.background_spawn(async move { ProjectInfo::look_up(root, &open) }).await;
+            let _ = this.update(cx, |v, cx| {
+                if let Some((at, slot)) = &mut v.project
+                    && *at == info.root
+                {
+                    *slot = Some(info);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// See which agents are installed, off the UI thread.
@@ -850,6 +918,15 @@ impl SettingsView {
                         .action("Restart…", |_, window, cx| restart::confirm(window, cx)),
                 );
                 let mut rows = grouped("App", app);
+                let (ask, toggle_ask) = self.flag(&["confirm", "close_running"], true, cx);
+                rows.extend(grouped(
+                    "Confirmations",
+                    vec![
+                        Row::new("Closing a running chat or terminal")
+                            .about("Ask before stopping an agent or command that's still running.")
+                            .switch(ask, move |v, w, cx| toggle_ask(v, w, cx)),
+                    ],
+                ));
                 rows.extend(grouped(
                     "Files",
                     vec![
@@ -961,6 +1038,10 @@ impl SettingsView {
                 let (tool, toggle_tool) = self.flag(&["agents", "show_tool"], true, cx);
                 let (switch, toggle_switch) = self.flag(&["agents", "context_auto_switch"], true, cx);
                 let (chat, toggle_chat) = self.flag(&["agents", "open_as_chat"], false, cx);
+                let (cmd_enter, toggle_cmd_enter) = self.flag(&["agents", "send_with_cmd_enter"], false, cx);
+                let (prs, toggle_prs) = self.flag(&["agents", "show_opened_prs"], true, cx);
+                let (peeks, toggle_peeks) = self.flag(&["agents", "link_previews"], true, cx);
+                let (marks, toggle_marks) = self.flag(&["agents", "mark_new_messages"], true, cx);
                 let mut rows = grouped(
                     "New agents",
                     vec![
@@ -968,8 +1049,25 @@ impl SettingsView {
                         Row::new("Open as chat")
                             .about("A new agent tab opens as Tern's chat instead of a terminal, for agents that have one.")
                             .switch(chat, move |v, w, cx| toggle_chat(v, w, cx)),
+                        Row::new("Send with \u{2318}Enter")
+                            .about("In a chat, \u{2318}Enter sends the message and Enter starts a new line.")
+                            .switch(cmd_enter, move |v, w, cx| toggle_cmd_enter(v, w, cx)),
                     ],
                 );
+                rows.extend(grouped(
+                    "Chat",
+                    vec![
+                        Row::new("Opened pull requests")
+                            .about("List pull requests opened each turn with titles and line counts.")
+                            .switch(prs, move |v, w, cx| toggle_prs(v, w, cx)),
+                        Row::new("Link previews")
+                            .about("Hover to preview a link. The site can see Tern's request.")
+                            .switch(peeks, move |v, w, cx| toggle_peeks(v, w, cx)),
+                        Row::new("Mark new messages")
+                            .about("Mark where new messages start when you return to a chat.")
+                            .switch(marks, move |v, w, cx| toggle_marks(v, w, cx)),
+                    ],
+                ));
                 let (here, missing) = self.agent_rows(cx);
                 rows.extend(grouped(INSTALLED, here));
                 rows.extend(grouped(AVAILABLE, missing));
@@ -1006,7 +1104,12 @@ impl SettingsView {
                 rows
             },
             Section::Connections => grouped("Remote access", self.remote_rows()),
-            Section::Workspaces | Section::Scripts => Vec::new(),
+            Section::Workspaces => match self.project.clone() {
+                Some((_, Some(info))) => self.project_rows(info, cx),
+                _ => Vec::new(),
+            },
+            Section::Cleanup => self.cleanup_rows(cx),
+            Section::Scripts => Vec::new(),
             #[cfg(target_os = "macos")]
             Section::Permissions => grouped("macOS", self.permission_rows()),
             #[cfg(not(target_os = "macos"))]
@@ -1344,6 +1447,443 @@ fn qr_code(url: &str, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// What the page of a project shows, looked up off the UI thread.
+#[derive(Clone)]
+struct ProjectInfo {
+    root: PathBuf,
+    name: String,
+    /// A repository's main checkout; `several`: a folder of several.
+    git: bool,
+    several: bool,
+    open: bool,
+    /// Its worktrees' folders.
+    worktrees: Vec<PathBuf>,
+    /// Local branches, then remote ones.
+    branches: Vec<String>,
+    /// The patterns of its `.worktreeinclude`.
+    include: Vec<String>,
+    scripts: Result<Option<crate::worktrees::Scripts>, String>,
+    approved: bool,
+}
+
+impl ProjectInfo {
+    /// Under its name: what it is, its worktrees, whether it is open.
+    fn summary(&self) -> String {
+        let kind = if self.git {
+            "Git repository"
+        } else if self.several {
+            "Folder of several repositories"
+        } else {
+            "Folder, not git"
+        };
+        let worktrees = match self.worktrees.len() {
+            0 => "no worktrees".to_owned(),
+            1 => "1 worktree".to_owned(),
+            n => format!("{n} worktrees"),
+        };
+        let open = if self.open { " · open in Tern" } else { "" };
+        format!("{kind} · {worktrees}{open}")
+    }
+
+    fn look_up(root: PathBuf, open: &[PathBuf]) -> ProjectInfo {
+        use tern_fs::{root_worktree, worktree};
+        let git = worktree::git_dirs(&root).is_some();
+        let several = !git && root_worktree::is_root(&root);
+        let worktrees = if git {
+            worktree::list(&root).unwrap_or_default().into_iter().filter(|w| !w.main && !w.prunable).map(|w| w.path).collect()
+        } else if several {
+            root_worktree::list(&root).into_iter().map(|rw| rw.path).collect()
+        } else {
+            vec![]
+        };
+        let include = std::fs::read_to_string(root.join(".worktreeinclude"))
+            .map(|t| t.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_owned).collect())
+            .unwrap_or_default();
+        let scripts = if git { crate::worktrees::scripts_of(&root) } else { Ok(None) };
+        let approved = matches!(&scripts, Ok(Some(s)) if crate::worktrees::approved(s));
+        ProjectInfo {
+            name: root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned()),
+            git,
+            several,
+            open: open.contains(&root),
+            worktrees,
+            branches: if git { tern_fs::git_log::branches(&root) } else { vec![] },
+            include,
+            scripts,
+            approved,
+            root,
+        }
+    }
+}
+
+/// The days the inactive rule can wait, in its menu.
+const INACTIVE_DAYS: [u32; 7] = [7, 14, 30, 60, 90, 180, 365];
+
+fn days_label(d: u32) -> String {
+    if d == 1 { "1 day".into() } else { format!("{d} days") }
+}
+
+/// The days menu: `days` among the choices (added when it is another).
+fn days_menu(days: u32, pick: impl Fn(u32, &mut App) + 'static) -> Control {
+    let mut all: Vec<u32> = INACTIVE_DAYS.to_vec();
+    if !all.contains(&days) {
+        all.push(days);
+        all.sort_unstable();
+    }
+    let chosen = all.iter().position(|&d| d == days);
+    let labels = all.iter().map(|&d| days_label(d)).collect();
+    Control::Menu { labels, chosen, pick: Rc::new(move |k, cx| pick(all[k], cx)) }
+}
+
+/// What a rule would take now, after its description (Orca's preview well).
+fn preview_line(on: bool, found: Option<(usize, u64)>, counting: bool) -> String {
+    match found {
+        _ if counting => " Counting what matches…".into(),
+        None => String::new(),
+        Some((0, _)) => " No worktree matches now.".into(),
+        Some((n, bytes)) => {
+            let what = if n == 1 { "1 worktree".to_owned() } else { format!("{n} worktrees") };
+            let size = crate::workspaces_page::show_size((bytes, false));
+            if on { format!(" Matches now: {what}, {size}.") } else { format!(" Would match now: {what}, {size}.") }
+        },
+    }
+}
+
+/// A file of the project's to edit: made (with `starter`) when missing,
+/// then opened in the app that edits it.
+fn edit_file(path: PathBuf, starter: &'static str, cx: &mut App) {
+    if !path.exists() {
+        let made = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&path, starter));
+        if let Err(e) = made {
+            log::error!("can't make {}: {e}", path.display());
+            return;
+        }
+    }
+    cx.open_with_system(&path);
+}
+
+impl SettingsView {
+    /// Settings ▸ Cleanup: the global rules, what is always kept, what the
+    /// last run did (Orca's Workspace Cleanup pane, T3 Code's Cleanup).
+    fn cleanup_rows(&mut self, cx: &mut Context<Self>) -> Vec<Row> {
+        use crate::worktree_cleanup as wc;
+        wc::preview(cx);
+        let rules = wc::global_rules(cx);
+        let state = cx.global::<wc::State>();
+        let (running, last, next) = (state.running, state.last.clone(), state.next);
+        let preview = state.preview.filter(|p| p.rules.inactive_days == rules.inactive_days);
+        let counting = state.previewing && preview.is_none();
+        let (merged_on, merged_toggle) = self.flag(&["worktrees", "cleanup", "merged"], false, cx);
+        let (inactive_on, inactive_toggle) = self.flag(&["worktrees", "cleanup", "inactive"], false, cx);
+        let mut rows = vec![];
+        let mut merged = Row::new("Delete merged worktrees").about(format!(
+            "Its branch is merged into its repository's and nothing is uncommitted. The merged branch is deleted too.{}",
+            preview_line(merged_on, preview.map(|p| p.merged), counting)
+        ));
+        merged.badge = Some("Recommended");
+        merged.control = Control::Switch { on: merged_on, busy: false, toggle: merged_toggle };
+        rows.push(merged);
+        let mut inactive = Row::new("Delete inactive worktrees").about(format!(
+            "Not used for {} and nothing uncommitted. A branch that isn't merged is kept.{}",
+            days_label(rules.inactive_days),
+            preview_line(inactive_on, preview.map(|p| p.inactive), counting)
+        ));
+        inactive.control = Control::Switch { on: inactive_on, busy: false, toggle: inactive_toggle };
+        rows.push(inactive);
+        if inactive_on {
+            let mut days = Row::new("Inactive for").about("How long a worktree goes unused, as git last saw it worked in.");
+            days.control = days_menu(rules.inactive_days, |d, cx| {
+                settings::set_value(
+                    &["worktrees", "cleanup", "inactive_days"],
+                    (d != crate::projects::INACTIVE_DAYS).then_some(d.into()),
+                    cx,
+                )
+            });
+            rows.push(days);
+        }
+        let mut said = match &last {
+            _ if running => "Running the rules…".to_owned(),
+            None => "Cleanup hasn't run yet.".to_owned(),
+            Some(r) => {
+                let failed = r.items.len() - r.removed();
+                let mut line = match r.removed() {
+                    0 => format!("Last run {} deleted nothing.", wc::when(r.at)),
+                    n => format!(
+                        "Last run {} deleted {} and freed {}.",
+                        wc::when(r.at),
+                        if n == 1 { "1 worktree".to_owned() } else { format!("{n} worktrees") },
+                        crate::workspaces_page::show_size((r.freed(), false))
+                    ),
+                };
+                if failed > 0 {
+                    line.push_str(&format!(" {failed} couldn't be deleted."));
+                }
+                line
+            },
+        };
+        if rules.any()
+            && !running
+            && let Some(next) = next
+        {
+            said.push_str(&format!(" Next run {}.", wc::when(next)));
+        }
+        rows.push(
+            Row::new("Run the rules now").about(said).action("Run Now", |_, _, cx| crate::worktree_cleanup::run(true, cx)).busy(running),
+        );
+        let mut rows = grouped("Automatic cleanup", rows);
+        rows.extend(grouped(
+            "Always kept",
+            vec![
+                Row::new("Protected worktrees").about(
+                    "Open in Tern or with something running, with uncommitted changes, with commits only it has that aren't merged, or locked by git. Nothing is ever forced.",
+                ),
+                Row::new("Projects of their own").about(
+                    "A project can follow these rules, pause them or have rules of its own: Workspaces ▸ its Project Settings.",
+                ),
+            ],
+        ));
+        if let Some(r) = last.filter(|r| !r.items.is_empty()) {
+            let items = r
+                .items
+                .iter()
+                .map(|i| {
+                    let mut row = Row::new(i.name.clone()).about(format!("{} · {}", i.reason, i.project));
+                    row.problem = i.error.clone();
+                    if i.error.is_none() {
+                        row = row.value(crate::workspaces_page::show_size((i.bytes, false)));
+                    }
+                    row
+                })
+                .collect();
+            rows.extend(grouped("Last run", items));
+        }
+        rows
+    }
+
+    /// A project's page (T3 Code's Project settings, Orca's repository
+    /// pane): where it is, where its new worktrees start and what they
+    /// get, its worktree scripts, its cleanup, and taking it off the list.
+    fn project_rows(&mut self, info: ProjectInfo, cx: &mut Context<Self>) -> Vec<Row> {
+        use crate::projects::{self, Mode};
+        let me = cx.entity().downgrade();
+        let root = info.root.clone();
+        let saved = projects::get(&root);
+        let mut rows = vec![];
+
+        let reveal = root.clone();
+        rows.push(
+            Row::new("Folder")
+                .about(crate::dirs::tilde(&root))
+                .action(if cfg!(target_os = "macos") { "Reveal" } else { "Show" }, move |_, _, cx| cx.reveal_path(&reveal)),
+        );
+        if !info.open {
+            let at = root.clone();
+            rows.push(
+                Row::new("In Tern").about("Not open now.").action("Open", move |_, _, cx| crate::main_window::open_folder(at.clone(), cx)),
+            );
+        }
+        let mut rows = grouped("Project", rows);
+
+        if info.git {
+            let mut base = Row::new("Base branch").about("What a new worktree's branch starts from when none is picked.");
+            let mut labels = vec!["Checked-out branch".to_owned()];
+            labels.extend(info.branches.iter().cloned());
+            let chosen = match &saved.worktree_base {
+                None => Some(0),
+                Some(b) => info.branches.iter().position(|x| x == b).map(|k| k + 1),
+            };
+            if chosen.is_none()
+                && let Some(b) = &saved.worktree_base
+            {
+                base.problem = Some(format!("{b} is gone: new worktrees start from the checked-out branch."));
+            }
+            let (branches, at, m) = (info.branches.clone(), root.clone(), me.clone());
+            base.control = Control::Menu {
+                labels,
+                chosen,
+                pick: Rc::new(move |k, cx| {
+                    let to = k.checked_sub(1).and_then(|k| branches.get(k).cloned());
+                    if let Err(e) = projects::update(&at, |p| p.worktree_base = to) {
+                        log::error!("can't keep the base branch: {e}");
+                    }
+                    let _ = m.update(cx, |_, cx| cx.notify());
+                }),
+            };
+            let place = Row::new("Where they go").about(".worktrees/NAME in the repository, which git ignores, on a branch tern/NAME.");
+            let include = if info.include.is_empty() {
+                "None. List files such as .env in .worktreeinclude, as in .gitignore, to copy them into each new worktree.".to_owned()
+            } else {
+                let more = info.include.len().saturating_sub(5);
+                let mut l = info.include.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+                if more > 0 {
+                    l.push_str(&format!(" and {more} more"));
+                }
+                format!("Copied from .worktreeinclude: {l}.")
+            };
+            let file = root.join(".worktreeinclude");
+            let copied = Row::new("Files copied in").about(include).action("Edit", move |_, _, cx| {
+                edit_file(file.clone(), "# Files to copy into each new worktree, as in .gitignore\n.env\n", cx)
+            });
+            rows.extend(grouped("New worktrees", vec![base, place, copied]));
+
+            // The scripts of .tern/worktree.json (Orca's worktree hooks).
+            let (setup, archive, problem) = match &info.scripts {
+                Ok(Some(s)) => (s.setup.clone(), s.archive.clone(), None),
+                Ok(None) => (None, None, None),
+                Err(e) => (None, None, Some(e.clone())),
+            };
+            let status: Option<&'static str> = match &info.scripts {
+                Ok(Some(_)) if info.approved => Some("Approved"),
+                Ok(Some(_)) => Some("Needs approval"),
+                _ => None,
+            };
+            let script = |title: &str, command: Option<String>, what: &str| {
+                let mut r = Row::new(title).about(match &command {
+                    Some(c) => c.clone(),
+                    None => format!("None: {what}."),
+                });
+                if command.is_some() {
+                    r.badge = status;
+                }
+                r
+            };
+            let mut s = vec![
+                script("Setup script", setup, "runs in a new worktree to ready it (install, build)"),
+                script("Archive script", archive, "runs in a worktree before it is deleted; failing keeps it"),
+            ];
+            let file = root.join(crate::worktrees::SETUP_FILE);
+            let mut edit = Row::new("Scripts file").about(format!(
+                "{}, shared with everyone working in the repository. Its scripts run only once you approve the file as it is.",
+                crate::worktrees::SETUP_FILE
+            ));
+            edit.problem = problem;
+            edit = match &info.scripts {
+                Ok(Some(found)) if !info.approved => {
+                    let found = found.clone();
+                    edit.action("Approve", move |v, _, cx| {
+                        if let Err(e) = crate::worktrees::approve(&found) {
+                            log::error!("can't approve the worktree scripts: {e}");
+                        }
+                        v.load_project(cx);
+                    })
+                },
+                _ => edit.action("Edit", move |_, _, cx| edit_file(file.clone(), "{\n  \"setup\": \"\",\n  \"archive\": \"\"\n}\n", cx)),
+            };
+            s.push(edit);
+            rows.extend(grouped("Worktree scripts", s));
+        }
+
+        if info.git || info.several {
+            let global = crate::worktree_cleanup::global_rules(cx);
+            let mut mode = Row::new("Automatic cleanup").about(match saved.cleanup {
+                Mode::Global => format!("Following the global rules (Settings ▸ Cleanup): {}.", global.summary()),
+                Mode::Off => format!("Paused for {}: its worktrees stay until deleted by hand.", info.name),
+                Mode::Custom => format!("Rules for {} only.", info.name),
+            });
+            let (at, m) = (root.clone(), me.clone());
+            mode = mode.choice(
+                vec!["Use global", "Off", "Custom"],
+                match saved.cleanup {
+                    Mode::Global => 0,
+                    Mode::Off => 1,
+                    Mode::Custom => 2,
+                },
+                move |k, cx| {
+                    let to = [Mode::Global, Mode::Off, Mode::Custom][k];
+                    // Custom starts from the global rules, as Orca's.
+                    let made = projects::update(&at, |p| {
+                        if to == Mode::Custom && p.cleanup != Mode::Custom {
+                            p.rules = global;
+                        }
+                        p.cleanup = to;
+                    });
+                    if let Err(e) = made {
+                        log::error!("can't keep the project's cleanup: {e}");
+                    }
+                    let _ = m.update(cx, |_, cx| cx.notify());
+                },
+            );
+            let mut c = vec![mode];
+            if saved.cleanup == Mode::Custom {
+                let r = saved.rules;
+                let toggle = |f: fn(&mut projects::Rules)| -> Handler {
+                    let at = root.clone();
+                    Rc::new(move |_, _, cx| {
+                        if let Err(e) = projects::update(&at, |p| f(&mut p.rules)) {
+                            log::error!("can't keep the project's cleanup: {e}");
+                        }
+                        cx.notify();
+                    })
+                };
+                let mut merged = Row::new("Delete merged worktrees").about("Its branch is merged and nothing is uncommitted.");
+                merged.control = Control::Switch { on: r.merged, busy: false, toggle: toggle(|r| r.merged = !r.merged) };
+                let mut inactive = Row::new("Delete inactive worktrees").about(format!("Not used for {}.", days_label(r.inactive_days)));
+                inactive.control = Control::Switch { on: r.inactive, busy: false, toggle: toggle(|r| r.inactive = !r.inactive) };
+                c.push(merged);
+                c.push(inactive);
+                if r.inactive {
+                    let (at, m) = (root.clone(), me.clone());
+                    let mut days = Row::new("Inactive for");
+                    days.control = days_menu(r.inactive_days, move |d, cx| {
+                        if let Err(e) = projects::update(&at, |p| p.rules.inactive_days = d) {
+                            log::error!("can't keep the project's cleanup: {e}");
+                        }
+                        let _ = m.update(cx, |_, cx| cx.notify());
+                    });
+                    c.push(days);
+                }
+            }
+            rows.extend(grouped("Cleanup", c));
+        }
+
+        let gone = info.clone();
+        let remove = Row::new("Remove from Tern")
+            .about("Closes it and its worktrees in Tern and takes them off the list. Files stay on disk, so you can open it again later.")
+            .action("Remove…", move |v, window, cx| v.remove_project(gone.clone(), window, cx));
+        rows.extend(grouped("Danger zone", vec![remove]));
+        rows
+    }
+
+    /// Ask, then close the project and its worktrees and take them off the
+    /// list (Orca's "Remove project"), and show the list again.
+    fn remove_project(&mut self, info: ProjectInfo, window: &mut Window, cx: &mut Context<Self>) {
+        let mut detail = vec![format!("Path: {}", crate::dirs::tilde(&info.root))];
+        if !info.worktrees.is_empty() {
+            detail.push(format!(
+                "{} taken off the list too; their folders stay.",
+                if info.worktrees.len() == 1 {
+                    "Its worktree is".to_owned()
+                } else {
+                    format!("Its {} worktrees are", info.worktrees.len())
+                }
+            ));
+        }
+        detail.push("What runs in them ends. Files stay on disk.".into());
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("Remove {} from Tern?", info.name),
+            Some(&detail.join("\n")),
+            &["Remove", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            cx.update(|cx| {
+                for p in info.worktrees.iter().chain([&info.root]) {
+                    if let Err(e) = crate::main_window::close_folder(p, true, cx) {
+                        log::warn!("can't close {}: {e}", p.display());
+                    }
+                    crate::window_state::forget_recent(p);
+                }
+            });
+            let _ = this.update(cx, |v, cx| v.select(Section::Workspaces, cx));
+        })
+        .detach();
+    }
+}
+
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::style::sync_backdrop(&mut self.backdrop, window, cx);
@@ -1353,9 +1893,15 @@ impl Render for SettingsView {
         let rows = self.rows(cx);
         let extra = match self.section {
             Section::Connections => self.render_remote(cx),
+            Section::Workspaces if self.project.is_some() => None,
             Section::Workspaces => {
-                let page = self.workspaces.get_or_insert_with(|| cx.new(|cx| crate::workspaces_page::WorkspacesPage::new(window, cx)));
-                Some(page.clone().into_any_element())
+                if self.workspaces.is_none() {
+                    let page = cx.new(|cx| crate::workspaces_page::WorkspacesPage::new(window, cx));
+                    self._workspaces_sub =
+                        Some(cx.subscribe(&page, |v, _, ev: &crate::workspaces_page::OpenProject, cx| v.show_project(ev.0.clone(), cx)));
+                    self.workspaces = Some(page);
+                }
+                self.workspaces.clone().map(|p| p.into_any_element())
             },
             Section::Scripts => {
                 let page = self.scripts.get_or_insert_with(|| cx.new(|cx| crate::scripts::ScriptsPage::new(window, cx)));
@@ -1408,9 +1954,24 @@ impl Render for SettingsView {
             );
             i = end;
         }
+        // A project's page: back to the list, its name and folder over it.
+        let (back, page_title, page_detail) = match (&self.project, self.section) {
+            (Some((root, info)), Section::Workspaces) => (
+                "Workspaces",
+                root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into_owned()),
+                match info {
+                    Some(i) => i.summary(),
+                    None => "Looking at it…".to_owned(),
+                },
+            ),
+            _ => ("", String::new(), String::new()),
+        };
         let scope = template::Scope::new("settings")
             .var("mono", crate::platform::terminal_font(cx).to_string())
             .var("title", title)
+            .var("back", back)
+            .var("page_title", page_title)
+            .var("page_detail", page_detail)
             .list("sections", sections)
             .var("has_groups", !groups.is_empty())
             .list("groups", groups)
@@ -1430,6 +1991,9 @@ impl Render for SettingsView {
                         .into_any_element()
                 },
                 ("page", Framed::Box(d)) => d.id("settings-page").overflow_y_scroll().into_any_element(),
+                ("back", Framed::Button(b)) => {
+                    b.on_click(on_event(&me, |v, _: &ClickEvent, _, cx| v.select(Section::Workspaces, cx))).into_any_element()
+                },
                 ("refresh_agents", Framed::Button(b)) => {
                     b.on_click(on_event(&me, |v, _: &ClickEvent, _, cx| v.look_for_agents(cx))).into_any_element()
                 },

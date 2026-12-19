@@ -716,6 +716,22 @@ impl DiffState {
         cx.notify();
     }
 
+    /// The source of `range`'s lines, without gutters or diff markers: on
+    /// its side between its two lines, or for a range ending on the other
+    /// side, its start side's lines from `start` on (as a review comment
+    /// quotes them).
+    pub fn range_text(&self, range: &DiffLineRange) -> String {
+        let Some(file) = self.files.iter().find(|f| f.path() == range.path()) else {
+            return String::new();
+        };
+        let (start, end) = if range.side() == range.end_side() {
+            (range.start().min(range.end()), range.start().max(range.end()))
+        } else {
+            (range.start(), usize::MAX)
+        };
+        file.text_for_lines(range.side(), start, end)
+    }
+
     /// Returns selected source without gutters, diff markers or annotation content.
     pub fn selected_text(&self, cx: &App) -> String {
         if self.selection.has_local_selection(cx)

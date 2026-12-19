@@ -197,6 +197,8 @@ const ChatUI = (() => {
   // Row `r` drawn with its template, its frames, buttons and slots doing
   // what the chat tab's do.
   function drawRow(r) {
+    // Settings ▸ Agents ▸ Opened pull requests, off.
+    if (r.t === "chat.prs" && Tpl.look && Tpl.look.show_opened_prs === false) return null;
     if (r.t == null) {
       console.warn("chat: a row with no template", r.key);
       return null;
@@ -212,7 +214,7 @@ const ChatUI = (() => {
     const body = r.vars.entry ?? entryOf(r);
     const form = (m) => send(Object.assign({ t: "form", entry: body }, m));
     drawn = Tpl.render(r.t, scope, {
-      frame(name, el) {
+      frame(name, el, _scope, get) {
         if (name === "toggle" && r.toggle) {
           el.classList.add("tpl-press");
           el.addEventListener("click", (e) => {
@@ -226,6 +228,16 @@ const ChatUI = (() => {
             e.stopPropagation();
             toggle(`Agent:${r.agent}`);
           });
+        } else if (name === "prs_toggle") {
+          el.classList.add("tpl-press");
+          el.addEventListener("click", () => toggle(`PullRequests:${body}`));
+        } else if (name === "pr_open") {
+          // A pull request a turn opened: its page, in a tab of its own.
+          const url = String(get("url") || "");
+          if (/^https?:\/\//.test(url)) {
+            el.classList.add("tpl-press");
+            el.addEventListener("click", () => window.open(url, "_blank", "noopener"));
+          }
         } else if (name.startsWith("scroll_")) el.classList.add("tpl-scroll");
       },
       button(name, el, item) {
@@ -268,7 +280,7 @@ const ChatUI = (() => {
           case "markdown": {
             const md = slots.markdown;
             if (!md) return null;
-            const m = markdown(md.markdown || "");
+            const m = markdown(md.markdown || "", { breaks: !!md.breaks, mermaid: md.mermaid || [] });
             if (md.streaming) m.classList.add("streaming");
             return m;
           }
@@ -372,7 +384,8 @@ const ChatUI = (() => {
   // blocks, tables, inline code, emphasis, links. Built as elements, never
   // as HTML: the text can't inject anything.
 
-  function markdown(src) {
+  // `breaks`: each line break in a paragraph kept (a message the user typed).
+  function markdown(src, opts = {}) {
     const root = el("div", "md");
     const lines = src.replace(/\r\n?/g, "\n").split("\n");
     let i = 0;
@@ -381,7 +394,14 @@ const ChatUI = (() => {
     const flush = () => {
       if (para.length) {
         const p = el("p");
-        inline(p, para.join("\n"));
+        if (opts.breaks) {
+          para.forEach((line, n) => {
+            if (n) p.append(el("br"));
+            inline(p, line);
+          });
+        } else {
+          inline(p, para.join("\n"));
+        }
         root.append(p);
         para = [];
       }
@@ -396,7 +416,21 @@ const ChatUI = (() => {
         const code = [];
         i++;
         while (i < lines.length && !lines[i].trim().startsWith(fence[1])) code.push(lines[i++]);
+        const closed = i < lines.length;
         i++;
+        // A closed Mermaid block the server drew: its diagram, as the tab shows it.
+        if (closed && fence[2].toLowerCase() === "mermaid" && opts.mermaid) {
+          const svg = opts.mermaid[(opts.mermaidAt = (opts.mermaidAt ?? -1) + 1)];
+          if (svg) {
+            const fig = el("div", "mermaid");
+            const img = el("img");
+            img.alt = "Diagram";
+            img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg);
+            fig.append(img);
+            root.append(fig);
+            continue;
+          }
+        }
         const pre = el("pre", "code");
         pre.append(el("code", null, code.join("\n")));
         root.append(pre);
@@ -475,7 +509,7 @@ const ChatUI = (() => {
         const quote = [];
         while (i < lines.length && /^\s*>/.test(lines[i])) quote.push(lines[i++].replace(/^\s*>\s?/, ""));
         const q = el("blockquote");
-        q.append(markdown(quote.join("\n")));
+        q.append(markdown(quote.join("\n"), opts));
         root.append(q);
         continue;
       }

@@ -11,9 +11,12 @@ mod browser;
 mod caffeine;
 mod changes_view;
 mod chat_output;
+mod chat_read;
 mod chat_settings;
+mod chat_stash;
 mod chat_view;
 mod composer_draft;
+mod composer_md;
 #[cfg(debug_assertions)]
 mod control;
 mod details_card;
@@ -30,11 +33,16 @@ mod git_log_view;
 mod git_row;
 #[cfg(not(target_os = "macos"))]
 mod handoff;
+mod history_view;
+mod image_draw;
 mod image_viewer;
+mod link_peek;
+mod link_text;
 mod links;
 mod main_window;
 mod markers;
 mod menus;
+mod mermaid;
 mod model_catalog;
 mod model_picker;
 mod new_chat;
@@ -47,6 +55,8 @@ mod part_window;
 mod permissions;
 mod platform;
 mod power;
+mod pr_card;
+mod projects;
 mod prompt_input;
 mod resources;
 mod resources_view;
@@ -64,6 +74,8 @@ mod style;
 mod symbols;
 mod system;
 mod system_view;
+mod table_copy;
+mod table_png;
 mod template;
 mod terminal_find;
 mod terminal_view;
@@ -82,6 +94,7 @@ mod window_state;
 mod winhttp;
 mod workspace;
 mod workspaces_page;
+mod worktree_cleanup;
 mod worktrees;
 
 use std::path::PathBuf;
@@ -194,6 +207,8 @@ fn main() {
         settings::init(mono_font, cx);
         terminal_view::bind_keys(cx);
         chat_view::bind_keys(cx);
+        // The clock chat times are read on, found off the UI thread.
+        std::thread::spawn(|| tern_chat::timeline::set_hour24(platform::hour24()));
         chat_settings::init(cx);
         theme_picker::bind_keys(cx);
         viewer::bind_keys(cx);
@@ -231,6 +246,7 @@ fn main() {
         update::init(cx);
         agent_tasks::init(cx);
         settings_window::init(cx);
+        worktree_cleanup::init(cx);
         // Reached only when no window has focus.
         cx.on_action(|_: &OpenFolder, cx| main_window::prompt_open_folder(cx));
         cx.on_action(|_: &main_window::NewWindow, cx| main_window::open_window(Content::Welcome, None, cx));

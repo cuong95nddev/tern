@@ -188,7 +188,7 @@ pub fn server_config(pem: &[u8]) -> io::Result<Arc<ServerConfig>> {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "no certificate"));
     }
     let key = PrivateKeyDer::from_pem_slice(pem).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?
@@ -241,7 +241,7 @@ mod tests {
         for c in rustls_pki_types::CertificateDer::pem_slice_iter(&pem) {
             roots.add(c.unwrap()).unwrap();
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let client = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()

@@ -250,6 +250,9 @@ pub struct ResizablePanel {
     size_range: Range<Pixels>,
     children: Vec<AnyElement>,
     visible: bool,
+    /// Drawn at its `size` without telling the state: a panel that is
+    /// opening or closing, whose passing sizes must not become its own.
+    transient: bool,
     style: StyleRefinement,
     handle_appearance: Option<ResizeHandleRenderer>,
 }
@@ -265,6 +268,7 @@ impl ResizablePanel {
             axis: Axis::Horizontal,
             children: vec![],
             visible: true,
+            transient: false,
             style: StyleRefinement::default(),
             handle_appearance: None,
         }
@@ -273,6 +277,13 @@ impl ResizablePanel {
     /// Set the visibility of the panel, default is true.
     pub fn visible(mut self, visible: bool) -> Self {
         self.visible = visible;
+        self
+    }
+
+    /// Draw the panel at its `size` for now, leaving the size the state
+    /// keeps for it as it is (an animation's passing sizes).
+    pub fn transient(mut self, transient: bool) -> Self {
+        self.transient = transient;
         self
     }
 
@@ -307,6 +318,20 @@ impl RenderOnce for ResizablePanel {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         if !self.visible {
             return div().id(("resizable-panel", self.panel_ix));
+        }
+        if self.transient {
+            let size = self.initial_size.unwrap_or_default();
+            return div()
+                .id(("resizable-panel", self.panel_ix))
+                .flex()
+                .flex_none()
+                .relative()
+                .refine_style(&self.style)
+                .map(|this| match self.axis {
+                    Axis::Vertical => this.w_full().h(size),
+                    Axis::Horizontal => this.h_full().w(size),
+                })
+                .children(self.children);
         }
 
         let state = self

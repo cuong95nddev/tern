@@ -5,6 +5,8 @@
 //! [`tern_chat::claude::task_tail`]); once it ran, its result.
 
 use std::ops::Range;
+use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui_kit::*;
 use tern_chat::Tool;
@@ -12,6 +14,7 @@ use tern_chat::term_output::{Color, Pen, Screen};
 use tern_term::palette::Palette;
 use tern_term::vt::vte::ansi::Rgb;
 
+use crate::link_text::{LinkText, link_text};
 use crate::terminal_view::TerminalLook;
 
 /// The most styled ranges drawn; the rest of the text is drawn plain.
@@ -79,7 +82,8 @@ pub fn update(held: &mut Option<Output>, tool: &Tool) -> bool {
         },
         _ => {
             let bytes = match &tool.result {
-                Some(result) => result.as_bytes(),
+                // A failed command's `Exit code N` shows beside it (T3 Code's `exit N`).
+                Some(result) => tern_chat::tool_view::exit_code(tool).map_or(result.as_str(), |(_, rest)| rest).as_bytes(),
                 None => &tool.stream,
             };
             *held = Some(Output::new(live, fed, bytes));
@@ -94,11 +98,12 @@ pub fn update(held: &mut Option<Output>, tool: &Tool) -> bool {
     }
 }
 
-/// `o`'s text with its styles, in the terminal's palette.
-pub fn element(o: &Output, cx: &App) -> StyledText {
+/// `o`'s text with its styles, in the terminal's palette: selectable, its
+/// links opening as a terminal's (paths are looked up in `bases`).
+pub fn element(o: &Output, id: impl Into<ElementId>, bases: Rc<[PathBuf]>, cx: &App) -> LinkText {
     let palette = cx.try_global::<TerminalLook>().map(|l| l.palette.clone()).unwrap_or_default();
     let highlights: Vec<(Range<usize>, HighlightStyle)> = o.spans.iter().map(|(r, pen)| (r.clone(), style(pen, &palette))).collect();
-    StyledText::new(o.text.clone()).with_highlights(highlights)
+    link_text(id, o.text.clone(), bases).with_highlights(highlights)
 }
 
 /// The terminal's background, text and prompt (green) colors.

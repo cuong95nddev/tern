@@ -116,7 +116,10 @@ fn item_entries(item: &Value, at: Option<u64>) -> Vec<Entry> {
         Entry::Tool(tool)
     };
     match item.get("type").and_then(Value::as_str) {
-        Some("UserMessage") => item_text(item).map(|text| Entry::User { text, images: Vec::new(), at, id: None }).into_iter().collect(),
+        Some("UserMessage") => item_text(item)
+            .map(|text| Entry::User { text: crate::carry::without_context(&text).to_owned(), images: Vec::new(), at, id: None })
+            .into_iter()
+            .collect(),
         Some("AgentMessage") => item_text(item).map(|text| Entry::Text { text, streaming: false, at }).into_iter().collect(),
         // `[shell, -lc, line]`.
         Some("CommandExecution") => {
@@ -165,13 +168,40 @@ pub(crate) fn history(text: &str, before: Option<u64>) -> Vec<Entry> {
         let p = &v["payload"];
         let ms = p.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
         match p.get("type").and_then(Value::as_str) {
-            Some("item_completed") => shown.extend(p.get("item").into_iter().flat_map(|i| item_entries(i, at))),
+            // A message the user sent is known by its turn: what a rewind
+            // or a fork cuts at.
+            Some("item_completed") => shown.extend(p.get("item").into_iter().flat_map(|i| item_entries(i, at)).map(|e| match e {
+                Entry::User { text, images, at, .. } => {
+                    let id = p.get("turn_id").and_then(Value::as_str).map(str::to_owned);
+                    Entry::User { text, images, at, id }
+                },
+                e => e,
+            })),
             Some("task_complete") => shown.push(Entry::TurnEnd(TurnEnd { ms, interrupted: false, error: None })),
             Some("turn_aborted") => shown.push(Entry::TurnEnd(TurnEnd { ms, interrupted: true, error: None })),
             _ => {},
         }
     }
     shown
+}
+
+/// The turns of the rollout lines `text` that a message of the user's
+/// began, in order: each one's id and when it was saved (ms since the Unix
+/// epoch).
+pub(crate) fn user_turns(text: &str) -> Vec<(String, Option<u64>)> {
+    let mut turns: Vec<(String, Option<u64>)> = Vec::new();
+    for line in text.lines().filter(|l| l.contains("item_completed") && l.contains("UserMessage")) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let p = &v["payload"];
+        if p.pointer("/item/type").and_then(Value::as_str) != Some("UserMessage") {
+            continue;
+        }
+        let Some(turn) = p.get("turn_id").and_then(Value::as_str) else { continue };
+        if !turns.iter().any(|(t, _)| t == turn) {
+            turns.push((turn.to_owned(), v.get("timestamp").and_then(Value::as_str).and_then(timestamp_ms)));
+        }
+    }
+    turns
 }
 
 /// A sub-agent's title, from its path (`/root/fix_the_tests` is "Fix The

@@ -746,6 +746,117 @@ fn append_inline_html_blocks(paragraph: &mut Paragraph, blocks: Vec<BlockNode>) 
     Some(text)
 }
 
+/// The tags HTML in Markdown may use, as GitHub's sanitizer allows them
+/// (rehype-sanitize's default schema, plus what Orca adds). Any other
+/// tag-shaped text, `<Button>` or `<T>` in prose, is shown as written: an
+/// HTML parser would take it for an element and the words would vanish.
+const ALLOWED_HTML_TAGS: &[&str] = &[
+    "a", "b", "blockquote", "br", "code", "dd", "del", "details", "div", "dl", "dt", "em", "h1",
+    "h2", "h3", "h4", "h5", "h6", "hr", "i", "img", "input", "ins", "kbd", "li", "ol", "p",
+    "picture", "pre", "q", "rp", "rt", "ruby", "s", "samp", "section", "source", "span", "strike",
+    "strong", "sub", "summary", "sup", "table", "tbody", "td", "tfoot", "th", "thead", "tr", "tt",
+    "u", "ul", "var", "mark",
+];
+
+/// Each tag in `html`: its byte range and its name (`None` for a comment),
+/// as Orca's `HTML_TAG_NAME_PATTERN` finds them.
+fn html_tags(html: &str) -> Vec<(Range<usize>, Option<&str>)> {
+    let bytes = html.as_bytes();
+    let mut tags = Vec::new();
+    let mut ix = 0;
+    while let Some(at) = html[ix..].find('<').map(|at| ix + at) {
+        if html[at..].starts_with("<!--") {
+            let end = html[at + 4..]
+                .find("-->")
+                .map_or(html.len(), |end| at + 4 + end + 3);
+            tags.push((at..end, None));
+            ix = end;
+            continue;
+        }
+        let name_at = at + 1 + usize::from(bytes.get(at + 1) == Some(&b'/'));
+        let name_len = bytes[name_at.min(bytes.len())..]
+            .iter()
+            .enumerate()
+            .take_while(|&(n, &b)| {
+                if n == 0 {
+                    b.is_ascii_alphabetic()
+                } else {
+                    b.is_ascii_alphanumeric() || b == b'-'
+                }
+            })
+            .count();
+        if name_len == 0 {
+            ix = at + 1;
+            continue;
+        }
+        // The attributes run to the next `>`; quotes may hold `<` and `>`.
+        let mut end = None;
+        let mut quote = None;
+        for (n, &b) in bytes.iter().enumerate().skip(name_at + name_len) {
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'>' => {
+                    end = Some(n + 1);
+                    break;
+                }
+                None if b == b'<' => break,
+                None => {}
+            }
+        }
+        match end {
+            Some(end) => {
+                tags.push((at..end, Some(&html[name_at..name_at + name_len])));
+                ix = end;
+            }
+            None => ix = at + 1,
+        }
+    }
+    tags
+}
+
+fn unknown_tag(name: Option<&str>) -> bool {
+    name.is_some_and(|name| !ALLOWED_HTML_TAGS.contains(&name.to_ascii_lowercase().as_str()))
+}
+
+/// What to do with HTML that holds unknown tags (Orca's
+/// `remarkUnknownHtmlAsText`).
+enum UnknownHtml {
+    /// Every tag is unknown: show the whole of it as text.
+    Text,
+    /// The HTML with only the unknown tags escaped, so the known ones render.
+    Escaped(String),
+}
+
+/// `None` when every tag in `html` is one HTML may use.
+fn unknown_html(html: &str) -> Option<UnknownHtml> {
+    let tags = html_tags(html);
+    let unknown = tags.iter().filter(|(_, name)| unknown_tag(*name)).count();
+    if unknown == 0 {
+        return None;
+    }
+    if unknown == tags.len() {
+        return Some(UnknownHtml::Text);
+    }
+    let mut out = String::with_capacity(html.len() + 8 * unknown);
+    let mut last = 0;
+    for (range, name) in tags {
+        if unknown_tag(name) {
+            out.push_str(&html[last..range.start]);
+            let tag = &html[range.clone()];
+            out.push_str(
+                &tag.replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;"),
+            );
+            last = range.end;
+        }
+    }
+    out.push_str(&html[last..]);
+    Some(UnknownHtml::Escaped(out))
+}
+
 fn parse_paragraph(
     source: &str,
     paragraph: &mut Paragraph,
@@ -891,7 +1002,17 @@ fn parse_paragraph(
                     .marks(vec![(0..text.len(), TextMark::default())]),
             );
         }
-        Node::Html(val) => match super::html::parse(&val.value, cx) {
+        Node::Html(val) if matches!(unknown_html(&val.value), Some(UnknownHtml::Text)) => {
+            text = val.value.clone();
+            paragraph.push(mapped_inline(source, text.clone(), node, cx))
+        }
+        Node::Html(val) => match super::html::parse(
+            &match unknown_html(&val.value) {
+                Some(UnknownHtml::Escaped(html)) => html,
+                _ => val.value.clone(),
+            },
+            cx,
+        ) {
             Ok(el) => {
                 if let Some(inline_text) =
                     append_inline_html_blocks(paragraph, Arc::unwrap_or_clone(el.blocks))
@@ -1060,7 +1181,16 @@ fn ast_to_node(source: &str, value: mdast::Node, cx: &mut NodeContext) -> BlockN
                 CodeBlock::new(val.value.into(), None, span).source_segments(segments),
             )
         }
-        Node::Html(val) => match super::html::parse(&val.value, cx) {
+        Node::Html(val) if matches!(unknown_html(&val.value), Some(UnknownHtml::Text)) => {
+            BlockNode::Paragraph(Paragraph::new(val.value))
+        }
+        Node::Html(val) => match super::html::parse(
+            &match unknown_html(&val.value) {
+                Some(UnknownHtml::Escaped(html)) => html,
+                _ => val.value.clone(),
+            },
+            cx,
+        ) {
             Ok(el) => BlockNode::Root {
                 children: Arc::unwrap_or_clone(el.blocks),
                 span: new_span(val.position, cx),
@@ -2053,6 +2183,23 @@ mod tests {
             .map(|child| child.text.as_ref())
             .collect();
         assert_eq!(texts, ["a b", "\n", "c"]);
+    }
+
+    /// Tag-shaped prose (`<Button>`, `<T>`) is shown as written, as Orca's
+    /// chat does; known tags still render, unknown ones beside them escaped.
+    #[test]
+    fn test_unknown_html_shows_as_text() {
+        assert!(matches!(unknown_html("<Button>"), Some(UnknownHtml::Text)));
+        assert!(matches!(unknown_html("</Foo-bar>"), Some(UnknownHtml::Text)));
+        assert!(unknown_html("<b>").is_none());
+        assert!(unknown_html("<!-- note -->").is_none());
+        assert!(unknown_html("<a href=\"x>y\">").is_none());
+        match unknown_html("<div><Thing a='1'></div>") {
+            Some(UnknownHtml::Escaped(html)) => {
+                assert_eq!(html, "<div>&lt;Thing a='1'&gt;</div>")
+            }
+            _ => panic!("expected the unknown tag escaped"),
+        }
     }
 
     /// A CommonMark hard break — two trailing spaces or a trailing backslash —

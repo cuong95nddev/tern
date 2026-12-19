@@ -545,6 +545,11 @@ pub struct Transcript {
     pub permission_mode: Option<String>,
     /// The slash commands the agent takes: name, description.
     pub commands: Vec<(String, String)>,
+    /// The skills a message names with `$name` (Codex's).
+    pub skills: Vec<Skill>,
+    /// What the agent works toward until it is done, as it said last
+    /// (Codex's thread goal, set with `/goal`).
+    pub goal: Option<Goal>,
     pub models: Vec<Model>,
     pub fast: Option<FastState>,
     /// A turn runs: from a sent message to its end.
@@ -569,6 +574,202 @@ pub struct Transcript {
     /// What the agent guesses the user will say next, told after a turn:
     /// the message box offers it until another turn starts.
     pub suggestion: Option<String>,
+    /// The agent can't go on until its usage limit resets: told by its
+    /// rate-limit event or its limit line, gone once a message is sent.
+    pub limit: Option<LimitHit>,
+    /// What each turn changed on disk, as snapshots of the files before and
+    /// after it saw (T3 Code's checkpoint diffs), by its user message's id:
+    /// files a command changed too, not only the edit calls'.
+    pub disk: std::collections::HashMap<String, Vec<DiskFile>>,
+}
+
+/// A file a turn changed on disk.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DiskFile {
+    /// Its absolute path.
+    pub path: String,
+    pub added: usize,
+    pub removed: usize,
+    pub patch: String,
+}
+
+/// A conversation's goal (Codex's `ThreadGoal`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Goal {
+    pub objective: String,
+    /// `active`, `paused`, `blocked`, `usageLimited`, `budgetLimited`, `complete`.
+    pub status: String,
+    /// The time spent on it, as the agent last counted (seconds).
+    pub used_s: u64,
+    /// When the agent last changed it (ms since the Unix epoch).
+    pub updated_ms: u64,
+}
+
+impl Goal {
+    /// How the goal's banner names its state (Orca's
+    /// `agentSessionThreadGoalStatusLabel`); none for a goal that is done.
+    pub fn label(&self, working: bool) -> Option<&'static str> {
+        Some(match self.status.as_str() {
+            "active" if working => "Pursuing goal",
+            "active" => "Goal set",
+            "paused" => "Paused goal",
+            "blocked" => "Goal blocked",
+            "usageLimited" | "budgetLimited" => "Goal limited",
+            _ => return None,
+        })
+    }
+
+    /// The time spent on it by `now` (ms): an active goal's goes on while a
+    /// turn runs, from `turn_ms` (when it started) or when the agent last
+    /// counted (Orca's `agentSessionThreadGoalElapsedSeconds`).
+    pub fn elapsed_s(&self, now: u64, turn_ms: Option<u64>) -> u64 {
+        match turn_ms.filter(|_| self.status == "active") {
+            Some(started) => self.used_s + now.saturating_sub(started.max(self.updated_ms)) / 1000,
+            None => self.used_s,
+        }
+    }
+}
+
+/// `s` seconds as the goal banner tells them: `1h 5m`, `3m 2s`, `40s`.
+pub fn goal_time(s: u64) -> String {
+    let (h, m) = (s / 3600, s % 3600 / 60);
+    match (h, m) {
+        (0, 0) => format!("{s}s"),
+        (0, _) => format!("{m}m {}s", s % 60),
+        _ => format!("{h}h {m}m"),
+    }
+}
+
+/// A skill the agent has (Codex's `skills/list`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Skill {
+    pub name: String,
+    /// Its `SKILL.md`: a message that names it sends this.
+    pub path: String,
+    pub description: String,
+}
+
+/// The skills of `skills` that `text` names as `$name`, each once, as Codex
+/// reads a mention: it ends where a name could not go on (Orca's
+/// `pickedSkillsInText`).
+pub fn named_skills<'a>(text: &str, skills: &'a [Skill]) -> Vec<&'a Skill> {
+    let names = |name: &str| {
+        let token = format!("${name}");
+        text.match_indices(&token)
+            .any(|(at, _)| text[at + token.len()..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | ':' | '-'))))
+    };
+    let mut seen = std::collections::HashSet::new();
+    skills.iter().filter(|s| names(&s.name) && seen.insert(s.path.as_str())).collect()
+}
+
+/// A usage limit the agent hit.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LimitHit {
+    /// When it resets (ms since the Unix epoch), when the agent said.
+    pub resets_at: Option<u64>,
+    /// What the agent said of it.
+    pub text: String,
+}
+
+/// The reset of a limit the CLI told in words (`text` is a rate-limit
+/// error or a failed turn's result, never prose): `Some(None)` for a limit
+/// with no time it can be read from. As Orca reads them: older builds'
+/// "Claude AI usage limit reached|<epoch s>", and "You've hit your session
+/// limit · resets 3pm (America/New_York)", the time read on this machine's
+/// clock, the next one to come ("Nov 20, 3pm" for another day).
+pub fn limit_line(text: &str, now: chrono::DateTime<chrono::Local>) -> Option<Option<u64>> {
+    use chrono::{Datelike as _, TimeZone as _};
+    let t = text.trim();
+    if let Some(rest) = t.strip_prefix("Claude AI usage limit reached|") {
+        return Some(rest.trim().parse::<u64>().ok().map(|s| s * 1000));
+    }
+    let lower = t.to_ascii_lowercase().replace('\u{2019}', "'");
+    // "You've hit your [session |weekly |…]limit"
+    let hit = lower.strip_prefix("you've hit your ").and_then(|r| r.find("limit")).is_some_and(|at| at < 30);
+    if !hit {
+        return None;
+    }
+    let Some(after) = lower.split("resets ").nth(1) else { return Some(None) };
+    // "[mon d[, yyyy][,| at] ]h[:mm]am|pm"
+    let months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    let mut words = after.split_whitespace().peekable();
+    let mut date = None;
+    if let Some(m) = words.peek().and_then(|w| months.iter().position(|m| w.starts_with(m))) {
+        words.next();
+        let day: u32 = words.next().map(|d| d.trim_end_matches(',')).and_then(|d| d.parse().ok())?;
+        let mut year = None;
+        if let Some(y) = words.peek().and_then(|w| w.trim_end_matches(',').parse::<i32>().ok()).filter(|y| *y > 1999) {
+            year = Some(y);
+            words.next();
+        }
+        if words.peek() == Some(&"at") {
+            words.next();
+        }
+        // With no year, the next one to come: January's, seen in December.
+        let on = |y| chrono::NaiveDate::from_ymd_opt(y, m as u32 + 1, day);
+        date = match year {
+            Some(y) => on(y),
+            None => on(now.year()).filter(|d| *d >= now.date_naive() - chrono::Days::new(1)).or_else(|| on(now.year() + 1)),
+        };
+    }
+    let clock = words.next()?;
+    let (digits, pm) = match (clock.strip_suffix("pm"), clock.strip_suffix("am")) {
+        (Some(d), _) => (d, true),
+        (_, Some(d)) => (d, false),
+        _ => match words.next() {
+            Some("pm") => (clock, true),
+            Some("am") => (clock, false),
+            _ => return Some(None),
+        },
+    };
+    let (h, m) = digits.split_once(':').unwrap_or((digits, "0"));
+    let (Ok(h), Ok(m)) = (h.parse::<u32>(), m.parse::<u32>()) else { return Some(None) };
+    let hour = h % 12 + if pm { 12 } else { 0 };
+    let time = chrono::NaiveTime::from_hms_opt(hour, m, 0)?;
+    let at = |d: chrono::NaiveDate| chrono::Local.from_local_datetime(&d.and_time(time)).earliest();
+    let when = match date {
+        Some(d) => at(d),
+        None => at(now.date_naive()).filter(|w| *w > now).or_else(|| at(now.date_naive().succ_opt()?)),
+    };
+    Some(when.map(|w| w.timestamp_millis() as u64))
+}
+
+/// The reset Codex's usage-limit error names, in this machine's time: "try
+/// again at 3:05 PM." (today) or "try again at Jan 2nd, 2027 3:05 PM.". The
+/// text drops seconds, so it is the end of that minute; `None` unless it
+/// reads exactly as a time still to come (Orca's
+/// `codexUsageLimitResetFromText`).
+pub fn codex_limit_reset(text: &str, now: chrono::DateTime<chrono::Local>) -> Option<u64> {
+    use chrono::TimeZone as _;
+    let lower = text.to_ascii_lowercase();
+    let after = &lower[lower.find("try again at ")? + "try again at ".len()..];
+    let mut words = after.split_whitespace();
+    let months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
+    let first = words.next()?;
+    let (date, clock) = match months.iter().position(|m| *m == first) {
+        Some(m) => {
+            let day = words.next()?.strip_suffix(',')?;
+            let day: u32 = ["st", "nd", "rd", "th"].iter().find_map(|s| day.strip_suffix(s))?.parse().ok()?;
+            let year: i32 = words.next()?.parse().ok()?;
+            (chrono::NaiveDate::from_ymd_opt(year, m as u32 + 1, day)?, words.next()?)
+        },
+        None => (now.date_naive(), first),
+    };
+    let meridiem = words.next()?;
+    let pm = match meridiem {
+        "pm." => true,
+        "am." => false,
+        _ => return None,
+    };
+    let (h, m) = clock.split_once(':').filter(|(h, m)| h.len() <= 2 && m.len() == 2)?;
+    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    if !(1..=12).contains(&h) || m > 59 {
+        return None;
+    }
+    let time = chrono::NaiveTime::from_hms_opt(h % 12 + if pm { 12 } else { 0 }, m, 0)?;
+    let at = chrono::Local.from_local_datetime(&date.and_time(time)).earliest()?;
+    let end = at.timestamp_millis() + 60_000;
+    (end > now.timestamp_millis()).then_some(end as u64)
 }
 
 impl Transcript {
@@ -625,11 +826,25 @@ impl Transcript {
         self.agents.iter().map(|a| usize::from(a.state.live()) + a.transcript.running_agents()).sum()
     }
 
+    /// The ids of the running turn's own tool calls still running (not its
+    /// subagents'): what a steer moves to the background.
+    pub fn running_calls(&self) -> Vec<String> {
+        let turn = self.entries.iter().rposition(|e| matches!(e, Entry::TurnEnd(_))).map_or(0, |i| i + 1);
+        self.entries[turn..]
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Tool(t) if !t.done() && !t.id.is_empty() => Some(t.id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Show a message the user sends, and start a turn.
     pub fn push_user(&mut self, text: &str, images: Vec<UserImage>, id: Option<String>) {
         self.entries.push(Entry::User { text: text.to_owned(), images, at: Some(now_ms()), id });
         self.busy = true;
         self.suggestion = None;
+        self.limit = None;
         self.version += 1;
     }
 
@@ -707,6 +922,52 @@ impl Transcript {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limit_lines_say_when_they_reset() {
+        use chrono::TimeZone as _;
+        let now = chrono::Local.with_ymd_and_hms(2026, 12, 18, 14, 0, 0).unwrap();
+        let ms = |y, mo, d, h, mi| chrono::Local.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap().timestamp_millis() as u64;
+        assert_eq!(limit_line("Claude AI usage limit reached|1797422400", now), Some(Some(1_797_422_400_000)));
+        assert_eq!(limit_line("You've hit your session limit · resets 3pm (Asia/Saigon)", now), Some(Some(ms(2026, 12, 18, 15, 0))));
+        // A time already past today is tomorrow's.
+        assert_eq!(limit_line("You\u{2019}ve hit your limit · resets 9:30am", now), Some(Some(ms(2026, 12, 19, 9, 30))));
+        assert_eq!(limit_line("You've hit your weekly limit · resets Dec 21, 3pm", now), Some(Some(ms(2026, 12, 21, 15, 0))));
+        assert_eq!(limit_line("You've hit your weekly limit · resets Jan 2 at 1am", now), Some(Some(ms(2027, 1, 2, 1, 0))));
+        assert_eq!(limit_line("You've hit your limit", now), Some(None));
+        assert_eq!(limit_line("The build failed: you've hit your limit", now), None);
+        assert_eq!(limit_line("API Error: 500", now), None);
+    }
+
+    #[test]
+    fn a_message_names_skills_by_dollar() {
+        let skill = |n: &str| Skill { name: n.into(), path: format!("/s/{n}/SKILL.md"), description: String::new() };
+        let skills = [skill("review"), skill("rev"), skill("deploy")];
+        let named = |t: &str| named_skills(t, &skills).into_iter().map(|s| s.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(named("use $review now"), ["review"]);
+        assert_eq!(named("$rev, then $deploy and $deploy"), ["rev", "deploy"]);
+        assert!(named("$reviews $deploy-it review").is_empty());
+    }
+
+    #[test]
+    fn codex_limit_errors_say_when_they_reset() {
+        use chrono::TimeZone as _;
+        let now = chrono::Local.with_ymd_and_hms(2026, 11, 22, 14, 0, 0).unwrap();
+        let ms = |y, mo, d, h, mi| chrono::Local.with_ymd_and_hms(y, mo, d, h, mi, 0).unwrap().timestamp_millis() as u64;
+        let plus = "You\u{2019}ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 3:05 PM.";
+        // The text drops seconds: the end of the minute it names.
+        assert_eq!(codex_limit_reset(plus, now), Some(ms(2026, 11, 22, 15, 6)));
+        assert_eq!(codex_limit_reset("Try again at Nov 23rd, 2026 12:30 AM.", now), Some(ms(2026, 11, 23, 0, 31)));
+        assert_eq!(codex_limit_reset("Try again at Dec 1st, 2026 11:00 PM.", now), Some(ms(2026, 12, 1, 23, 1)));
+        for never in [
+            "You've hit your usage limit. Try again later.",
+            "Try again at Feb 30th, 2027 3:05 PM.",
+            "Try again at 13:05 PM.",
+            "Try again at 9:15 AM.",
+        ] {
+            assert_eq!(codex_limit_reset(never, now), None, "{never}");
+        }
+    }
 
     fn ask(id: &str) -> Entry {
         Entry::Ask(Ask {

@@ -8,6 +8,7 @@
 //!   dblclick X Y     double click there
 //!   rclick X Y       right click there
 //!   drag X1 Y1 X2 Y2 press, move and release the left button (a drag and drop)
+//!   hover X Y        move the mouse there, no button pressed
 //!   key KEYSTROKE    e.g. `escape`, `cmd-w`, `cmd-shift-g`
 //!   state            tabs, active tab, whether a dialog is open
 //!   scratch-new EXT  create and open a scratch file (as the + menu does)
@@ -25,6 +26,9 @@
 //!   pane-close PANE   split panes (indices as `state` lists them)
 //!   layout-reset                                    put the side panels back (View > Reset Layout)
 //!   resources        open the Resources card (Show Resources)
+//!   history-show     toggle the Session History panel (View > Session History)
+//!   history-state, history-resume IX chat|term, history-delete IX   its sessions;
+//!                    resume or delete (no question) one of them
 //!   part-move PART DOCK before|after|end [TARGET]   drop a side panel in a dock
 //!                    (as dragging its header does); `state` ends with `arrange …`
 //!   part-center PART PANE|PART left|right|up|down   drop a side panel beside a pane or a
@@ -41,17 +45,23 @@
 //!   term-info        its size, focus reporting, exit; tabs that rang; what runs
 //!   term-paste-path P1|P2   paste paths as a file drop does
 //!   chat-new         open a Claude chat tab (default account)
-//!   chat-open ID     open conversation ID in a chat tab (as a restored one)
+//!   chat-open ID [AGENT]   open conversation ID of AGENT (default claude) in a chat
+//!                    tab (as a restored one)
 //!   agent-new ID     open a tab running agent ID (`tern --agents` lists them)
 //!   agent-switch     show the active agent tab the other way (terminal ⇄ chat;
 //!                    `claude-switch` is its older name)
 //!   chat-send TEXT   send TEXT in the active chat tab
+//!   chat-steer TEXT  send TEXT into its running turn (⌘Enter)
 //!   chat-type TEXT   put TEXT in its message box without sending it
 //!   chat-state       the active chat's rows, busy, mode
 //!   chat-trust       trust its folder, as the question over the message box does
 //!   chat-answer allow|session|deny   answer its open permission request
 //!   chat-mode MODE   set its permission mode (`default`, `acceptEdits`, `plan`, `auto`)
 //!   chat-effort LEVEL   set its effort (one of its model's levels, as the model menu does)
+//!   chat-switch AGENT   pick agent AGENT (`codex`, ...) for its next message, as the
+//!                    model menu does (its own agent: no switch)
+//!   chat-limit MIN   show its usage-limit card, the limit resetting in MIN minutes
+//!   chat-account ID  go on as Claude account ID, as the limit card's menu does
 //!   context-state    the shown agent tab's context window, limit and handoff
 //!   context-guard LIMIT [manual]   turn its limit on (`manual`: no auto switch)
 //!   context-hand-off, context-resume   the context card's buttons
@@ -194,6 +204,19 @@ pub fn input(line: &str, window: &mut Window, cx: &mut App) -> Option<String> {
             if !hold {
                 window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button, position: to, modifiers, click_count: 1 }), cx);
             }
+            Some("ok".into())
+        },
+        // Move the mouse to X Y, no button pressed (hover).
+        "hover" => {
+            let n: Vec<f32> = parts.filter_map(|s| s.parse().ok()).collect();
+            let [x, y] = n[..] else { return Some("error: hover X Y".into()) };
+            window.draw(cx).clear(cx);
+            let position = point(px(x), px(y));
+            window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button: None, modifiers: Modifiers::default() }),
+                cx,
+            );
+            window.draw(cx).clear(cx);
             Some("ok".into())
         },
         // Release a `drag … hold` at X Y.

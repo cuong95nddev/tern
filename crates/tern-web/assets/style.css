@@ -360,6 +360,8 @@ html.keyboard #keys, html.keyboard #compose { background: var(--dock); }
 .md code { font: 0.88em Menlo, Monaco, Consolas, monospace; background: var(--raised); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
 .md pre.code { background: var(--raised); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; overflow-x: auto; }
 .md pre.code code { background: none; border: none; padding: 0; font-size: 12.5px; white-space: pre; }
+.md .mermaid { margin: 0 0 10px; padding: 12px; background: var(--raised); border: 1px solid var(--line); border-radius: 8px; overflow-x: auto; }
+.md .mermaid img { display: block; max-width: 100%; height: auto; margin: 0 auto; }
 .md blockquote { border-left: 3px solid var(--line); padding-left: 10px; color: var(--muted); }
 .md hr { border: none; border-top: 1px solid var(--line); margin: 12px 0; }
 .md .table { overflow-x: auto; }
@@ -538,6 +540,9 @@ button.danger { color: var(--bad); }
 .tpl-btn.tpl-icon-only.tpl-small { width: calc(var(--tpl-rem) * 1.5); }
 .tpl-btn.tpl-icon-only.tpl-medium, .tpl-btn.tpl-icon-only.tpl-large { width: calc(var(--tpl-rem) * 2); }
 .tpl-btn.tpl-text { padding: 0; height: auto; }
+/* gpui-kit's Checkbox: the box, then its label. */
+.tpl-checkbox { display: inline-flex; align-items: center; gap: calc(var(--tpl-rem) * 0.5); font-size: calc(var(--tpl-rem) * 0.875); cursor: default; }
+.tpl-checkbox input { margin: 0; accent-color: var(--accent, currentColor); }
 .tpl-btn .tpl-icon { font-size: var(--tpl-rem); }
 .tpl-btn.tpl-xsmall .tpl-icon { font-size: calc(var(--tpl-rem) * 0.75); }
 .tpl-btn.tpl-small .tpl-icon { font-size: calc(var(--tpl-rem) * 0.875); }

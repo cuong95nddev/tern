@@ -25,10 +25,18 @@ futures = "0.3"
 keepawake = { version = "0.6.1", default-features = false }
 image = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg", "gif"] }
 tiny-skia = "0.11"
+# Painting what is drawn on an image into it (`image_draw`).
+resvg = "0.45"
 libc = "0.2.190"
 lsp-types = "0.97"
 lyon_tessellation = "1"
+# Mermaid code blocks in the chat drawn as diagrams (SVG); no CLI, no PNG.
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 log = "0.4.34"
+# Link previews in chats: the page a link names, fetched with aws-lc (as
+# tern-web's TLS: post-quantum key exchange) and the system's roots.
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8.5"
 schemars = "1.2"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
@@ -46,6 +54,7 @@ tree-sitter-python = "0.23"
 tree-sitter-rust = "0.24"
 tree-sitter-swift = "0.7"
 tree-sitter-typescript = "0.23"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "gzip", "charset"] }
 tern-bridge = { version = "0.1.0", path = "../tern-bridge" }
 tern-agent = { path = "../tern-agent" }
 tern-chat = { path = "../tern-chat" }
@@ -57,6 +66,8 @@ tern-term = { version = "0.1.0", path = "../tern-term" }
 tern-web = { path = "../tern-web" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Dictation in chats: Apple's on-device speech recognizer and the microphone.
+gpui-kit = { version = "=0.7.3", features = ["speech"] }
 gpui-pre-macos = { version = "=0.3.9", default-features = false, features = ["window-capture"] }
 block2 = "0.6"
 objc2 = "0.6"

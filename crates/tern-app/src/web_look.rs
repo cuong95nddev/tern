@@ -85,6 +85,10 @@ pub fn build(cx: &mut App) -> Json {
     look.insert("fonts".into(), fonts.into());
     look.insert("terminal".into(), term.into());
     look.insert("dark".into(), theme.mode.is_dark().into());
+    // The chat's own settings the page follows as the tab does.
+    let agents = cx.try_global::<crate::settings::AgentsConfig>().cloned().unwrap_or_default();
+    look.insert("show_opened_prs".into(), agents.show_opened_prs.into());
+    look.insert("mermaid".into(), crate::mermaid::web_theme(cx));
     Json::Object(look)
 }
 

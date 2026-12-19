@@ -30,6 +30,14 @@ pub enum Control {
     Settings,
     /// Stop the work running as task `task_id` (a subagent, a command).
     StopTask { task_id: String },
+    /// How big its context window is (and how full): Claude names the size
+    /// otherwise only as a turn ends, and a saved conversation not at all.
+    /// Its answer is read by the context meter, not given as a reply.
+    ContextUsage,
+    /// Clear the conversation's goal (Codex's `/goal`).
+    GoalClear,
+    /// Pause its goal (`paused`) or take it up again (`active`).
+    GoalStatus { status: String },
 }
 
 /// The agent's answer to a [`Control`].

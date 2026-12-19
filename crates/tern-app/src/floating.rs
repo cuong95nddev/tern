@@ -115,6 +115,10 @@ pub fn ensure(window: &mut Window, cx: &mut App) -> Entity<Workspace> {
             },
             // Its chats don't offer it (`ChatView::set_movable`).
             WorkspaceEvent::Draft { .. } => {},
+            WorkspaceEvent::OpenSession { root, agent, id, chat } => {
+                let (root, agent, id, chat) = (root.clone(), agent.clone(), id.clone(), *chat);
+                cx.defer(move |cx| crate::main_window::open_session(root, agent, id, chat, cx));
+            },
         }),
         // The agents panels list its agents.
         cx.observe(&ws, |ws, cx| {

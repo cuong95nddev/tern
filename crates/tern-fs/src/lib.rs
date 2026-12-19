@@ -1,6 +1,7 @@
 //! Filesystem model for the explorer: lazy gitignore-aware tree, debounced
 //! watcher, git status. No UI deps.
 
+pub mod checkpoint;
 pub mod fuzzy;
 pub mod git;
 pub mod git_log;

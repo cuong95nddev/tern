@@ -163,6 +163,14 @@ impl OpenCodeDriver {
                 self.message = Some((id.to_owned(), t.entries.len() - 1));
             },
         }
+        // A message after an agent switch shows as typed once its context
+        // has come in whole (see `crate::carry`).
+        if let Some(Entry::User { text, .. }) = self.message.as_ref().and_then(|(_, i)| t.entries.get_mut(*i)) {
+            let typed = crate::carry::without_context(text);
+            if typed.len() != text.len() {
+                *text = typed.to_owned();
+            }
+        }
     }
 
     /// A prompt the daemon kept, replayed: the server tells of none it was
@@ -170,6 +178,7 @@ impl OpenCodeDriver {
     fn prompted(&mut self, t: &mut Transcript, v: &Value) {
         let blocks = v.pointer("/params/prompt").and_then(Value::as_array).into_iter().flatten();
         let text = blocks.filter_map(|b| b.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n");
+        let text = crate::carry::without_context(&text).to_owned();
         t.entries.push(Entry::User { text, images: Vec::new(), at: Some(crate::now_ms()), id: None });
         self.working(t);
     }
@@ -417,6 +426,13 @@ impl ChatDriver for OpenCodeDriver {
         None
     }
 
+    fn shift(&mut self, by: usize) {
+        if let Some((_, i)) = &mut self.message {
+            *i += by;
+        }
+        self.tools.values_mut().for_each(|i| *i += by);
+    }
+
     fn reset(&mut self) {
         *self = Self { session: self.session.take(), cwd: std::mem::take(&mut self.cwd), ..Self::default() };
     }
@@ -614,6 +630,22 @@ mod tests {
         d.fold_line(&mut t, &chunk("m", "llo"));
         d.fold_line(&mut t, &chunk("n", "again"));
         assert_eq!(t.entries.iter().map(text).collect::<Vec<_>>(), ["hello", "again"]);
+    }
+
+    #[test]
+    fn a_message_replayed_in_chunks_shows_without_a_switchs_context() {
+        let (mut d, mut t) = opened();
+        let sent = crate::carry::with_context(
+            &crate::carry::context(&[Entry::User { text: "hi".into(), images: Vec::new(), at: None, id: None }]).unwrap(),
+            "go on",
+        );
+        let (head, tail) = sent.split_at(40);
+        let chunk = |text: &str| {
+            update(json!({"sessionUpdate": "user_message_chunk", "messageId": "u", "content": {"type": "text", "text": text}}))
+        };
+        d.fold_line(&mut t, &chunk(head));
+        d.fold_line(&mut t, &chunk(tail));
+        assert_eq!(t.entries.iter().map(text).collect::<Vec<_>>(), ["go on"]);
     }
 
     #[test]

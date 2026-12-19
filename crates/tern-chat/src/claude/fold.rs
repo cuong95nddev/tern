@@ -56,6 +56,14 @@ impl ClaudeFold {
         Folder { t, f: self }.apply_line(line)
     }
 
+    /// `by` entries were put before those it folded: what it points at moved.
+    pub(crate) fn shift(&mut self, by: usize) {
+        self.blocks.values_mut().for_each(|i| *i += by);
+        self.streamed.values_mut().flat_map(|(ixs, _)| ixs.iter_mut()).for_each(|i| *i += by);
+        self.tools.values_mut().for_each(|i| *i += by);
+        self.asks.values_mut().for_each(|i| *i += by);
+    }
+
     /// Nothing streams any more.
     pub fn settle(&mut self, t: &mut Transcript) {
         Folder { t, f: self }.settle();
@@ -518,6 +526,14 @@ impl Folder<'_> {
             "rejected" => format!("The {kind} limit is reached"),
             other => format!("Rate limit: {other} ({kind})"),
         };
+        match status.as_str() {
+            "allowed" => self.t.limit = None,
+            "rejected" => {
+                let resets_at = info.and_then(|i| i.get("resetsAt")).and_then(Value::as_u64).map(|s| s * 1000);
+                self.t.limit = Some(crate::LimitHit { resets_at, text: text.clone() });
+            },
+            _ => {},
+        }
         self.t.entries.push(Entry::Notice { error: status == "rejected", text });
     }
 
@@ -895,6 +911,8 @@ impl Folder<'_> {
         if synthetic {
             return;
         }
+        // A message after an agent switch shows as typed (see `crate::carry`).
+        let text = crate::carry::without_context(text);
         self.t.entries.push(Entry::User { text: text.to_owned(), images, at: self.f.at, id: self.f.uuid.clone() });
     }
 
@@ -924,6 +942,13 @@ impl Folder<'_> {
                 },
             }
         });
+        // A turn the usage limit stopped: its line may say when it resets.
+        if let Some(said) = error.as_deref()
+            && let Some(resets_at) = crate::limit_line(said, chrono::Local::now())
+        {
+            let had = self.t.limit.take().and_then(|l| l.resets_at);
+            self.t.limit = Some(crate::LimitHit { resets_at: resets_at.or(had), text: said.trim().to_owned() });
+        }
         if let Some(path) = v.get("result").and_then(Value::as_str).and_then(tern_bridge::context::handoff_path) {
             self.t.handoff = Some(Some(path));
         }
@@ -944,6 +969,11 @@ impl Folder<'_> {
         let id = r.get("request_id").and_then(Value::as_str).unwrap_or_default();
         let body = r.get("response");
         if let Some(control) = self.f.controls.remove(id) {
+            // The meter took in its answer (see `frame`); a CLI without it
+            // names the size as the turn ends.
+            if control == crate::Control::ContextUsage {
+                return;
+            }
             let reply = control_reply(control, r);
             self.t.replies.push(reply);
             self.t.version += 1;
@@ -1286,6 +1316,7 @@ fn control_reply(control: crate::Control, r: &Value) -> crate::ControlReply {
         Control::Usage => ControlReply::Usage(usage(body)),
         Control::Rename { title } => ControlReply::Title(Some(title)),
         Control::StopTask { task_id } => ControlReply::Stopping { task_id },
+        Control::GoalClear | Control::GoalStatus { .. } => ControlReply::Failed { control, error: "Claude has no goals".into() },
         Control::Settings => {
             let is = |k: &str| body.pointer("/applied").and_then(|a| a.get(k)).and_then(Value::as_bool) == Some(true);
             ControlReply::Settings(crate::Settings {
@@ -1299,6 +1330,7 @@ fn control_reply(control: crate::Control, r: &Value) -> crate::ControlReply {
                 ultracode_available: is("ultracodeAvailable"),
             })
         },
+        Control::ContextUsage => unreachable!("the meter reads its answer"),
         Control::Title { .. } | Control::TitleFor { .. } => {
             let title = body.get("title").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
             ControlReply::Title(title.map(str::to_owned))

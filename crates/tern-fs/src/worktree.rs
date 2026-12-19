@@ -312,13 +312,21 @@ pub fn merged(repo: &Path, name: &str) -> bool {
     git(repo).args(["merge-base", "--is-ancestor", &format!("refs/heads/{name}"), "HEAD"]).status().is_ok_and(|s| s.success())
 }
 
-/// How many commits checkout `path` has that no remote has: what removing
-/// it, and its branch, would lose but for the commits merged elsewhere. 0
-/// when git can't tell.
-pub fn unpushed(path: &Path) -> usize {
+/// How many commits checkout `path` has that no remote has. With
+/// `only_here`, only those no other local branch has either: what a
+/// worktree alone holds (one made from an unpushed branch holds none of its
+/// commits). 0 when git can't tell.
+pub fn unpushed(path: &Path, only_here: bool) -> usize {
+    let own = if only_here { branch_of(path) } else { None };
     run({
         let mut c = git(path);
         c.args(["rev-list", "--count", "HEAD", "--not", "--remotes"]);
+        if only_here {
+            if let Some(b) = &own {
+                c.arg(format!("--exclude={b}"));
+            }
+            c.arg("--branches");
+        }
         c
     })
     .ok()
@@ -582,5 +590,22 @@ mod tests {
         create(r, &wt, "work", None).unwrap();
         assert!(wt.join("b.txt").exists());
         assert!(create(r, &place.path().join("v"), "work2", Some("nope")).is_err());
+    }
+
+    #[test]
+    fn a_worktree_holds_only_the_unpushed_commits_of_its_own() {
+        let d = repo();
+        let r = d.path();
+        // No remote: main's one commit is unpushed.
+        assert_eq!(unpushed(r, false), 1);
+        let place = tempfile::tempdir().unwrap();
+        let wt = place.path().join("w");
+        create(r, &wt, "work", None).unwrap();
+        assert_eq!(unpushed(&wt, false), 1);
+        assert_eq!(unpushed(&wt, true), 0, "main has that commit too");
+        fs::write(wt.join("b.txt"), "b").unwrap();
+        git_ok(&wt, &["add", "."]);
+        git_ok(&wt, &["commit", "-q", "-m", "two"]);
+        assert_eq!(unpushed(&wt, true), 1);
     }
 }

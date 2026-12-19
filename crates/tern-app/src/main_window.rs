@@ -169,6 +169,17 @@ pub fn refresh_agents(cx: &mut App) {
     }
 }
 
+/// Goes on with a saved session (Session History) in the first window, in
+/// the workspace of its folder `root`: for the floating workspace, which has
+/// no window of its own.
+pub fn open_session(root: PathBuf, agent: String, id: String, chat: bool, cx: &mut App) {
+    let Some((handle, main)) = windows(cx).into_iter().next() else { return };
+    let _ = handle.update(cx, |_, window, cx| {
+        window.activate_window();
+        main.update(cx, |m, cx| m.open_session(root, &agent, &id, chat, window, cx));
+    });
+}
+
 /// Opens `url` in a browser tab of workspace `ws` (any window's active one
 /// when `None` or not open), brought to the front. Whether some window took
 /// it.
@@ -1389,6 +1400,26 @@ impl MainWindow {
         self.insert(ws, at, window, cx);
     }
 
+    /// Go on with `agent`'s saved conversation `id` in the workspace of
+    /// folder `root` (opened when no window has it), in a chat tab or a
+    /// terminal tab (Session History).
+    fn open_session(&mut self, root: PathBuf, agent: &str, id: &str, chat: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_folder(root.clone(), window, cx);
+        let root = dunce::canonicalize(&root).unwrap_or(root);
+        if let Some(ix) = self.slots.iter().position(|s| s.ws.read(cx).root() == root) {
+            self.hide_floating(window, cx);
+            let ws = self.slots[ix].ws.clone();
+            ws.update(cx, |w, cx| w.open_saved_session(agent, id, chat, window, cx));
+            return;
+        }
+        // Another window has it, and came forward.
+        for (handle, main) in windows(cx) {
+            let Some(ws) = main.read(cx).slots.iter().find(|s| s.ws.read(cx).root() == root).map(|s| s.ws.clone()) else { continue };
+            let _ = handle.update(cx, |_, window, cx| ws.update(cx, |w, cx| w.open_saved_session(agent, id, chat, window, cx)));
+            return;
+        }
+    }
+
     /// Open `root` as a new workspace here, in its place (see
     /// [`Self::place_for`]), leaving the shown one shown.
     fn add_folder(&mut self, root: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -1429,6 +1460,7 @@ impl MainWindow {
                 this.changed(cx)
             },
             WorkspaceEvent::Draft { chat, ask } => this.move_draft(ws.clone(), chat.clone(), ask.clone(), window, cx),
+            WorkspaceEvent::OpenSession { root, agent, id, chat } => this.open_session(root.clone(), agent, id, *chat, window, cx),
         });
         // The agents panel shows its tabs' titles and activity.
         let agents = self.agents.clone();
@@ -2975,6 +3007,10 @@ impl MainWindow {
                 "reveal" => {
                     let root = root.clone();
                     return Some(Rc::new(move |_, _, cx| cx.reveal_path(&root)));
+                },
+                "project_settings" => {
+                    let root = root.clone();
+                    return Some(Rc::new(move |_, _, cx| crate::settings_window::open_project(root.clone(), cx)));
                 },
                 "new_worktree" => {
                     let root = root.clone();

@@ -475,6 +475,13 @@ fn open_menu(
                 };
                 build(menu, window, cx)
             });
+            // A builder that adds nothing opens nothing: the trigger has no
+            // menu where it was pressed.
+            if menu.read(cx).is_empty() {
+                shared_state.borrow_mut().open = false;
+                window.refresh();
+                return;
+            }
             let trigger_focus_handle = shared_state.borrow().trigger_focus_handle.clone();
             menu.update(cx, |menu, cx| {
                 menu.set_trigger_focus(trigger_focus_handle, cx);

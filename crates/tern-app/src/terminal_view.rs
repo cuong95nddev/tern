@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::Path;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,7 @@ use tern_term::{SpawnConfig, TermEvent, TermSize};
 
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 
 use crate::links::{self, Link};
 use crate::platform::bind;
@@ -386,6 +388,8 @@ pub struct TerminalView {
     /// goes down or the text changes.
     mouse_pos: Option<Point<Pixels>>,
     hover_link: Option<HoverLink>,
+    /// A line to run once the terminal is reached (`run_line`).
+    pending_line: Option<String>,
     /// Paths looked up for links and where they resolved (newest last), so
     /// moving over the same words doesn't search the disk again. Dropped
     /// when ⌘ goes down: files may have come or gone since.
@@ -592,6 +596,7 @@ impl TerminalView {
             mouse_button_down: None,
             mouse_pos: None,
             hover_link: None,
+            pending_line: None,
             resolved: RefCell::new(Vec::new()),
             unresolved: RefCell::new(None),
             resolving: None,
@@ -746,7 +751,14 @@ impl TerminalView {
     ) {
         self.attach = None;
         match client {
-            Ok(client) => self.session = Some(client.open(open, cfg.size, cfg.scrollback, sink)),
+            Ok(client) => {
+                let s = client.open(open, cfg.size, cfg.scrollback, sink);
+                // A line asked for before (`run_line`): the shell reads it once it starts.
+                if let Some(line) = self.pending_line.take() {
+                    s.write(format!("{}\r", sanitize_paste(line.trim_end())).into_bytes());
+                }
+                self.session = Some(s);
+            },
             Err(err) => {
                 log::error!("background server unavailable: {err}");
                 self.exited = Some(None);
@@ -1557,6 +1569,45 @@ impl TerminalView {
         self.write_input(edit.bytes().to_vec(), cx);
     }
 
+    /// The right-click menu (Orca's): Copy, Paste, and "Add to chat" for the
+    /// selection. None while the program takes the mouse (Shift bypasses it).
+    fn context_menu(me: &WeakEntity<Self>, menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenu {
+        let Some(this) = me.upgrade() else { return menu };
+        let shift = window.modifiers().shift;
+        let (taken, selected) = {
+            let v = this.read(cx);
+            let taken = !shift && mouse::wants(v.mode(), MouseAction::Press, mouse::MouseButton::Right);
+            let selected = v.session.as_ref().and_then(|s| s.term().lock().selection_to_string()).filter(|t| !t.trim().is_empty());
+            (taken, selected)
+        };
+        if taken {
+            return menu;
+        }
+        let me = me.clone();
+        let sel = selected.clone();
+        let items: crate::template::MenuItems = Rc::new(move |name, _| {
+            let (me, sel) = (me.clone(), sel.clone());
+            match name {
+                "copy" => Some(Rc::new(move |_, _, cx: &mut App| {
+                    if let Some(t) = &sel {
+                        cx.write_to_clipboard(ClipboardItem::new_string(t.clone()));
+                    }
+                })),
+                "paste" => Some(Rc::new(move |_, window: &mut Window, cx: &mut App| {
+                    let _ = me.update(cx, |v, cx| v.paste(&Paste, window, cx));
+                })),
+                "quote" => Some(Rc::new(move |_, window: &mut Window, cx: &mut App| {
+                    if let Some(t) = &sel {
+                        window.dispatch_action(Box::new(crate::chat_view::QuoteInChat(t.clone().into())), cx);
+                    }
+                })),
+                _ => None,
+            }
+        });
+        let scope = crate::template::Scope::new("terminal-menu").var("selected", selected.is_some()).var("can_quote", selected.is_some());
+        crate::template::menu("menu.terminal", scope, menu, items, window, cx)
+    }
+
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
         let Some(s) = &self.session else { return };
         if let Some(text) = s.term().lock().selection_to_string() {
@@ -1630,6 +1681,17 @@ impl TerminalView {
     fn drop_paths(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         self.paste_paths(paths.paths(), cx);
+    }
+
+    /// Run `command` in the shell as if typed: now, or once the terminal is
+    /// reached (a new tab's isn't yet).
+    pub fn run_line(&mut self, command: &str, cx: &mut Context<Self>) {
+        if self.session.is_none() {
+            self.pending_line = Some(command.to_owned());
+            return;
+        }
+        self.paste_text(command.trim_end(), cx);
+        self.write_input(b"\r".to_vec(), cx);
     }
 
     pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -2147,6 +2209,7 @@ impl TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let me = cx.entity().downgrade();
         if let Some(s) = &self.session {
             s.take_wakeup();
         }
@@ -2211,6 +2274,10 @@ impl Render for TerminalView {
                 .on_drop(cx.listener(Self::drop_paths))
                 .on_scroll_wheel(cx.listener(Self::scroll_wheel))
                 .cursor(if self.hover_link.is_some() || self.hover_image { CursorStyle::PointingHand } else { CursorStyle::IBeam })
+                .context_menu({
+                    let me = me.clone();
+                    move |menu, window, cx| Self::context_menu(&me, menu, window, cx)
+                })
                 .into_any_element(),
             // The field lets Escape through when it has nothing to undo.
             ("find", crate::template::Framed::Box(d)) => {

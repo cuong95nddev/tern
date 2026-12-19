@@ -37,6 +37,63 @@ pub enum Open {
     DiffAll(usize),
     /// A group of subagents' cards, by its first call.
     Agents(usize),
+    /// All of a long message the user sent, by its entry.
+    Message(usize),
+    /// The pull requests a turn opened, listed, by the turn's first entry.
+    PullRequests(usize),
+}
+
+/// A user message longer than this many lines (or chars) is shown folded,
+/// with "Show more" (T3 Code's and Orca's).
+pub const FOLD_LINES: usize = 12;
+pub const FOLD_CHARS: usize = 1200;
+
+/// A notice that marks where the conversation turned (compacted, forked
+/// from another): drawn as a divider across it, as T3 Code's and Orca's.
+pub fn is_divider(text: &str) -> bool {
+    ["Context compacted", "Conversation compacted", "Forked from ", "Switched from "].iter().any(|p| text.starts_with(p))
+}
+
+/// The start of `text` a folded message shows, when it is long enough to fold.
+pub fn folded(text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= FOLD_LINES && text.chars().count() <= FOLD_CHARS {
+        return None;
+    }
+    let head = lines[..lines.len().min(FOLD_LINES)].join("\n");
+    let head: String = head.chars().take(FOLD_CHARS).collect();
+    Some(format!("{}\u{2026}", head.trim_end()))
+}
+
+/// A message the user typed, as the Markdown that draws it: each line
+/// break kept as they wrote it, outside code fences (Orca draws user
+/// messages through remark-breaks). A line that goes on in the next gets
+/// a hard break (two trailing spaces).
+pub fn user_markdown(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = String::with_capacity(text.len() + lines.len() * 2);
+    // The fence open: its character and length (a closing one is as long or longer).
+    let mut fence: Option<(char, usize)> = None;
+    for (n, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        let run = |c: char| trimmed.chars().take_while(|&x| x == c).count();
+        let marker = ['`', '~'].into_iter().map(|c| (c, run(c))).find(|&(_, len)| len >= 3);
+        match (fence, marker) {
+            (None, Some(m)) => fence = Some(m),
+            (Some((c, len)), Some((mc, mlen))) if c == mc && mlen >= len && trimmed[mlen..].trim().is_empty() => fence = None,
+            _ => {},
+        }
+        out.push_str(line);
+        let inside = fence.is_some() || marker.is_some();
+        let goes_on = lines.get(n + 1).is_some_and(|next| !next.trim().is_empty());
+        if !inside && goes_on && !line.trim().is_empty() && !line.ends_with("  ") && !line.ends_with('\\') {
+            out.push_str("  ");
+        }
+        if n + 1 < lines.len() {
+            out.push('\n');
+        }
+    }
+    out
 }
 
 impl Open {
@@ -53,6 +110,8 @@ impl Open {
             Open::DiffFile(i, n) => format!("DiffFile:{i}:{n}"),
             Open::DiffAll(i) => format!("DiffAll:{i}"),
             Open::Agents(i) => format!("Agents:{i}"),
+            Open::Message(i) => format!("Message:{i}"),
+            Open::PullRequests(i) => format!("PullRequests:{i}"),
         }
     }
 
@@ -73,6 +132,8 @@ impl Open {
             "DiffFile" => Open::DiffFile(i, n()?),
             "DiffAll" => Open::DiffAll(i),
             "Agents" => Open::Agents(i),
+            "Message" => Open::Message(i),
+            "PullRequests" => Open::PullRequests(i),
             _ => return None,
         };
         parts.next().is_none().then_some(open)
@@ -87,6 +148,9 @@ pub struct TurnFile {
     pub removed: usize,
     /// The tool calls that changed it, in order.
     pub edits: Vec<usize>,
+    /// Its diff from the turn's snapshots, for a file no edit call changed
+    /// (a command did).
+    pub patch: Option<String>,
 }
 
 /// The file that `entry`, a tool call that ran, changed.
@@ -165,6 +229,11 @@ pub enum Row {
     Activity,
     /// The files a finished turn changed, by the turn's first entry.
     Diff(usize),
+    /// The pull requests a finished turn's commands opened
+    /// ([`crate::pull_requests`]), by the turn's first entry: Orca's
+    /// "Opened tern#12" line. [`Look::row`] gives it no template: the front
+    /// end reads their state and draws it.
+    PullRequests(usize),
     /// A message waiting for the running turn to end, by its place in the
     /// queue: a dashed bubble at the end, as T3 Code shows it. [`build`]
     /// makes none: the front end that keeps a queue appends them.
@@ -253,6 +322,9 @@ pub fn build(t: &Transcript, open: &HashSet<Open>) -> Vec<Row> {
             }
             latest_holder = Some(from + at);
         }
+        if !running && ended.is_some() && !crate::pull_requests::turn_prs(t, body..end).is_empty() {
+            rows.push(Row::PullRequests(body));
+        }
         if diff {
             rows.push(Row::Diff(body));
         }
@@ -277,7 +349,7 @@ pub fn build(t: &Transcript, open: &HashSet<Open>) -> Vec<Row> {
 /// order first changed.
 pub fn turn_files(t: &Transcript, range: Range<usize>) -> Vec<TurnFile> {
     let mut files: Vec<TurnFile> = Vec::new();
-    for i in range {
+    for i in range.clone() {
         let Some(entry @ Entry::Tool(tool)) = t.entries.get(i) else { continue };
         let Some(path) = edited(entry) else { continue };
         let Some(patch) = summary::patch(tool) else { continue };
@@ -288,7 +360,24 @@ pub fn turn_files(t: &Transcript, range: Range<usize>) -> Vec<TurnFile> {
                 f.removed += removed;
                 f.edits.push(i);
             },
-            None => files.push(TurnFile { path: path.to_owned(), added, removed, edits: vec![i] }),
+            None => files.push(TurnFile { path: path.to_owned(), added, removed, edits: vec![i], patch: None }),
+        }
+    }
+    // The files the snapshots saw change that no edit call did.
+    let id = t.entries[..range.start.min(t.entries.len())].iter().rev().find_map(|e| match e {
+        Entry::User { id, .. } => Some(id.clone()),
+        _ => None,
+    });
+    for d in id.flatten().and_then(|id| t.disk.get(&id)).into_iter().flatten() {
+        let same = |f: &TurnFile| d.path == f.path || d.path.ends_with(&format!("/{}", f.path.trim_start_matches("./")));
+        if !files.iter().any(same) {
+            files.push(TurnFile {
+                path: d.path.clone(),
+                added: d.added,
+                removed: d.removed,
+                edits: Vec::new(),
+                patch: Some(d.patch.clone()),
+            });
         }
     }
     files
@@ -471,6 +560,16 @@ impl From<&str> for Var {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Vars(pub Vec<(&'static str, Var)>);
 
+/// A cited passage as its card shows it (T3 Code's `AssistantCitationEmbed`):
+/// the passage on its lines, the comment under it.
+fn citation_vars(c: &crate::citations::Citation) -> Vars {
+    let comment = c.comment.clone().unwrap_or_default();
+    Vars::default()
+        .var("quote", c.text.split_whitespace().collect::<Vec<_>>().join(" "))
+        .var("has_comment", !comment.is_empty())
+        .var("comment", comment)
+}
+
 impl Vars {
     pub fn var(mut self, name: &'static str, v: impl Into<Var>) -> Self {
         self.0.push((name, v.into()));
@@ -511,15 +610,29 @@ impl Look<'_> {
         Some(match row {
             Row::User(i) => {
                 let Entry::User { text, images, at, .. } = entries.get(*i)? else { return None };
+                // The chats it attached show by their titles, not their
+                // envelope; the passages it cites as cards.
+                let (text, _, citations) = crate::attached::shown(text);
+                let text = text.as_str();
                 let (time, _) = message_time(*at);
+                let folded = folded(text);
+                let opened = open(Open::Message(*i));
+                let shown = match &folded {
+                    Some(head) if !opened => head.as_str(),
+                    _ => text,
+                };
                 (
                     "chat.user",
                     Vars::default()
                         .var("time", time)
                         .var("busy", self.t.busy)
-                        .var("text", text.as_str())
+                        .var("text", shown)
+                        .var("foldable", folded.is_some())
+                        .var("open", opened)
                         .var("has_text", !text.trim().is_empty())
-                        .var("has_images", !images.is_empty()),
+                        .var("has_images", !images.is_empty())
+                        .var("has_citations", !citations.is_empty())
+                        .list("citations", citations.iter().map(citation_vars).collect()),
                 )
             },
             Row::Bar { user, bar } => {
@@ -673,7 +786,10 @@ impl Look<'_> {
             Row::Notice(i) => {
                 let Entry::Notice { text, error } = entries.get(*i)? else { return None };
                 // Plain text: the CLI marks names up (`haiku`).
-                ("chat.notice", Vars::default().var("text", text.replace('`', "")).var("error", *error))
+                (
+                    "chat.notice",
+                    Vars::default().var("text", text.replace('`', "")).var("error", *error).var("divider", !*error && is_divider(text)),
+                )
             },
             Row::Raw(i) => {
                 let Entry::Raw { title, body } = entries.get(*i)? else { return None };
@@ -730,7 +846,7 @@ impl Look<'_> {
                         .var("open", open(Open::Agents(ixs[0]))),
                 )
             },
-            Row::Elicit(_) | Row::Queued(_) | Row::QueueMore => return None,
+            Row::Elicit(_) | Row::Queued(_) | Row::QueueMore | Row::PullRequests(_) => return None,
         })
     }
 }
@@ -1200,21 +1316,35 @@ pub fn message_time(at: Option<u64>) -> (String, String) {
     let Some(when) = at.and_then(|ms| chrono::DateTime::from_timestamp_millis(ms as i64)) else { return Default::default() };
     let when = when.with_timezone(&chrono::Local).naive_local();
     let today = chrono::Local::now().date_naive();
-    (time_label(when, today), when.format("%A, %B %-d, %Y at %-I:%M:%S %p").to_string())
+    let full =
+        if HOUR24.load(std::sync::atomic::Ordering::Relaxed) { "%A, %B %-d, %Y at %H:%M:%S" } else { "%A, %B %-d, %Y at %-I:%M:%S %p" };
+    (time_label(when, today), when.format(full).to_string())
+}
+
+/// Times read on a 24-hour clock (the system's setting, as Orca's locale
+/// clock): `14:06`, not `2:06 PM`.
+static HOUR24: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_hour24(on: bool) {
+    HOUR24.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn clock() -> &'static str {
+    if HOUR24.load(std::sync::atomic::Ordering::Relaxed) { "%H:%M" } else { "%-I:%M %p" }
 }
 
 pub fn time_label(when: chrono::NaiveDateTime, today: chrono::NaiveDate) -> String {
     use chrono::Datelike as _;
-    let time = when.format("%-I:%M %p");
+    let time = when.format(clock());
     let day = when.date();
     if day == today {
         time.to_string()
     } else if today.pred_opt() == Some(day) {
         format!("Yesterday {time}")
     } else if day.year() == today.year() {
-        when.format("%b %-d, %-I:%M %p").to_string()
+        when.format(&format!("%b %-d, {}", clock())).to_string()
     } else {
-        when.format("%b %-d, %Y, %-I:%M %p").to_string()
+        when.format(&format!("%b %-d, %Y, {}", clock())).to_string()
     }
 }
 
@@ -1240,6 +1370,15 @@ mod tests {
 
     fn user(text: &str) -> Entry {
         Entry::User { text: text.into(), images: Vec::new(), at: None, id: None }
+    }
+
+    #[test]
+    fn a_user_message_keeps_its_line_breaks_but_in_code() {
+        assert_eq!(user_markdown("one\ntwo\n\nthree"), "one  \ntwo\n\nthree");
+        assert_eq!(user_markdown("say\n```\na\nb\n```\nend"), "say  \n```\na\nb\n```\nend");
+        assert_eq!(user_markdown("~~~~\nx\n~~~\ny\n~~~~"), "~~~~\nx\n~~~\ny\n~~~~");
+        assert_eq!(user_markdown("kept  \nback\\\nslash"), "kept  \nback\\\nslash");
+        assert_eq!(user_markdown("- a\n- b"), "- a  \n- b");
     }
 
     fn text(text: &str) -> Entry {
@@ -1348,6 +1487,21 @@ mod tests {
     fn a_running_turn_shows_its_work_and_a_working_bar() {
         let t = transcript(vec![user("hi"), ran("Bash", json!({"command": "ls"}))], true);
         assert_eq!(build(&t, &HashSet::new()), vec![Row::User(0), Row::Bar { user: 0, bar: Bar::Working }, Row::Run(vec![1])]);
+    }
+
+    #[test]
+    fn a_turn_that_opened_a_pull_request_shows_it_before_its_diff() {
+        let mut edit = Tool::new("Write".into(), json!({"file_path": "src/a.rs", "content": "x\n"}));
+        edit.result = Some("ok".into());
+        let mut create = Tool::new("Bash".into(), json!({"command": "git push -u origin HEAD && gh pr create --fill"}));
+        create.result = Some("https://github.com/acme/tern/pull/12\n".into());
+        let t = transcript(vec![user("open a pr"), Entry::Tool(edit), Entry::Tool(create), text("opened"), end(10)], false);
+        let rows = build(&t, &HashSet::new());
+        assert_eq!(&rows[rows.len() - 2..], [Row::PullRequests(1), Row::Diff(1)]);
+        // Not while the turn runs.
+        let t = transcript(t.entries[..3].to_vec(), true);
+        assert!(!build(&t, &HashSet::new()).contains(&Row::PullRequests(1)));
+        assert_eq!(Open::parse(&Open::PullRequests(3).key()), Some(Open::PullRequests(3)));
     }
 
     #[test]

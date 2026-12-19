@@ -99,10 +99,13 @@ fn agent_shells_are_the_commands_run_in_groups_of_their_own() {
     let out = std::env::temp_dir().join(format!("tern-shell-out-{}", std::process::id()));
     let script = format!("set -m; /bin/sh -c 'sleep 3; true' > '{}' 2>&1 & wait", out.display());
     let (s, _rx) = spawn("/bin/sh", &["-c", &script]);
+    // Right after the fork, before it execs, the job's process is in its own
+    // group already but still carries the outer shell's command line: wait
+    // for the exec.
     let mut shells = Vec::new();
     for _ in 0..50 {
         shells = s.agent_shells();
-        if !shells.is_empty() {
+        if shells.iter().any(|sh| sh.command == "sleep 3; true") {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));

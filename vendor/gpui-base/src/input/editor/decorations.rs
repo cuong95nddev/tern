@@ -82,7 +82,7 @@ impl TextDecoration {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct DecorationCollectionId(usize);
+pub(super) struct DecorationCollectionId(usize);
 
 /// An independently managed collection of [`TextDecoration`]s.
 ///
@@ -551,6 +551,27 @@ impl InputBaseState<EditorMode> {
             state: cx.entity().downgrade(),
             id,
         }
+    }
+}
+
+/// Tern: a textarea's decorations, which its owner sets as a whole (the
+/// chat box's code-block colors). They slide with edits as a code editor's
+/// do, until set again.
+impl InputBaseState<super::TextareaMode> {
+    /// Replace the textarea's decorations. Ranges are UTF-8 byte offsets
+    /// into [`Self::value`].
+    pub fn set_decorations(&mut self, decorations: Vec<TextDecoration>, cx: &mut Context<Self>) {
+        let decorations = normalize(&self.text, decorations);
+        if decorations.is_empty() && self.extras.collection.is_none() {
+            return;
+        }
+        match self.extras.collection {
+            Some(id) => {
+                self.extras.decorations.set(id, decorations);
+            },
+            None => self.extras.collection = Some(self.extras.decorations.create(decorations)),
+        }
+        cx.notify();
     }
 }
 

@@ -25,6 +25,11 @@ const USAGE_DESCRIPTION_KEY: &str = "NSSpeechRecognitionUsageDescription";
 const NO_SPEECH_DOMAIN: &str = "kAFAssistantErrorDomain";
 const NO_SPEECH_CODE: isize = 1110;
 
+/// The error `SFSpeechRecognizer` reports when Siri and Dictation are turned
+/// off in System Settings: no recognizer works until the user turns them on.
+const DISABLED_DOMAIN: &str = "kLSRErrorDomain";
+const DISABLED_CODE: isize = 201;
+
 pub(super) struct PlatformRecognizer {
     /// `None` when the locale has no recognizer or the application cannot ask
     /// for access.
@@ -407,6 +412,8 @@ impl Recognition {
                     let hypothesis = std::mem::take(&mut self.hypothesis);
                     self.commit(&hypothesis, cx);
                     self.sink.finish(cx);
+                } else if domain == DISABLED_DOMAIN && code == DISABLED_CODE {
+                    self.sink.error(SpeechError::Unsupported, cx);
                 } else {
                     self.sink.error(
                         SpeechError::recognizer(anyhow!("{message} ({domain} {code})")),

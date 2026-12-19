@@ -23,6 +23,9 @@ pub(crate) type CodeBlockActionsFn =
 
 /// Whether a code block wraps its long lines (else they scroll sideways).
 pub(crate) type CodeBlockWrapFn = dyn Fn(&CodeBlock, &App) -> bool + Send + Sync;
+/// What a code block shows in place of its text (a diagram drawn from it),
+/// or None to show the text. Vendored for Tern.
+pub(crate) type CodeBlockBodyFn = dyn Fn(&CodeBlock, &mut Window, &mut App) -> Option<AnyElement> + Send + Sync;
 
 pub(crate) type CodeBlockHighlighterFn =
     dyn Fn(&CodeBlock) -> Vec<(Range<usize>, gpui::HighlightStyle)> + Send + Sync;
@@ -106,6 +109,53 @@ pub(crate) type LinkClickHandlerFn =
 /// may hold a `ScrollHandle`.
 pub(crate) type RevealHandlerFn = dyn Fn(Bounds<Pixels>, &mut Window, &mut App);
 
+/// The link under the last right mouse press on Markdown text, with where
+/// it was pressed: a context menu opened by that press reads it with
+/// [`right_clicked_link`] (Tern: link rows in the chat's menu).
+#[derive(Default)]
+pub(crate) struct RightClickedLink(pub Option<(gpui::Point<Pixels>, SharedString)>);
+
+impl gpui::Global for RightClickedLink {}
+
+/// The URL of the link the mouse was pressed on with the right button, if
+/// that press is where the mouse is now.
+pub fn right_clicked_link(window: &Window, cx: &App) -> Option<SharedString> {
+    let (at, url) = cx.try_global::<RightClickedLink>()?.0.clone()?;
+    (at == window.mouse_position()).then_some(url)
+}
+
+/// Tern: the link the mouse is over in a text view, for a card previewing
+/// it (the chat's link peeks): its URL, the box of its line under the mouse
+/// (window coordinates), and the text element it is in. Set as the mouse
+/// enters a link, cleared as it leaves it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoverLink {
+    pub url: SharedString,
+    pub bounds: gpui::Bounds<Pixels>,
+    pub window: gpui::AnyWindowHandle,
+    /// The view the text is in, and where the link starts in its element.
+    pub(crate) key: (gpui::EntityId, usize),
+}
+
+#[derive(Default)]
+pub(crate) struct HoveredLink(pub Option<HoverLink>);
+
+impl gpui::Global for HoveredLink {}
+
+/// The link the mouse is over in a text view now, if any.
+pub fn hovered_link(cx: &App) -> Option<HoverLink> {
+    cx.try_global::<HoveredLink>()?.0.clone()
+}
+
+/// Calls `f` whenever the hovered link changes (see [`hovered_link`]).
+pub fn observe_hovered_link<V: 'static>(
+    cx: &mut gpui::Context<V>,
+    f: impl FnMut(&mut V, &mut gpui::Context<V>) + 'static,
+) -> gpui::Subscription {
+    cx.default_global::<HoveredLink>();
+    cx.observe_global::<HoveredLink>(f)
+}
+
 pub(crate) fn handle_link_click(
     handler: &Option<Arc<LinkClickHandlerFn>>,
     url: SharedString,
@@ -156,6 +206,7 @@ pub struct TextView {
     max_lines: Option<usize>,
     code_block_actions: Option<Arc<CodeBlockActionsFn>>,
     code_block_wrap: Option<Arc<CodeBlockWrapFn>>,
+    code_block_body: Option<Arc<CodeBlockBodyFn>>,
     code_block_highlighter: Option<Arc<CodeBlockHighlighterFn>>,
     table_actions: Option<Arc<TableActionsFn>>,
     link_click_handler: Option<Arc<LinkClickHandlerFn>>,
@@ -204,6 +255,7 @@ impl TextView {
             max_lines: None,
             code_block_actions: None,
             code_block_wrap: None,
+            code_block_body: None,
             code_block_highlighter: None,
             table_actions: None,
             link_click_handler: None,
@@ -229,6 +281,7 @@ impl TextView {
             max_lines: None,
             code_block_actions: None,
             code_block_wrap: None,
+            code_block_body: None,
             code_block_highlighter: None,
             table_actions: None,
             link_click_handler: None,
@@ -254,6 +307,7 @@ impl TextView {
             max_lines: None,
             code_block_actions: None,
             code_block_wrap: None,
+            code_block_body: None,
             code_block_highlighter: None,
             table_actions: None,
             link_click_handler: None,
@@ -361,6 +415,17 @@ impl TextView {
         F: Fn(&CodeBlock, &App) -> bool + Send + Sync + 'static,
     {
         self.code_block_wrap = Some(Arc::new(f));
+        self
+    }
+
+    /// Draws a code block as something else (a Mermaid block as its
+    /// diagram): what `f` gives shows in place of the block's text, inside
+    /// its box and under its actions; None keeps the text.
+    pub fn code_block_body<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&CodeBlock, &mut Window, &mut App) -> Option<AnyElement> + Send + Sync + 'static,
+    {
+        self.code_block_body = Some(Arc::new(f));
         self
     }
 
@@ -701,6 +766,7 @@ impl Element for TextView {
             }
             state.code_block_actions = self.code_block_actions.clone();
             state.code_block_wrap = self.code_block_wrap.clone();
+            state.code_block_body = self.code_block_body.clone();
             state.code_block_highlighter = code_block_highlighter;
             state.table_actions = self.table_actions.clone();
             state.link_click_handler = self.link_click_handler.clone();

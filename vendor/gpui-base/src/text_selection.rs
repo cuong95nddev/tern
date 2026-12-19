@@ -204,6 +204,21 @@ impl TextSelectionSnapshot {
     }
 }
 
+/// The ends of a window's selection as painted: see [`TextSelection::ends`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextSelectionEnds {
+    /// The caret bounds before the first selected character.
+    pub start: Bounds<Pixels>,
+    /// The caret bounds after the last selected character.
+    pub end: Bounds<Pixels>,
+    /// Whether the start lies inside its owner's viewport.
+    pub start_visible: bool,
+    /// Whether the end lies inside its owner's viewport.
+    pub end_visible: bool,
+    /// Whether the pointer still drags it.
+    pub selecting: bool,
+}
+
 /// Retained element state proving a participant is still in the window.
 ///
 /// A participant reports its geometry from `paint`, which a cached view
@@ -1096,14 +1111,22 @@ struct TouchSelection {
 }
 
 impl TouchSelection {
+    /// Whether a press at `position` lands on a handle or on a menu over
+    /// the selection. A menu counts whether the selection was made by touch
+    /// or with a pointer: one shown over a pointer selection registers too.
     fn covers(&self, position: Point<Pixels>) -> bool {
-        self.active
-            && self
-                .ui_bounds
-                .iter()
-                .chain(&self.previous_ui_bounds)
-                .chain(self.handle_bounds.values().flatten())
-                .any(|bounds| bounds.contains(&position))
+        let on_menu = self
+            .ui_bounds
+            .iter()
+            .chain(&self.previous_ui_bounds)
+            .any(|bounds| bounds.contains(&position));
+        on_menu
+            || (self.active
+                && self
+                    .handle_bounds
+                    .values()
+                    .flatten()
+                    .any(|bounds| bounds.contains(&position)))
     }
 
     /// Whether the handles or the menu were painted in either of the last
@@ -1413,7 +1436,8 @@ impl WindowSelectionState {
         }
         // The handles sit on the painted ends; when those moved — a scroll, a
         // reflow, a select-all — whoever draws the handles needs to know.
-        let edges_moved = self.touch.active
+        let watched = self.touch.active || (!self.is_selecting && self.anchor.is_some());
+        let edges_moved = watched
             && self
                 .participants
                 .get_mut()
@@ -1431,7 +1455,11 @@ impl WindowSelectionState {
         );
         self.publish_snapshots(cx);
         if edges_moved {
-            self.touch_changed(cx);
+            if self.touch.active {
+                self.touch_changed(cx);
+            } else {
+                self.selection_changed(cx);
+            }
         }
     }
 
@@ -1460,6 +1488,7 @@ impl WindowSelectionState {
         }
         self.stop_anchor_auto_scroll(cx);
         self.publish_snapshots(cx);
+        self.selection_changed(cx);
     }
 
     /// Clears both window selection and every participant's local selection.
@@ -1469,6 +1498,9 @@ impl WindowSelectionState {
     }
 
     fn clear_state(&mut self, cx: &mut App) -> Vec<ClearHandler> {
+        if self.anchor.is_some() {
+            self.selection_changed(cx);
+        }
         self.stop_anchor_auto_scroll(cx);
         self.anchor = None;
         self.cursor = None;
@@ -1499,6 +1531,15 @@ impl WindowSelectionState {
     /// last frame, so they render once more. A participant under a cached
     /// view would otherwise not, and the next frame would replay this one,
     /// with no hitbox where a handle is.
+    /// Tells the observers of this state (see [`TextSelection::observe`])
+    /// that a pointer selection was made, moved, or went away. Deferred for
+    /// the reason [`Self::touch_changed`] is.
+    fn selection_changed(&self, cx: &mut App) {
+        if let Some(entity_id) = self.entity_id {
+            cx.defer(move |cx| cx.notify(entity_id));
+        }
+    }
+
     fn touch_changed(&self, cx: &mut App) {
         let participants = self
             .participants
@@ -1592,6 +1633,9 @@ impl WindowSelectionState {
 
     fn prepare_for_mouse_down(&mut self, extend: bool, cx: &mut App) -> Vec<ClearHandler> {
         let pending_extension_anchor = extend.then(|| self.anchor.clone()).flatten();
+        if self.anchor.is_some() {
+            self.selection_changed(cx);
+        }
         self.stop_anchor_auto_scroll(cx);
         self.anchor = None;
         self.cursor = None;
@@ -1623,6 +1667,29 @@ impl WindowSelectionState {
         if !self.touch.active {
             return None;
         }
+        let edges = match self.painted_ends() {
+            Some(edges) => {
+                self.touch.last_edges.set(Some(edges));
+                edges
+            }
+            None if self.touch.drag.is_some() => self.touch.last_edges.get()?,
+            None => return None,
+        };
+        let (start, end, start_visible, end_visible) = edges;
+        Some(
+            TouchSelectionSnapshot::new(start, end)
+                .with_edge_visible(SelectionEdge::Start, start_visible)
+                .with_edge_visible(SelectionEdge::End, end_visible)
+                .with_menu_open(self.touch.menu_open)
+                .with_dragging(self.touch.drag.map(|drag| drag.edge())),
+        )
+    }
+
+    /// The selection's ends as the participants last painted them, each with
+    /// whether it lies inside its owner's viewport: the first selected
+    /// character of the earliest participant in document order and the last
+    /// of the latest, `(start, end, start_visible, end_visible)`.
+    fn painted_ends(&self) -> Option<(Bounds<Pixels>, Bounds<Pixels>, bool, bool)> {
         // Each end with its owner's viewport: an end scrolled out of its
         // participant gets no handle.
         let mut start: Option<(u64, Bounds<Pixels>, bool)> = None;
@@ -1644,23 +1711,12 @@ impl WindowSelectionState {
                 end = Some((order, edge_end, caret_in_view(edge_end, viewport)));
             }
         }
-        let edges = match (start, end) {
+        match (start, end) {
             (Some((_, start, start_visible)), Some((_, end, end_visible))) => {
-                let edges = (start, end, start_visible, end_visible);
-                self.touch.last_edges.set(Some(edges));
-                edges
+                Some((start, end, start_visible, end_visible))
             }
-            _ if self.touch.drag.is_some() => self.touch.last_edges.get()?,
-            _ => return None,
-        };
-        let (start, end, start_visible, end_visible) = edges;
-        Some(
-            TouchSelectionSnapshot::new(start, end)
-                .with_edge_visible(SelectionEdge::Start, start_visible)
-                .with_edge_visible(SelectionEdge::End, end_visible)
-                .with_menu_open(self.touch.menu_open)
-                .with_dragging(self.touch.drag.map(|drag| drag.edge())),
-        )
+            _ => None,
+        }
     }
 
     /// The handles `participant` paints: the start when no participant
@@ -2522,6 +2578,35 @@ impl TextSelection {
         cx.observe(&state, move |_, cx| callback(cx))
     }
 
+    /// Calls `callback` whenever the selection changes in a way a menu over
+    /// it cares about: a pointer selection is made (its drag ends), its ends
+    /// move (a scroll, a reflow), or it goes away; and whatever
+    /// [`Self::observe_touch_selection`] reports for a touch selection.
+    pub fn observe(
+        window: &Window,
+        cx: &mut App,
+        callback: impl Fn(&mut App) + 'static,
+    ) -> Subscription {
+        Self::observe_touch_selection(window, cx, callback)
+    }
+
+    /// The ends of the window's selection as last painted, for a menu that
+    /// sits over it, or `None` when there is none (or it paints no ends: a
+    /// select-all of a participant's own). Made with a pointer or by touch.
+    pub fn ends(window: &Window, cx: &App) -> Option<TextSelectionEnds> {
+        let state = WindowSelectionState::existing(window, cx)?;
+        let state = state.read(cx);
+        state.anchor.as_ref()?;
+        let (start, end, start_visible, end_visible) = state.painted_ends()?;
+        Some(TextSelectionEnds {
+            start,
+            end,
+            start_visible,
+            end_visible,
+            selecting: state.is_selecting,
+        })
+    }
+
     /// Returns the selection a long press made, laid out for its handles and
     /// edit menu, or `None` when the selection was made with a pointer.
     pub fn touch_selection(window: &Window, cx: &App) -> Option<TouchSelectionSnapshot> {
@@ -2532,7 +2617,8 @@ impl TextSelection {
 
     /// Records where a touch handle or the edit menu is painted this frame, so
     /// that pressing it does not clear the selection it belongs to. Call from
-    /// paint, every frame the surface is shown.
+    /// paint, every frame the surface is shown. A menu over a pointer
+    /// selection registers here too.
     pub fn register_touch_ui(bounds: Bounds<Pixels>, window: &Window, cx: &mut App) {
         if let Some(state) = WindowSelectionState::existing(window, cx) {
             state.update(cx, |state, _| state.register_touch_ui(bounds));

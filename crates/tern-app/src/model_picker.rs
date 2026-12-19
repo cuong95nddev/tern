@@ -77,6 +77,9 @@ pub struct Shown {
     /// when the user picked none.
     pub running: Option<String>,
     pub running_effort: Option<String>,
+    /// The models the chat's agent itself said it offers; empty: the
+    /// catalog's (another chat, on another account or CLI, may say others).
+    pub own_models: Vec<Model>,
     /// Why the fast mode can't be had.
     pub fast_blocked: Option<String>,
     /// The permission mode, and those to pick from; None: not here.
@@ -268,6 +271,9 @@ impl ModelPicker {
     }
 
     fn models(&self, agent: &Option<AgentId>, cx: &App) -> Vec<Model> {
+        if *agent == self.shown.choice.agent && !self.shown.own_models.is_empty() {
+            return self.shown.own_models.clone();
+        }
         agent.as_ref().map(|a| self.catalog.read(cx).offer(a).models).unwrap_or_default()
     }
 

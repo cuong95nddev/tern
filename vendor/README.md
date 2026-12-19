@@ -72,6 +72,10 @@ objc2-user-notifications' `UNNotificationSound` for it.
 
 Left out: `Cargo.lock`.
 
+`src/diff/state.rs`: `DiffState::range_text` gives the source of a
+`DiffLineRange` (the lines a review comment quotes), which only the crate's
+own `text_for_lines` could read.
+
 `src/title_bar.rs`: `TitleBar::controls(false)` leaves out the window controls,
 so an app can draw them where it likes.
 
@@ -84,6 +88,16 @@ Without it an image's URL went to GPUI's loader, which only fetches over
 HTTP, so a Markdown preview showed none of a note's own images
 (`![](img/shot.png)`). The method forwards to the base view's, as
 `on_link_click` does.
+
+`src/menu/context_menu.rs`, `open_menu`: a menu was opened whatever its
+builder gave, so one that has items only in some places (Tern's chat offers
+Copy and "Add to chat" over selected text, a terminal none while its program
+takes the mouse) showed an empty box elsewhere. A builder that adds no item
+now opens nothing.
+
+`src/message_scroller.rs`, `MessageScrollerState::scroll_pages` and
+`scroll_to_start`: the scroller had no way for keys to move it, so Tern's
+chat transcript couldn't take PageUp / PageDown / Home / End as Orca's does.
 
 ## alacritty_terminal 0.26.0
 
@@ -107,6 +121,16 @@ constants.
 
 Left out: `Cargo.lock`.
 
+`src/resizable/panel.rs`, `ResizablePanel::transient`: a panel drawn at its
+`size` without telling the state. The state keeps a panel's size from its
+first prepaint, so a dock that opened with an animation kept the first
+frame's sliver as its width; a transient panel's passing sizes stay its own.
+
+`src/text/format/markdown.rs`, `unknown_html`: tag-shaped prose in Markdown
+(`<Button>`, `<T>`) went to the HTML parser, which took it for an element and
+the words vanished. A tag GitHub's sanitizer doesn't allow is shown as text
+(Orca's `remarkUnknownHtmlAsText`); known tags beside it still render.
+
 `src/text/node.rs`, `table_cell_padding_x`: a table cell draws `px_3`, in
 rems, but its column was measured with 24 pixels, so with a UI font size over
 16 each column was short of its text by the difference and broke a word
@@ -128,6 +152,34 @@ host's `GutterMarkerHandler`, a hover shows the host's tooltip view.
 `Lsp::alt_click`: a ⌘⌥-click (Ctrl+Alt on Windows / Linux) on the text was
 ignored; it now calls `Lsp::alt_click` with the clicked offset when the host
 set one (go to implementations).
+
+`src/selectable_text.rs`, `SelectableText::with_highlights` and `layout`:
+selectable plain text could only be drawn in one style, and its layout was
+out of reach, so Tern's chat could not make a command's colored output or a
+⌘-hovered link selectable. Highlights go to its `StyledText`; the layout is
+the `StyledText`'s, to find the char under the mouse.
+
+`src/text/text_view.rs`, `TextView::code_block_body` (with `state.rs` and
+`node.rs`; gpui-component's `src/text/compat.rs` passes it on): a code block
+could only show its text, so a `mermaid` block in Tern's chat couldn't be its
+diagram (T3 Code's `MermaidDiagram`). What the host gives for a block shows
+in place of its text, in its box and under its actions; None keeps the text.
+
+`src/text/inline.rs` and `src/text/text_view.rs`, `right_clicked_link`
+(gpui-component's `src/text/mod.rs` passes it on): a right press on a
+Markdown link opened it (the click handler took any button), and a context
+menu could not know which link it was over. Only the left button opens a
+link now; a right press notes the link under it, with where, and
+`right_clicked_link` gives it while the mouse is still there, so Tern's
+chat menu offers Orca's link rows (open each way, reveal, copy).
+
+`src/text/inline.rs` and `src/text/text_view.rs`, `hovered_link` /
+`observe_hovered_link` (gpui-component's `src/text/mod.rs` passes them on):
+nothing told which link the mouse was over, so a chat could not preview a
+link on hover (Orca's `NativeChatLinkPeek`). As the mouse enters a link the
+element notes its URL and the box of its line under the mouse, and clears it
+as the mouse leaves it (only the one it noted itself); observers of the
+global hear each change.
 
 The crate's own tests need its dev-dependencies (criterion, gpui-fast), which
 are not built here, so these changes are covered by the app's tests and use.
@@ -155,6 +207,15 @@ the left, so a window that draws its own buttons has none of the system's. Tern
 draws its own where a template puts `window_close`, `window_minimize` and
 `window_maximize` once `title_bar.controls` is hidden.
 
+## gpui-component 0.7.3: dictation turned off
+
+`src/speech/system/macos.rs`: with Siri and Dictation turned off in System
+Settings, `SFSpeechRecognizer` still says it can recognize on the device,
+then fails each request with kLSRErrorDomain 201. That error is now
+`SpeechError::Unsupported`, as a recognizer that can't work, rather than a
+recognizer failure, so the chat's mic (dictation, `chat_view.rs`) tells the
+user to turn Dictation on.
+
 ## taffy 0.13.0
 
 `src/tree/cache.rs`, `Cache`: a node's size measurements were kept one per
@@ -168,3 +229,8 @@ frame it scrolled); now 1,596 (2.7 ms). The cache now replaces its entries
 in clock (second chance) order, as taffy 0.17 does; gpui-pre pins 0.13, whose
 API 0.17 changed. Tests: `tree::cache::tests` (`cargo test --manifest-path
 vendor/taffy/Cargo.toml --target-dir target --lib`).
+
+- gpui-base `input`: `TextareaState` takes decorations (Tern): `TextareaExtras`
+  in `base/kind.rs` and `InputBaseState::<TextareaMode>::set_decorations` in
+  `editor/decorations.rs` (one collection the owner replaces; it slides with
+  edits). The chat box colors its fenced code blocks with it.

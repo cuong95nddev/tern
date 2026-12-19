@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 use tern_bridge::context::Reading;
@@ -23,6 +23,17 @@ use crate::model::{
 const OPEN: u64 = 1;
 /// The id of the request for its models.
 const MODELS: &str = "models";
+/// The id of the request for its skills.
+const SKILLS: &str = "skills";
+/// The ids of the requests reading a conversation's goal (quietly: an old
+/// Codex has none) and changing it (the user's: a refusal shows).
+const GOAL_READ: &str = "goal-read";
+const GOAL: &str = "goal";
+/// The id of the clear before a new objective replaces the goal there is
+/// (Orca's: it resets the goal's identity and usage).
+const GOAL_REPLACE: &str = "goal-replace";
+/// Orca's words for a replacement whose clear went through but not its set.
+const GOAL_LOST: &str = "Codex cleared the previous goal but could not set the new goal. Set the goal again to continue.";
 /// The JSON-RPC error for a method the client doesn't have.
 const NO_METHOD: i64 = -32601;
 /// How many characters of the first message title a notification.
@@ -145,8 +156,8 @@ pub struct CodexDriver {
     /// The conversation to resume, until it has opened: a refused resume is
     /// asked again with the next message.
     resuming: Option<String>,
-    /// What the user sent meanwhile.
-    queued: Vec<String>,
+    /// What the user sent meanwhile, and the id each was sent under.
+    queued: Vec<(String, Vec<String>, String)>,
     /// Messages sent that the server is yet to echo: already shown.
     sent: Vec<String>,
     /// The entries of the running turn's items, by item id.
@@ -157,11 +168,113 @@ pub struct CodexDriver {
     /// What the user picked, said with each turn.
     model: Option<String>,
     effort: Option<String>,
+    /// The permission mode the user picked, said with each turn as Orca does
+    /// (`codexStructuredPermissionPolicy`); the last turn's was planning.
+    mode: Option<PermissionMode>,
+    planned: bool,
+    /// The model the thread runs, as the server said: a plan's
+    /// `collaborationMode` names one.
+    thread_model: Option<String>,
     /// The sub-agents this thread started: the call that started each, by
     /// its thread; and the fold of each one's thread, as Orca reads Codex's
     /// helpers (`subAgentActivity`, `collabAgentToolCall` spawns).
     subthreads: HashMap<String, String>,
     children: HashMap<String, CodexDriver>,
+    /// The account's usage windows, as `account/rateLimits/updated` last
+    /// told them: what a usage-limit error says when it resets by.
+    windows: [Option<UsageWindow>; 2],
+    /// The fast tier the user turned on or off, said with each turn; and
+    /// the id of each model's fast tier, as `model/list` names it.
+    fast: Option<bool>,
+    fast_tiers: HashMap<String, String>,
+    /// The folder it runs in; and the skills it has there, which a message
+    /// naming `$skill` sends as such.
+    cwd: PathBuf,
+    skills: Vec<crate::Skill>,
+    /// The turn each message the user sent began, by its id: where a rewind
+    /// or a fork cuts (the turns saved show by their own ids). And the
+    /// messages a `turn/start` asked for, by its request, until it answers.
+    turn_of: HashMap<String, String>,
+    starting: HashMap<String, Vec<String>>,
+    /// The goal the user set starts its work: the chat stays busy.
+    goal_starts: bool,
+    /// The conversation has a goal: a new objective clears it first.
+    has_goal: bool,
+    /// The objective that replaces the goal once it is cleared; and that
+    /// the clear went through, until it is set.
+    goal_next: Option<String>,
+    goal_cleared: bool,
+}
+
+/// A usage window Codex reports (`primary`: 5 hours, `secondary`: a week).
+#[derive(Debug, Default, Clone, PartialEq)]
+struct UsageWindow {
+    used: Option<f64>,
+    /// When it resets, in seconds since the Unix epoch.
+    resets_at: Option<f64>,
+}
+
+/// Within this many percent of a window, it may be the one spent.
+const NEARLY_SPENT_PERCENT: f64 = 90.0;
+
+/// The kind of a Codex error (`codexErrorInfo`): a string, or an object of
+/// one key, by its version.
+fn error_kind(error: &Value) -> &str {
+    match error.get("codexErrorInfo") {
+        Some(Value::String(s)) => s,
+        Some(Value::Object(o)) => o.keys().next().map_or("", String::as_str),
+        _ => "",
+    }
+}
+
+/// The usage limit an error of Codex's (`{message, codexErrorInfo,
+/// additionalDetails}`) says was hit, with when it resets: by the spent
+/// windows the last report named, else by its words (Orca's
+/// `CodexUsageLimits.failure`).
+fn usage_limit(error: &Value, windows: &[Option<UsageWindow>; 2], now_ms: u64) -> Option<crate::LimitHit> {
+    if error_kind(error) != "usageLimitExceeded" {
+        return None;
+    }
+    let message = str_at(error, "/message");
+    let more = str_at(error, "/additionalDetails");
+    let text = [message, if more != message { more } else { "" }].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join("\n");
+    // A window whose reset is past is no longer what blocks.
+    let live: Vec<&UsageWindow> = windows
+        .iter()
+        .flatten()
+        .filter(|w| w.used.is_some() && w.resets_at.is_none_or(|r| r <= 0.0 || r * 1000.0 > now_ms as f64))
+        .collect();
+    let fullest = live.iter().filter_map(|w| w.used).fold(-1.0, f64::max);
+    let threshold = if fullest >= 100.0 {
+        100.0
+    } else if fullest >= NEARLY_SPENT_PERCENT {
+        fullest
+    } else {
+        f64::INFINITY
+    };
+    let spent: Vec<&&UsageWindow> = live.iter().filter(|w| w.used.is_some_and(|u| u >= threshold)).collect();
+    let said = crate::codex_limit_reset(&text, chrono::Local::now());
+    let resets: Vec<u64> = spent.iter().filter_map(|w| w.resets_at.filter(|r| *r > 0.0)).map(|r| (r * 1000.0) as u64).collect();
+    let resets_at = match spent.len() {
+        0 => said,
+        n if resets.len() == n => resets.into_iter().max(),
+        1 => said,
+        _ => None,
+    };
+    Some(crate::LimitHit { resets_at, text })
+}
+
+/// The fast tier `m` (a `model/list` row) offers: `serviceTiers` of
+/// `{id, name}`, or older catalogs' bare `additionalSpeedTiers` (Orca's
+/// `readCodexServiceTiers` + `isFastServiceTier`).
+fn fast_tier(m: &Value) -> Option<String> {
+    let fast = |s: &str| s.eq_ignore_ascii_case("fast");
+    let modern = m.get("serviceTiers").and_then(Value::as_array).filter(|t| !t.is_empty());
+    match modern {
+        Some(tiers) => tiers.iter().find(|t| fast(str_at(t, "/id")) || fast(str_at(t, "/name"))).map(|t| str_at(t, "/id").to_owned()),
+        None => m.get("additionalSpeedTiers")?.as_array()?.iter().filter_map(Value::as_str).find(|t| fast(t)).map(str::to_owned),
+    }
+    .filter(|id| !id.is_empty())
 }
 
 /// The models a `model/list` answer names.
@@ -183,9 +296,28 @@ fn models(result: &Value) -> Vec<Model> {
             default_effort: Some(str_at(m, "/defaultReasoningEffort").to_owned()).filter(|e| !e.is_empty()),
             resolved: str_at(m, "/model").to_owned(),
             is_default: m.get("isDefault").and_then(Value::as_bool) == Some(true),
-            ..Default::default()
+            fast: fast_tier(m).is_some(),
         })
         .collect()
+}
+
+/// The commands of Codex's the chat runs through the app server.
+const CODEX_COMMANDS: [(&str, &str); 3] = [
+    ("compact", "Compact the conversation"),
+    ("review", "Review the current changes"),
+    ("goal", "Set a goal Codex works toward until it is done"),
+];
+
+/// What Codex is told for permission mode `mode`: its approval policy and
+/// sandbox, as Orca's chats say them. Codex has no mode that only edits:
+/// Default asks before it writes (a read-only sandbox), Accept Edits writes
+/// in the workspace and asks for the rest, Bypass is full access.
+fn codex_policy(mode: PermissionMode) -> (&'static str, &'static str) {
+    match mode {
+        PermissionMode::Bypass => ("never", "dangerFullAccess"),
+        PermissionMode::AcceptEdits | PermissionMode::Auto => ("on-request", "workspaceWrite"),
+        PermissionMode::Default | PermissionMode::Plan => ("on-request", "readOnly"),
+    }
 }
 
 /// The lines before any other.
@@ -200,12 +332,63 @@ fn models_line() -> String {
     request(MODELS, "model/list", json!({}))
 }
 
+/// A `ThreadGoal` as the chat keeps it; none for `null`.
+fn goal(v: &Value) -> Option<crate::Goal> {
+    let objective = v.get("objective")?.as_str()?.to_owned();
+    let secs = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
+    Some(crate::Goal {
+        objective,
+        status: str_at(v, "/status").to_owned(),
+        used_s: secs("timeUsedSeconds"),
+        updated_ms: secs("updatedAt") * 1000,
+    })
+}
+
+/// Ask for the skills of folder `cwd` (Orca's `requestCodexSkillReport`).
+fn skills_line(cwd: &Path, reload: bool) -> String {
+    let mut params = json!({ "cwds": [cwd.to_string_lossy()] });
+    if reload {
+        params["forceReload"] = json!(true);
+    }
+    request(SKILLS, "skills/list", params)
+}
+
+/// The skills a `skills/list` answer names for folder `cwd` (its entry,
+/// else the first), enabled ones only (Orca's `codexSkillRows`).
+fn skills(result: &Value, cwd: &Path) -> Vec<crate::Skill> {
+    let entries = result.get("data").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let cwd = cwd.to_string_lossy();
+    let entry = entries.iter().find(|e| str_at(e, "/cwd") == cwd).or(entries.first());
+    let all = entry.and_then(|e| e.get("skills")).and_then(Value::as_array).into_iter().flatten();
+    all.filter(|s| s.get("enabled").and_then(Value::as_bool) != Some(false))
+        .filter_map(|s| {
+            let (name, path) = (str_at(s, "/name"), str_at(s, "/path"));
+            let description = [str_at(s, "/interface/shortDescription"), str_at(s, "/shortDescription"), str_at(s, "/description")]
+                .into_iter()
+                .find(|d| !d.is_empty())
+                .unwrap_or_default();
+            (!name.is_empty() && !path.is_empty()).then(|| crate::Skill {
+                name: name.to_owned(),
+                path: path.to_owned(),
+                description: description.to_owned(),
+            })
+        })
+        .collect()
+}
+
 impl CodexDriver {
-    /// What `text` goes in as: it steers a running turn, or starts one.
-    fn turn_line(&self, thread: &str, text: &str) -> (String, String) {
+    /// What `text` (with `images`, as data URLs) goes in as: it steers a
+    /// running turn, or starts one with the model, effort and permission
+    /// mode picked.
+    fn turn_line(&mut self, thread: &str, text: &str, images: &[String]) -> (String, String) {
         let id = crate::new_session_id();
         let method = if self.turn.is_some() { "turn/steer" } else { "turn/start" };
-        let mut params = json!({ "threadId": thread, "input": [{ "type": "text", "text": text }] });
+        let mut input = vec![json!({ "type": "text", "text": text })];
+        input.extend(images.iter().map(|url| json!({ "type": "image", "url": url })));
+        input.extend(
+            crate::named_skills(text, &self.skills).into_iter().map(|s| json!({ "type": "skill", "name": s.name, "path": s.path })),
+        );
+        let mut params = json!({ "threadId": thread, "input": input });
         if self.turn.is_none() {
             if let Some(model) = &self.model {
                 params["model"] = json!(model);
@@ -213,6 +396,33 @@ impl CodexDriver {
             if let Some(effort) = &self.effort {
                 params["effort"] = json!(effort);
             }
+            // A model with no fast tier runs at the standard one (Orca's
+            // `codexTurnRequestOptions`).
+            if let Some(on) = self.fast {
+                let model = self.model.as_ref().or(self.thread_model.as_ref());
+                let tier = model.and_then(|m| self.fast_tiers.get(m)).filter(|_| on);
+                params["serviceTier"] = json!(tier.map_or("default", String::as_str));
+            }
+            if let Some(mode) = self.mode {
+                let (approval, sandbox) = codex_policy(mode);
+                params["approvalPolicy"] = json!(approval);
+                params["sandboxPolicy"] = json!({ "type": sandbox });
+                // Plan mode is Codex's collaboration mode; once left, the
+                // next turn says so.
+                let plan = mode == PermissionMode::Plan;
+                if let Some(model) = self.model.clone().or(self.thread_model.clone()).filter(|_| plan || self.planned) {
+                    params["collaborationMode"] = json!({
+                        "mode": if plan { "plan" } else { "default" },
+                        "settings": { "model": model, "reasoning_effort": self.effort, "developer_instructions": null },
+                    });
+                    self.planned = plan;
+                }
+            }
+        }
+        // A message steered into a running turn began none: no rewind
+        // goes to just before it.
+        if method == "turn/start" {
+            self.starting.insert(id.clone(), vec![id.clone()]);
         }
         (id.clone(), request(&id, method, params))
     }
@@ -395,6 +605,8 @@ impl CodexDriver {
         }
         let reply = match (v.get("method").and_then(Value::as_str), v.get("id")) {
             (Some(method), Some(_)) => self.server_request(t, v, method),
+            // Its skills changed on disk: ask again.
+            (Some("skills/changed"), None) => Some(skills_line(&self.cwd, true)),
             (Some(method), None) => {
                 self.notification(t, v, method);
                 None
@@ -451,6 +663,14 @@ impl CodexDriver {
                 }
             },
             "contextCompaction" => t.entries.push(Entry::Notice { text: "Conversation compacted".into(), error: false }),
+            // The plan a turn in plan mode proposes: a document, shown as
+            // its reply (Orca's `plan-document`).
+            "plan" => {
+                let text = str_at(item, "/text").to_owned();
+                if !text.trim().is_empty() {
+                    t.entries.push(Entry::Text { text, streaming: false, at: Some(crate::now_ms()) });
+                }
+            },
             _ => {
                 self.item_started(t, item);
                 let (result, error) = item_result(item);
@@ -486,6 +706,11 @@ impl CodexDriver {
         }
         t.settle();
         let error = (status == "failed").then(|| str_at(turn, "/error/message").to_owned());
+        if status == "failed"
+            && let Some(hit) = usage_limit(&turn["error"], &self.windows, crate::now_ms())
+        {
+            t.limit = Some(hit);
+        }
         let ms = turn.get("durationMs").and_then(Value::as_u64).unwrap_or(0);
         t.entries.push(Entry::TurnEnd(TurnEnd { ms, interrupted: status == "interrupted", error }));
         t.busy = false;
@@ -519,8 +744,36 @@ impl CodexDriver {
                 }
             },
             "error" if params.get("willRetry").and_then(Value::as_bool) != Some(true) => {
+                if let Some(hit) = usage_limit(&params["error"], &self.windows, crate::now_ms()) {
+                    t.limit = Some(hit);
+                }
                 t.entries.push(Entry::Notice { text: str_at(params, "/error/message").to_owned(), error: true });
             },
+            // The account's usage (Orca's `CodexUsageLimits.observe`): only
+            // Codex's own limit, not another a plan has.
+            "account/rateLimits/updated" => {
+                let update = &params["rateLimits"];
+                if update.get("limitId").is_none_or(|id| id.is_null() || id == "codex") {
+                    for (n, key) in ["primary", "secondary"].into_iter().enumerate() {
+                        match update.get(key) {
+                            Some(Value::Null) => self.windows[n] = None,
+                            Some(w @ Value::Object(_)) => {
+                                let had = self.windows[n].get_or_insert_default();
+                                if let Some(u) = w.get("usedPercent") {
+                                    had.used = u.as_f64();
+                                }
+                                if let Some(r) = w.get("resetsAt") {
+                                    had.resets_at = r.as_f64();
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                }
+            },
+            "account/updated" => self.windows = Default::default(),
+            "thread/goal/updated" => t.goal = goal(&params["goal"]),
+            "thread/goal/cleared" => t.goal = None,
             _ => {},
         }
     }
@@ -587,10 +840,59 @@ impl CodexDriver {
 
     /// An answer: to a request of ours, or one of the user's, replayed.
     fn response(&mut self, t: &mut Transcript, v: &Value) -> Option<String> {
+        if v.get("id").and_then(Value::as_str) == Some(GOAL_REPLACE) {
+            if let Some(error) = v.get("error") {
+                t.entries.push(Entry::Notice { text: str_at(error, "/message").to_owned(), error: true });
+                if self.turn.is_none() {
+                    t.busy = false;
+                }
+                (self.goal_next, self.goal_starts) = (None, false);
+                return None;
+            }
+            t.goal = None;
+            // Only for the clear this driver asked (not one replayed).
+            let objective = self.goal_next.take()?;
+            self.goal_cleared = true;
+            let params = json!({ "threadId": self.thread.clone()?, "origin": "user", "objective": objective, "status": "active" });
+            return Some(request(GOAL, "thread/goal/set", params));
+        }
+        if let Some(which @ (GOAL_READ | GOAL)) = v.get("id").and_then(Value::as_str) {
+            let cleared = which == GOAL && std::mem::take(&mut self.goal_cleared);
+            match (v.get("result"), v.get("error")) {
+                (Some(result), _) => {
+                    if let Some(g) = result.get("goal") {
+                        t.goal = goal(g);
+                    } else if result.get("cleared").and_then(Value::as_bool) == Some(true) {
+                        t.goal = None;
+                    }
+                },
+                (_, Some(error)) if which == GOAL => {
+                    let text = if cleared { GOAL_LOST.to_owned() } else { str_at(error, "/message").to_owned() };
+                    t.entries.push(Entry::Notice { text, error: true });
+                },
+                _ => {},
+            }
+            // A `/goal` that only read it started no work.
+            if which == GOAL && self.turn.is_none() && !self.goal_starts {
+                t.busy = false;
+            }
+            self.goal_starts = false;
+            return None;
+        }
+        if v.get("id").and_then(Value::as_str) == Some(SKILLS) {
+            // A Codex too old to list them has none to name.
+            if let Some(result) = v.get("result") {
+                self.skills = skills(result, &self.cwd);
+                t.skills = self.skills.clone();
+            }
+            return None;
+        }
         if v.get("id").and_then(Value::as_str) == Some(MODELS) {
             // A Codex too old to say has none to pick.
             if let Some(result) = v.get("result") {
                 t.models = models(result);
+                let rows = result.get("data").and_then(Value::as_array).into_iter().flatten();
+                self.fast_tiers = rows.filter_map(|m| Some((str_at(m, "/model").to_owned(), fast_tier(m)?))).collect();
             }
             return None;
         }
@@ -611,13 +913,42 @@ impl CodexDriver {
             }
             if let Some(model) = result.get("model").and_then(Value::as_str) {
                 t.model = Some(model.to_owned());
+                self.thread_model = Some(model.to_owned());
             }
             self.thread = Some(thread.to_owned());
             t.session_id = Some(thread.to_owned());
+            // What the slash menu offers of Codex's own (Orca's list, those
+            // the app server runs).
+            if t.commands.is_empty() {
+                t.commands = CODEX_COMMANDS.iter().map(|(n, d)| ((*n).to_owned(), (*d).to_owned())).collect();
+            }
+            if t.skills.is_empty() {
+                t.skills = self.skills.clone();
+            }
             self.opening = false;
             self.resuming = None;
             let queued = std::mem::take(&mut self.queued);
-            return (!queued.is_empty()).then(|| self.turn_line(thread, &queued.join("\n\n")).1);
+            let text = queued.iter().map(|(t, ..)| t.as_str()).collect::<Vec<_>>().join("\n\n");
+            let ids: Vec<String> = queued.iter().map(|(.., id)| id.clone()).collect();
+            let images: Vec<String> = queued.into_iter().flat_map(|(_, i, _)| i).collect();
+            if text.is_empty() && images.is_empty() {
+                return None;
+            }
+            let (id, line) = self.turn_line(thread, &text, &images);
+            // The messages that waited all went into this turn.
+            if let Some(started) = self.starting.get_mut(&id) {
+                *started = ids;
+            }
+            return Some(line);
+        }
+        // The turn a message began.
+        if let Some(turn) = result.pointer("/turn/id").and_then(Value::as_str)
+            && let Some(messages) = self.starting.remove(&id_text(&v["id"]))
+        {
+            for m in messages {
+                self.turn_of.insert(m, turn.to_owned());
+            }
+            return None;
         }
         let id = id_text(&v["id"]);
         match (str_at(result, "/decision"), str_at(result, "/action")) {
@@ -638,7 +969,37 @@ impl ChatDriver for CodexDriver {
     }
 
     fn caps(&self) -> ChatCaps {
-        ChatCaps { permission_modes: false, models: true, elicitation: true, images: false, interrupt: true, steer: true, rewind: false }
+        ChatCaps { permission_modes: true, models: true, elicitation: true, images: true, interrupt: true, steer: true, rewind: true }
+    }
+
+    /// The turn before the one message `prompt` began, as the conversation
+    /// saved at `saved` orders them.
+    fn rewind_point(&self, saved: &Path, prompt: &str) -> Option<Option<String>> {
+        let turn = self.turn_of.get(prompt).map_or(prompt, String::as_str);
+        let turns = rollout::user_turns(&std::fs::read_to_string(saved).ok()?);
+        let at = turns.iter().position(|(t, _)| t == turn)?;
+        Some(at.checked_sub(1).map(|i| turns[i].0.clone()))
+    }
+
+    /// Through its latest turn: the whole of it.
+    fn fork_point(&self, saved: &Path) -> Option<(String, Option<u64>)> {
+        let turns = rollout::user_turns(&std::fs::read_to_string(saved).ok()?);
+        turns.last().map(|(t, _)| (t.clone(), None))
+    }
+
+    /// `thread/fork` of the conversation through its turn `through` (none
+    /// kept: a fresh one), in place of opening one.
+    fn fork_lines(&mut self, fork: &crate::Fork, cwd: &Path) -> Option<Vec<String>> {
+        self.opening = true;
+        self.cwd = cwd.to_owned();
+        let open = match &fork.through {
+            Some(turn) => json!({ "id": OPEN, "method": "thread/fork", "params": { "threadId": fork.from, "lastTurnId": turn, "excludeTurns": true } })
+                .to_string(),
+            None => json!({ "id": OPEN, "method": "thread/start", "params": {} }).to_string(),
+        };
+        let mut lines = hello_lines();
+        lines.extend([open, models_line(), skills_line(cwd, false)]);
+        Some(lines)
     }
 
     fn command(&self, user_args: &str, _: &Start, quote: fn(&str) -> String) -> String {
@@ -653,8 +1014,9 @@ impl ChatDriver for CodexDriver {
         line
     }
 
-    fn start_lines(&mut self, session: &str, resume: bool, _: &Path) -> Vec<String> {
+    fn start_lines(&mut self, session: &str, resume: bool, cwd: &Path) -> Vec<String> {
         self.opening = true;
+        self.cwd = cwd.to_owned();
         let open = if resume {
             self.resuming = Some(session.to_owned());
             resume_line(session)
@@ -663,17 +1025,35 @@ impl ChatDriver for CodexDriver {
             json!({ "id": OPEN, "method": "thread/start", "params": {} }).to_string()
         };
         let mut lines = hello_lines();
-        lines.extend([open, models_line()]);
+        lines.extend([open, models_line(), skills_line(cwd, false)]);
+        // The goal a resumed conversation has.
+        if resume {
+            lines.push(request(GOAL_READ, "thread/goal/get", json!({ "threadId": session })));
+        }
         lines
     }
 
     fn fold_line(&mut self, t: &mut Transcript, line: &str) -> Option<String> {
         let v: Value = serde_json::from_str(line).ok()?;
-        self.fold_line_value(t, &v)
+        let reply = self.fold_line_value(t, &v);
+        self.has_goal = t.goal.is_some();
+        reply
     }
 
     /// Stop a sub-agent: interrupt its thread's turn.
     fn control_line(&mut self, control: &crate::Control) -> Option<String> {
+        let thread = self.thread.clone();
+        match control {
+            crate::Control::GoalClear => {
+                self.goal_starts = false;
+                return Some(request(GOAL, "thread/goal/clear", json!({ "threadId": thread?, "origin": "user" })));
+            },
+            crate::Control::GoalStatus { status } => {
+                self.goal_starts = status == "active";
+                return Some(request(GOAL, "thread/goal/set", json!({ "threadId": thread?, "origin": "user", "status": status })));
+            },
+            _ => {},
+        }
         let crate::Control::StopTask { task_id } = control else { return None };
         fn find<'a>(d: &'a CodexDriver, thread: &str) -> Option<&'a CodexDriver> {
             d.children.get(thread).or_else(|| d.children.values().find_map(|c| find(c, thread)))
@@ -683,15 +1063,69 @@ impl ChatDriver for CodexDriver {
         Some(request(&crate::new_session_id(), "turn/interrupt", json!({ "threadId": task_id, "turnId": turn })))
     }
 
-    fn user_line(&mut self, session: &str, text: &str, _: &[(&str, &[u8])]) -> (String, String) {
+    fn user_line(&mut self, session: &str, text: &str, images: &[(&str, &[u8])]) -> (String, String) {
+        use base64::Engine as _;
         self.sent.push(text.to_owned());
+        let images: Vec<String> = images
+            .iter()
+            .map(|(mime, bytes)| format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+            .collect();
         if self.opening || self.resuming.is_some() {
-            self.queued.push(text.to_owned());
+            let id = crate::new_session_id();
+            self.queued.push((text.to_owned(), images, id.clone()));
             let line = self.resuming.as_deref().filter(|_| !self.opening).map(resume_line).unwrap_or_default();
             self.opening = true;
-            return (crate::new_session_id(), line);
+            return (id, line);
         }
-        self.turn_line(self.thread.as_deref().unwrap_or(session), text)
+        let thread = self.thread.clone().unwrap_or_else(|| session.to_owned());
+        // The commands Codex runs itself, which a turn's text would not.
+        if images.is_empty() && self.turn.is_none() {
+            let id = crate::new_session_id();
+            match text.trim() {
+                "/compact" => {
+                    self.sent.pop();
+                    return (id.clone(), request(&id, "thread/compact/start", json!({ "threadId": thread })));
+                },
+                // Codex's `/goal`: an objective sets the goal, which starts
+                // the work toward it; alone, it reads the goal back.
+                line if line == "/goal" || line.starts_with("/goal ") => {
+                    self.sent.pop();
+                    let objective = line["/goal".len()..].trim();
+                    if objective.is_empty() {
+                        self.goal_starts = false;
+                        return (id, request(GOAL, "thread/goal/get", json!({ "threadId": thread })));
+                    }
+                    self.goal_starts = true;
+                    // Orca's: a goal there is is cleared first, which resets
+                    // its identity and usage; the set follows its answer.
+                    if self.has_goal {
+                        self.goal_next = Some(objective.to_owned());
+                        return (id, request(GOAL_REPLACE, "thread/goal/clear", json!({ "threadId": thread, "origin": "user" })));
+                    }
+                    let params = json!({ "threadId": thread, "origin": "user", "objective": objective, "status": "active" });
+                    return (id, request(GOAL, "thread/goal/set", params));
+                },
+                "/review" => {
+                    self.sent.pop();
+                    let params = json!({ "threadId": thread, "target": { "type": "uncommittedChanges" }, "delivery": "inline" });
+                    return (id.clone(), request(&id, "review/start", params));
+                },
+                _ => {},
+            }
+        }
+        self.turn_line(&thread, text, &images)
+    }
+
+    fn choose_mode(&mut self, mode: PermissionMode) {
+        self.mode = Some(mode);
+    }
+
+    fn choose_fast(&mut self, on: bool) {
+        self.fast = Some(on);
+    }
+
+    fn modes(&self) -> Vec<PermissionMode> {
+        vec![PermissionMode::Default, PermissionMode::AcceptEdits, PermissionMode::Plan, PermissionMode::Bypass]
     }
 
     fn clear_line(&mut self, _: &str, _: &Path) -> String {
@@ -741,6 +1175,10 @@ impl ChatDriver for CodexDriver {
         Some((format!("{start} app-server"), lines))
     }
 
+    fn shift(&mut self, by: usize) {
+        self.items.values_mut().flatten().for_each(|i| *i += by);
+    }
+
     fn reset(&mut self) {
         // What the user picked outlives the conversation.
         *self = Self { model: self.model.take(), effort: self.effort.take(), ..Self::default() };
@@ -775,8 +1213,8 @@ impl ChatFollow for CodexFollow {
         }
         let Some(method) = v.get("method").and_then(Value::as_str) else {
             if v.get("error").is_some() {
-                // The question for its models is no turn.
-                if v.get("id").and_then(Value::as_str) != Some(MODELS) {
+                // The questions for its models, skills and goal are no turn.
+                if !matches!(v.get("id").and_then(Value::as_str), Some(MODELS | SKILLS | GOAL_READ | GOAL)) {
                     out.push(Said::TurnEnded);
                 }
             } else if let Some(thread) = v.pointer("/result/thread/id").and_then(Value::as_str) {
@@ -835,6 +1273,29 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn a_turn_says_the_mode_images_and_plan_as_orca_does() {
+        let mut d = CodexDriver { thread: Some("th".into()), thread_model: Some("gpt-5".into()), ..Default::default() };
+        d.choose_mode(PermissionMode::Plan);
+        let (_, line) = d.user_line("th", "plan it", &[("image/png", b"png")]);
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["method"], "turn/start");
+        let p = &v["params"];
+        assert_eq!((&p["approvalPolicy"], &p["sandboxPolicy"]["type"]), (&json!("on-request"), &json!("readOnly")));
+        assert_eq!((&p["collaborationMode"]["mode"], &p["collaborationMode"]["settings"]["model"]), (&json!("plan"), &json!("gpt-5")));
+        assert_eq!((&p["input"][1]["type"], &p["input"][1]["url"]), (&json!("image"), &json!("data:image/png;base64,cG5n")));
+        // Out of plan mode: the next turn says so once, then not again.
+        d.choose_mode(PermissionMode::Bypass);
+        let v: Value = serde_json::from_str(&d.user_line("th", "go", &[]).1).unwrap();
+        assert_eq!((&v["params"]["approvalPolicy"], &v["params"]["sandboxPolicy"]["type"]), (&json!("never"), &json!("dangerFullAccess")));
+        assert_eq!(v["params"]["collaborationMode"]["mode"], "default");
+        let v: Value = serde_json::from_str(&d.user_line("th", "more", &[]).1).unwrap();
+        assert!(v["params"].get("collaborationMode").is_none());
+        // Codex's own commands go to the app server, not into a turn.
+        let v: Value = serde_json::from_str(&d.user_line("th", "/compact", &[]).1).unwrap();
+        assert_eq!(v["method"], "thread/compact/start");
+    }
     use crate::driver::{ChatDriver, ChatFollow, Said};
     use crate::model::{Answer, Entry, Transcript};
 
@@ -912,6 +1373,180 @@ mod tests {
         let thread = t.agents[0].task_id.clone().unwrap();
         let stop: Value = serde_json::from_str(&d.control_line(&crate::Control::StopTask { task_id: thread.clone() }).unwrap()).unwrap();
         assert_eq!((&stop["method"], &stop["params"]["threadId"]), (&json!("turn/interrupt"), &json!(thread)));
+    }
+
+    /// A rewind cuts after the turn before the one its message began, by
+    /// the turn ids Codex saved (or the one a message sent here began), and
+    /// the agent goes on in `thread/fork` of it.
+    #[test]
+    fn a_rewind_forks_through_the_turn_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = dir.path().join("rollout.jsonl");
+        let user = |turn: &str, text: &str| {
+            json!({"timestamp": "2026-12-18T08:00:00.000Z", "type": "event_msg", "payload": {"type": "item_completed", "thread_id": "th", "turn_id": turn,
+                "item": {"type": "UserMessage", "id": format!("u-{turn}"), "content": [{"type": "text", "text": text}]}}})
+            .to_string()
+        };
+        std::fs::write(&saved, [user("t1", "one"), user("t2", "two"), user("t2", "steered"), user("t3", "three")].join("\n")).unwrap();
+        // Its history knows each message by its turn.
+        let shown = rollout::history(&std::fs::read_to_string(&saved).unwrap(), None);
+        assert!(matches!(&shown[0], Entry::User { id: Some(id), .. } if id == "t1"));
+        let mut d = CodexDriver { thread: Some("th".into()), ..Default::default() };
+        assert_eq!(d.rewind_point(&saved, "t1"), Some(None));
+        assert_eq!(d.rewind_point(&saved, "t3"), Some(Some("t2".into())));
+        assert_eq!(d.rewind_point(&saved, "nope"), None);
+        assert_eq!(d.fork_point(&saved), Some(("t3".into(), None)));
+        // A message sent here: the turn its `turn/start` began.
+        let (id, _) = d.user_line("th", "four", &[]);
+        let mut t = Transcript::default();
+        d.fold_line(&mut t, &json!({"id": id, "result": {"turn": {"id": "t3"}}}).to_string());
+        assert_eq!(d.rewind_point(&saved, &id), Some(Some("t2".into())));
+        let lines = d.fork_lines(&crate::Fork { from: "th".into(), through: Some("t2".into()) }, Path::new("/w")).unwrap();
+        let fork: Value =
+            lines.iter().find_map(|l| serde_json::from_str::<Value>(l).ok().filter(|v| v["method"] == "thread/fork")).unwrap();
+        assert_eq!((&fork["params"]["threadId"], &fork["params"]["lastTurnId"]), (&json!("th"), &json!("t2")));
+        let fresh = d.fork_lines(&crate::Fork { from: "th".into(), through: None }, Path::new("/w")).unwrap();
+        assert!(fresh.iter().any(|l| l.contains("thread/start")));
+    }
+
+    /// `/goal` sets the conversation's goal; its news keeps the banner's
+    /// state; Pause, Resume and Clear change it (Orca's).
+    #[test]
+    fn a_goal_is_set_read_and_changed() {
+        let (mut d, mut t) = (CodexDriver { thread: Some("th".into()), ..Default::default() }, Transcript::default());
+        let (_, line) = d.user_line("th", "/goal make the tests pass", &[]);
+        let set: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(set["method"], "thread/goal/set");
+        assert_eq!((&set["params"]["objective"], &set["params"]["status"]), (&json!("make the tests pass"), &json!("active")));
+        let g = json!({"threadId": "th", "objective": "make the tests pass", "status": "active", "createdAt": 1, "updatedAt": 100, "timeUsedSeconds": 65, "tokensUsed": 0});
+        t.busy = true;
+        d.fold_line(&mut t, &json!({"id": GOAL, "result": {"goal": g}}).to_string());
+        // It starts work: still busy.
+        assert!(t.busy);
+        let goal = t.goal.clone().unwrap();
+        assert_eq!((goal.label(true), goal.label(false), goal.used_s), (Some("Pursuing goal"), Some("Goal set"), 65));
+        assert_eq!(crate::goal_time(goal.elapsed_s(100_000 + 10_000, Some(50_000))), "1m 15s");
+        let paused = json!({"method": "thread/goal/updated", "params": {"threadId": "th", "goal": {"objective": "x", "status": "paused", "updatedAt": 2, "timeUsedSeconds": 3700}}});
+        d.fold_line(&mut t, &paused.to_string());
+        assert_eq!(t.goal.as_ref().map(|g| (g.label(false), crate::goal_time(g.used_s))), Some((Some("Paused goal"), "1h 1m".into())));
+        let resume: Value =
+            serde_json::from_str(&d.control_line(&crate::Control::GoalStatus { status: "active".into() }).unwrap()).unwrap();
+        assert_eq!((&resume["method"], &resume["params"]["status"]), (&json!("thread/goal/set"), &json!("active")));
+        let clear: Value = serde_json::from_str(&d.control_line(&crate::Control::GoalClear).unwrap()).unwrap();
+        assert_eq!(clear["method"], "thread/goal/clear");
+        d.fold_line(&mut t, &json!({"method": "thread/goal/cleared", "params": {"threadId": "th"}}).to_string());
+        assert!(t.goal.is_none());
+        // `/goal` alone reads it: no work starts.
+        t.busy = true;
+        let (_, line) = d.user_line("th", "/goal", &[]);
+        assert!(line.contains("thread/goal/get"));
+        d.fold_line(&mut t, &json!({"id": GOAL, "result": {"goal": null}}).to_string());
+        assert!(!t.busy && t.goal.is_none());
+    }
+
+    /// Orca's replacement: a new objective over a goal clears it first, and
+    /// is set once the clear is answered; a set that fails then says so.
+    #[test]
+    fn a_new_objective_clears_the_goal_before_it() {
+        let (mut d, mut t) = (CodexDriver { thread: Some("th".into()), ..Default::default() }, Transcript::default());
+        let g = json!({"objective": "old", "status": "active", "updatedAt": 1, "timeUsedSeconds": 9});
+        d.fold_line(&mut t, &json!({"method": "thread/goal/updated", "params": {"threadId": "th", "goal": g}}).to_string());
+        let (_, line) = d.user_line("th", "/goal new one", &[]);
+        let clear: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!((&clear["method"], &clear["id"]), (&json!("thread/goal/clear"), &json!(GOAL_REPLACE)));
+        let set = d.fold_line(&mut t, &json!({"id": GOAL_REPLACE, "result": {"cleared": true}}).to_string()).unwrap();
+        let set: Value = serde_json::from_str(&set).unwrap();
+        assert_eq!((&set["method"], &set["params"]["objective"]), (&json!("thread/goal/set"), &json!("new one")));
+        assert!(t.goal.is_none());
+        d.fold_line(&mut t, &json!({"id": GOAL, "error": {"message": "internal"}}).to_string());
+        assert!(matches!(t.entries.last(), Some(Entry::Notice { text, .. }) if text == GOAL_LOST));
+        // Replayed, the clear's answer asks for nothing again.
+        let mut fresh = CodexDriver { thread: Some("th".into()), ..Default::default() };
+        assert_eq!(fresh.fold_line(&mut t, &json!({"id": GOAL_REPLACE, "result": {"cleared": true}}).to_string()), None);
+        // With no goal, the objective is set at once.
+        let (_, line) = fresh.user_line("th", "/goal another", &[]);
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["method"], "thread/goal/set");
+    }
+
+    /// Its skills come from `skills/list` for the chat's folder; a message
+    /// naming `$skill` sends the skill too (Orca's).
+    #[test]
+    fn a_message_naming_a_skill_sends_it() {
+        let (mut d, mut t) = (CodexDriver::default(), Transcript::default());
+        let start = d.start_lines("", false, Path::new("/w"));
+        let ask: Value = serde_json::from_str(start.iter().find(|l| l.contains("skills/list")).unwrap()).unwrap();
+        assert_eq!(ask["params"]["cwds"], json!(["/w"]));
+        let list = json!({"id": SKILLS, "result": {"data": [
+            {"cwd": "/other", "skills": [{"name": "nope", "path": "/n/SKILL.md"}]},
+            {"cwd": "/w", "skills": [
+                {"name": "review", "path": "/s/review/SKILL.md", "description": "Long", "interface": {"shortDescription": "Review it"}},
+                {"name": "off", "path": "/s/off/SKILL.md", "enabled": false}]}]}});
+        d.fold_line(&mut t, &list.to_string());
+        assert_eq!(t.skills.iter().map(|s| (s.name.as_str(), s.description.as_str())).collect::<Vec<_>>(), [("review", "Review it")]);
+        let line: Value = serde_json::from_str(&d.turn_line("th", "run $review please", &[]).1).unwrap();
+        assert_eq!(line["params"]["input"][1], json!({"type": "skill", "name": "review", "path": "/s/review/SKILL.md"}));
+        // Changed on disk: asked again.
+        let again = d.fold_line(&mut t, &json!({"method": "skills/changed", "params": {}}).to_string()).unwrap();
+        assert!(again.contains("forceReload"));
+    }
+
+    /// Fast mode is the model's fast service tier, said with each turn; off,
+    /// or for a model with none, the standard one (Orca's).
+    #[test]
+    fn fast_mode_is_the_models_fast_tier() {
+        let list = json!({"id": MODELS, "result": {"data": [
+            {"model": "gpt-5.5", "displayName": "GPT-5.5", "serviceTiers": [{"id": "priority", "name": "Fast"}]},
+            {"model": "old", "displayName": "Old", "serviceTiers": [], "additionalSpeedTiers": ["fast"]},
+            {"model": "slow", "displayName": "Slow"}]}});
+        let (mut d, mut t) = (CodexDriver { thread: Some("th".into()), ..Default::default() }, Transcript::default());
+        d.fold_line(&mut t, &list.to_string());
+        assert_eq!(t.models.iter().map(|m| m.fast).collect::<Vec<_>>(), [true, true, false]);
+        let tier =
+            |d: &mut CodexDriver| serde_json::from_str::<Value>(&d.turn_line("th", "hi", &[]).1).unwrap()["params"]["serviceTier"].clone();
+        // Not asked: the thread's own.
+        assert_eq!(tier(&mut d), Value::Null);
+        d.choose_fast(true);
+        d.choose(Some("gpt-5.5"), None);
+        assert_eq!(tier(&mut d), json!("priority"));
+        d.choose(Some("old"), None);
+        assert_eq!(tier(&mut d), json!("fast"));
+        d.choose(Some("slow"), None);
+        assert_eq!(tier(&mut d), json!("default"));
+        d.choose(Some("gpt-5.5"), None);
+        d.choose_fast(false);
+        assert_eq!(tier(&mut d), json!("default"));
+    }
+
+    /// A usage-limit error shows the limit card, resetting when the spent
+    /// window the account's last report named does (Orca's).
+    #[test]
+    fn a_usage_limit_resets_by_the_spent_window() {
+        let (mut d, mut t) = (CodexDriver { thread: Some("th".into()), ..Default::default() }, Transcript::default());
+        let reset = (crate::now_ms() / 1000 + 3600) as f64;
+        let report = json!({"method": "account/rateLimits/updated", "params": {"rateLimits": {"limitId": "codex",
+            "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": reset},
+            "secondary": {"usedPercent": 40, "windowDurationMins": 10080, "resetsAt": reset + 86400.0}}}});
+        d.fold_line(&mut t, &report.to_string());
+        // Another limit a plan has says nothing of Codex's.
+        let other = json!({"method": "account/rateLimits/updated", "params": {"rateLimits": {"limitId": "premium", "primary": null}}});
+        d.fold_line(&mut t, &other.to_string());
+        let error = json!({"method": "error", "params": {"threadId": "th", "willRetry": false,
+            "error": {"message": "You\u{2019}ve hit your usage limit. Try again at 3:05 PM.", "codexErrorInfo": "usageLimitExceeded"}}});
+        d.fold_line(&mut t, &error.to_string());
+        let hit = t.limit.clone().expect("the limit");
+        assert_eq!(hit.resets_at, Some(reset as u64 * 1000));
+        assert!(hit.text.contains("usage limit"));
+        // Another failure is no limit.
+        t.limit = None;
+        let slow = json!({"method": "error", "params": {"threadId": "th", "willRetry": false,
+            "error": {"message": "Slow down", "codexErrorInfo": {"responseTooManyFailedAttempts": {"httpStatusCode": 429}}}}});
+        d.fold_line(&mut t, &slow.to_string());
+        assert!(t.limit.is_none());
+        // A failed turn says it too.
+        let failed = json!({"method": "turn/completed", "params": {"threadId": "th", "turn": {"id": "x", "status": "failed",
+            "error": {"message": "You\u{2019}ve hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"}}}});
+        d.fold_line(&mut t, &failed.to_string());
+        assert_eq!(t.limit.map(|l| l.resets_at), Some(Some(reset as u64 * 1000)));
     }
 
     /// The recording: `{"c": line}` the client wrote, `{"s": line}` the server did.

@@ -42,6 +42,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleVersion</key><string>0</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSMicrophoneUsageDescription</key><string>Tern listens to the microphone while you dictate a chat message.</string>
+    <key>NSSpeechRecognitionUsageDescription</key><string>Tern turns what you dictate into text, on this Mac.</string>
     <key>LSMinimumSystemVersion</key><string>12.0</string>
 </dict>
 </plist>

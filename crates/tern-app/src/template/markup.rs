@@ -436,6 +436,16 @@ fn apply(d: &Decl, file: &str, base: bool, t: &mut Target, problems: &mut Vec<St
                 _ => say("white-space is nowrap or normal".into()),
             }
         },
+        "user-select" => {
+            if node_only(&mut say) {
+                return;
+            }
+            match word(&d.value).as_deref() {
+                Some("text") => _ = t.node.insert("select".into(), true.into()),
+                Some("none" | "auto") => _ = t.node.shift_remove("select"),
+                _ => say("user-select is text or none".into()),
+            }
+        },
         "text-overflow" => {
             if node_only(&mut say) {
                 return;
@@ -766,7 +776,8 @@ const BOXES: &[&str] = &[
 ];
 
 /// Tags with their own meaning.
-const SPECIAL: &[&str] = &["img", "icon", "slot", "use", "actor", "ring", "button", "switch", "separator", "menu-item", "each", "after"];
+const SPECIAL: &[&str] =
+    &["img", "icon", "slot", "use", "actor", "ring", "button", "switch", "checkbox", "separator", "menu-item", "each", "after"];
 
 struct Compiler<'a> {
     file: &'a str,
@@ -814,7 +825,7 @@ impl Compiler<'_> {
         match a.name.as_str() {
             "class" | "id" => {},
             "style" => self.say(a.pos, "style=\"…\" is not supported: give the element a class and style it in a stylesheet".into()),
-            "name" if by_tag(&["button", "switch", "slot", "actor", "icon"]) => {
+            "name" if by_tag(&["button", "switch", "checkbox", "slot", "actor", "icon"]) => {
                 set(tag, text.into());
             },
             "src" if tag == "img" => set("image", text.into()),
@@ -825,14 +836,16 @@ impl Compiler<'_> {
             "icon" if by_tag(&["button", "menu-item"]) => set("icon", text.into()),
             "variant" if tag == "button" => set("variant", text.into()),
             "size" if tag == "button" => set("size", text.into()),
-            "tooltip" if by_tag(&["button", "switch", "menu-item"]) => set("tooltip", text.into()),
+            "tooltip" if by_tag(&["button", "switch", "checkbox", "menu-item"]) => set("tooltip", text.into()),
             "hint" if tag == "button" => set("hint", text.into()),
             "action" if by_tag(&["button", "menu-item"]) => set("action", text.into()),
             "menu" if tag == "button" => set("menu", text.into()),
             "label" if by_tag(&["button", "menu-item"]) => set("label", text.into()),
-            "selected" | "disabled" | "loading" if by_tag(&["button", "switch", "menu-item"]) => set(a.name.as_str(), flag(&a.value)),
+            "selected" | "disabled" | "loading" if by_tag(&["button", "switch", "checkbox", "menu-item"]) => {
+                set(a.name.as_str(), flag(&a.value))
+            },
             "data-when" | "data-frame" | "data-element" | "data-part" | "data-kind" | "data-dock" | "data-strip" | "data-group"
-            | "data-empty" | "data-split" | "data-shimmer" => set(&a.name["data-".len()..], text.into()),
+            | "data-empty" | "data-split" | "data-shimmer" | "data-key" => set(&a.name["data-".len()..], text.into()),
             "data-layout" => {
                 if text == "fit" {
                     set("layout", "fit".into());
@@ -944,7 +957,7 @@ impl Compiler<'_> {
                     obj.insert("children".into(), Json::Array(after));
                 }
             },
-            "button" | "menu-item" => {
+            "button" | "checkbox" | "menu-item" => {
                 let text: Vec<&str> =
                     el.children.iter().filter_map(|c| if let Item::Text(t, _) = c { Some(t.as_str()) } else { None }).collect();
                 if !text.is_empty() {
@@ -988,6 +1001,7 @@ impl Compiler<'_> {
             ("use", "use"),
             ("button", "button"),
             ("switch", "switch"),
+            ("checkbox", "checkbox"),
             ("img", "image"),
             ("ring", "ring"),
         ] {
@@ -1347,6 +1361,7 @@ mod tests {
                  <icon name="folder-open"/>
                  <button name="close" icon="x" variant="ghost" size="xsmall" tooltip="Close" action="workspace::X" menu="file" selected disabled="busy">Label</button>
                  <switch name="sw" selected="on"/>
+                 <checkbox name="cb" selected="skip" tooltip="T">Don't ask</checkbox>
                  <slot name="icon"/>
                  <use template="pane.body" element="agents.tab"/>
                  <actor name="rabbit"/>
@@ -1368,6 +1383,7 @@ mod tests {
                   {"button": "close", "icon": "x", "variant": "ghost", "size": "xsmall", "tooltip": "Close", "action": "workspace::X",
                    "menu": "file", "selected": true, "disabled": "busy", "label": "Label"},
                   {"switch": "sw", "selected": "on"},
+                  {"checkbox": "cb", "selected": "skip", "tooltip": "T", "label": "Don't ask"},
                   {"slot": "icon"},
                   {"use": "pane.body", "element": "agents.tab"},
                   {"actor": "rabbit"},

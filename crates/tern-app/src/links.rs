@@ -164,6 +164,16 @@ fn split_line_col(s: &str) -> (&str, Option<u32>, Option<u32>) {
 /// below a base (Claude Code started in a parent folder, printing paths of a
 /// repo it `cd`'d into) is looked up in the base's subfolders, two deep.
 pub fn resolve(path: &str, bases: &[PathBuf]) -> Option<PathBuf> {
+    resolve_in(path, bases, 3)
+}
+
+/// As [`resolve`], but a relative path is looked for only right under
+/// `bases`: one file system call or two, cheap enough for the UI thread.
+pub fn resolve_here(path: &str, bases: &[PathBuf]) -> Option<PathBuf> {
+    resolve_in(path, bases, 1)
+}
+
+fn resolve_in(path: &str, bases: &[PathBuf], levels: usize) -> Option<PathBuf> {
     let expanded = match path.strip_prefix("~/") {
         Some(rest) => crate::dirs::home()?.join(rest),
         None if path == "~" => crate::dirs::home()?,
@@ -179,13 +189,108 @@ pub fn resolve(path: &str, bases: &[PathBuf]) -> Option<PathBuf> {
     let candidates: Vec<&str> = std::iter::once(path).chain(diff_less).collect();
     let find = |dirs: &[PathBuf]| dirs.iter().flat_map(|d| candidates.iter().map(move |p| d.join(p))).find(|p| p.exists());
     let mut level = bases.to_vec();
-    for _ in 0..3 {
+    for depth in 0..levels {
+        if depth > 0 {
+            level = level.iter().flat_map(subdirs).take(400).collect();
+        }
         if let Some(p) = find(&level) {
             return Some(normalize(&p));
         }
-        level = level.iter().flat_map(subdirs).take(400).collect();
     }
     None
+}
+
+/// `text` (Markdown) with each inline code span that names a path
+/// `found` gives back made a link to it (`file://`, `#L<line>`), as T3
+/// Code shows them: `` `src/a.rs:12` `` → `` [`src/a.rs:12`](file:///p/src/a.rs#L12) ``.
+/// Fenced code and spans already in a link stay as they are.
+pub fn link_code_paths(text: &str, mut found: impl FnMut(&str) -> Option<PathBuf>) -> std::borrow::Cow<'_, str> {
+    let mut out = String::new();
+    let mut done = 0;
+    let mut fence: Option<&str> = None;
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let start = at;
+        at += line.len();
+        let t = line.trim_start();
+        let mark = ["```", "~~~"].into_iter().find(|m| t.starts_with(m));
+        match (fence, mark) {
+            (None, Some(m)) => fence = Some(m),
+            (Some(f), Some(m)) if f == m => fence = None,
+            _ => {},
+        }
+        if fence.is_some() || mark.is_some() {
+            continue;
+        }
+        let b = line.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] != b'`' {
+                i += 1;
+                continue;
+            }
+            // A single backtick each side: ``x`` and ```x``` are left alone.
+            let run = b[i..].iter().take_while(|&&c| c == b'`').count();
+            let Some(len) = (run == 1).then(|| line[i + 1..].find('`')).flatten() else {
+                i += run;
+                continue;
+            };
+            let close = i + 1 + len;
+            let code = &line[i + 1..close];
+            let single = b.get(close + 1) != Some(&b'`');
+            let in_link = i > 0 && b[i - 1] == b'[';
+            if single
+                && !in_link
+                && let Some(target) = path_of(code).and_then(|(p, l)| Some((found(p)?, l)))
+            {
+                out.push_str(&text[done..start + i]);
+                out.push_str(&format!(
+                    "[`{code}`](file://{}{})",
+                    percent_encode(&target.0.to_string_lossy()),
+                    target.1.map(|l| format!("#L{l}")).unwrap_or_default()
+                ));
+                done = start + close + 1;
+            }
+            i = close + 1;
+        }
+    }
+    if done == 0 {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    out.push_str(&text[done..]);
+    std::borrow::Cow::Owned(out)
+}
+
+/// The path (and line) a code span is, when it is only that: a word with a
+/// `/` or a file's extension.
+fn path_of(code: &str) -> Option<(&str, Option<u32>)> {
+    if code.is_empty() || code.chars().any(char::is_whitespace) || code.contains("://") {
+        return None;
+    }
+    let chars: Vec<char> = code.chars().collect();
+    let (range, link) = path_at(&chars, 0)?;
+    if range != (0..chars.len()) {
+        return None;
+    }
+    let Link::Path { line, .. } = link else { return None };
+    let (path, _, _) = split_line_col(code);
+    let named = path.contains('/')
+        || path
+            .rsplit_once('.')
+            .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty() && ext.chars().all(|c| c.is_ascii_alphanumeric()));
+    named.then_some((path, line))
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// `dir`'s subfolders, minus hidden ones and build/dependency output.
@@ -246,6 +351,20 @@ mod tests {
         assert_eq!(at("see README.md.", "README"), Some(("README.md".into(), path("README.md", None, None))));
         assert_eq!(at("a ... b", "..."), None);
         assert_eq!(at("a b", " "), None);
+    }
+
+    #[test]
+    fn code_spans_naming_files_become_links() {
+        let found = |p: &str| ["src/a.rs", "~/x y.md", "Cargo.toml"].contains(&p).then(|| PathBuf::from(format!("/r/{p}")));
+        assert_eq!(link_code_paths("see `src/a.rs:12` now", found), "see [`src/a.rs:12`](file:///r/src/a.rs#L12) now");
+        assert_eq!(link_code_paths("`Cargo.toml`", found), "[`Cargo.toml`](file:///r/Cargo.toml)");
+        // Not files, not paths, fenced, in a link already, or two backticks.
+        for same in
+            ["`src/b.rs`", "`cargo build`", "`a.b`", "```\n`src/a.rs`\n```\n", "[`src/a.rs`](x)", "``src/a.rs``", "`https://x.dev/a`"]
+        {
+            assert_eq!(link_code_paths(same, found), same, "{same}");
+        }
+        assert_eq!(from_uri("file:///r/x%20y.md#L3"), Some(path("/r/x y.md", Some(3), None)));
     }
 
     #[test]

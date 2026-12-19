@@ -61,9 +61,76 @@ impl TaskList {
     }
 }
 
-/// The tool `name` sets the task list.
+/// The tool `name` sets the task list: whole (TodoWrite, update_plan), or
+/// a task at a time (Claude's TaskCreate, TaskUpdate and TaskList, read as
+/// T3 Code reads them).
 pub fn is_task_tool(name: &str) -> bool {
-    matches!(name.to_ascii_lowercase().as_str(), "todowrite" | "update_plan")
+    matches!(name.to_ascii_lowercase().as_str(), "todowrite" | "update_plan") || one_at_a_time(name)
+}
+
+fn one_at_a_time(name: &str) -> bool {
+    matches!(name, "TaskCreate" | "TaskUpdate" | "TaskList")
+}
+
+/// Claude's list as its task calls up to `entries[at]` made it, by task id.
+fn claude_tasks(entries: &[Entry], at: usize) -> Option<TaskList> {
+    let mut tasks: Vec<(String, Task)> = Vec::new();
+    for e in &entries[..=at.min(entries.len().checked_sub(1)?)] {
+        let Entry::Tool(t) = e else { continue };
+        if t.error || !one_at_a_time(&t.name) {
+            continue;
+        }
+        let result = t.result.as_deref().unwrap_or_default();
+        let status = |v: Option<&Value>| match v.and_then(Value::as_str) {
+            Some("in_progress") => Some(TaskStatus::InProgress),
+            Some("completed") => Some(TaskStatus::Completed),
+            Some("pending") => Some(TaskStatus::Pending),
+            _ => None,
+        };
+        match t.name.as_str() {
+            // "Task #3 created successfully: Write the tests"
+            "TaskCreate" => {
+                let said = result.strip_prefix("Task #").and_then(|r| r.split_once(" created successfully: "));
+                let id = said.map(|(id, _)| id.to_owned()).unwrap_or_else(|| (tasks.len() + 1).to_string());
+                let Some(subject) = said.map(|(_, s)| s.trim().to_owned()).or_else(|| text(t.input.get("subject"))) else { continue };
+                if !t.done() && said.is_none() {
+                    continue;
+                }
+                let active_form = text(t.input.get("activeForm"));
+                tasks.retain(|(i, _)| *i != id);
+                tasks.push((id, Task { content: subject, status: TaskStatus::Pending, active_form }));
+            },
+            "TaskUpdate" if result.starts_with("Updated task #") => {
+                let Some(id) = text(t.input.get("taskId")) else { continue };
+                if t.input.get("status").and_then(Value::as_str) == Some("deleted") {
+                    tasks.retain(|(i, _)| *i != id);
+                    continue;
+                }
+                if let Some((_, task)) = tasks.iter_mut().find(|(i, _)| *i == id) {
+                    task.content = text(t.input.get("subject")).unwrap_or(task.content.clone());
+                    task.status = status(t.input.get("status")).unwrap_or(task.status);
+                }
+            },
+            // Its answer lists them all: "#1 [completed] Write the tests".
+            "TaskList" if t.done() => {
+                let listed: Vec<(String, Task)> = result
+                    .lines()
+                    .filter_map(|l| {
+                        let (id, rest) = l.trim().strip_prefix('#')?.split_once(' ')?;
+                        let (st, subject) = rest.strip_prefix('[')?.split_once("] ")?;
+                        let status = status(Some(&Value::from(st)))?;
+                        let subject = subject.split(" (").next().unwrap_or(subject).trim().to_owned();
+                        Some((id.to_owned(), Task { content: subject, status, active_form: None }))
+                    })
+                    .collect();
+                if !listed.is_empty() {
+                    tasks = listed;
+                }
+            },
+            _ => {},
+        }
+    }
+    Some(TaskList { tasks: tasks.into_iter().map(|(_, t)| t).collect(), explanation: None })
 }
 
 fn text(v: Option<&Value>) -> Option<String> {
@@ -179,6 +246,7 @@ pub fn diff(previous: &TaskList, current: &TaskList) -> Vec<Change> {
 /// The list call `entries[at]` sets, unless it failed.
 pub fn list_at(entries: &[Entry], at: usize) -> Option<TaskList> {
     match entries.get(at)? {
+        Entry::Tool(t) if !t.error && one_at_a_time(&t.name) => claude_tasks(entries, at),
         Entry::Tool(t) if !t.error => from_call(&t.name, &t.input),
         _ => None,
     }
@@ -189,8 +257,9 @@ pub fn list_at(entries: &[Entry], at: usize) -> Option<TaskList> {
 pub fn previous(entries: &[Entry], at: usize) -> Option<TaskList> {
     let Some(Entry::Tool(me)) = entries.get(at) else { return None };
     let name = me.name.to_ascii_lowercase();
+    let same = |t: &str| t.to_ascii_lowercase() == name || (one_at_a_time(&me.name) && one_at_a_time(t));
     entries[..at].iter().enumerate().rev().find_map(|(i, e)| match e {
-        Entry::Tool(t) if t.name.to_ascii_lowercase() == name => list_at(entries, i),
+        Entry::Tool(t) if same(&t.name) => list_at(entries, i),
         _ => None,
     })
 }
@@ -243,6 +312,27 @@ mod tests {
         assert_eq!(p.tasks[0].status, TaskStatus::InProgress);
         assert_eq!(p.explanation.as_deref(), Some("why"));
         assert!(from_call("Bash", &json!({})).is_none());
+    }
+
+    #[test]
+    fn claude_task_calls_build_the_list_one_task_at_a_time() {
+        let tool = |name: &str, input: Value, result: &str| {
+            let mut t = Tool::new(name.into(), input);
+            t.result = Some(result.into());
+            Entry::Tool(t)
+        };
+        let e = vec![
+            tool("TaskCreate", json!({ "subject": "Write tests" }), "Task #1 created successfully: Write tests"),
+            tool("TaskCreate", json!({ "subject": "Ship" }), "Task #2 created successfully: Ship"),
+            tool("TaskUpdate", json!({ "taskId": "1", "status": "in_progress" }), "Updated task #1 status"),
+            tool("TaskUpdate", json!({ "taskId": "2", "status": "deleted" }), "Updated task #2 deleted"),
+        ];
+        let l = list_at(&e, 3).unwrap();
+        assert_eq!(l.tasks.len(), 1);
+        assert_eq!((l.tasks[0].content.as_str(), l.tasks[0].status), ("Write tests", TaskStatus::InProgress));
+        let before = previous(&e, 3).unwrap();
+        assert_eq!(before.tasks.len(), 2);
+        assert_eq!(docked(&e).unwrap().tasks.len(), 1);
     }
 
     #[test]

@@ -145,6 +145,15 @@ impl TextView {
         self.inner = self.inner.code_block_wrap(f);
         self
     }
+    /// Draws a code block as something else (a diagram): what `f` gives
+    /// shows in place of its text; None keeps the text. Vendored for Tern.
+    pub fn code_block_body<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&CodeBlock, &mut Window, &mut App) -> Option<AnyElement> + Send + Sync + 'static,
+    {
+        self.inner = self.inner.code_block_body(f);
+        self
+    }
     /// Renders an element in the corner of every table.
     pub fn table_actions<F, E>(mut self, f: F) -> Self
     where
@@ -388,7 +397,10 @@ pub(super) fn resolve_component_style(
         .with_table_cell(table_cell)
         .with_inline_code(inline_code)
         .with_dark(is_dark);
-    style
+    match legacy.selection {
+        Some(color) => style.with_selection(color),
+        None => style,
+    }
 }
 
 fn refine_highlight_style(style: &mut HighlightStyle, refinement: HighlightStyle) {

@@ -442,6 +442,8 @@ pub struct Registry {
     pub centers: HashMap<String, f32>,
     /// Actors with a wake-up timer on its way.
     pub pending: std::collections::HashSet<String>,
+    /// The boxes with a `key`: what each is now, by its place.
+    keyed: HashMap<String, String>,
     /// Which compile of the templates the state belongs to.
     generation: u64,
 }
@@ -455,6 +457,7 @@ impl Registry {
     pub fn sync(&mut self, generation: u64) {
         if self.generation != generation {
             self.boxes.clear();
+            self.keyed.clear();
             self.generation = generation;
         }
     }
@@ -465,9 +468,23 @@ impl Registry {
         if !self.boxes.is_empty() {
             self.boxes.retain(|k, _| !k.starts_with(prefix));
         }
+        if !self.keyed.is_empty() {
+            self.keyed.retain(|k, _| !k.starts_with(prefix));
+        }
         if !self.actors.is_empty() {
             self.actors.retain(|k, _| !k.starts_with(prefix));
             self.stages.retain(|k, _| !k.starts_with(prefix));
+        }
+    }
+
+    /// The box at `base` is now `full` (its `key` says so): what was held
+    /// of the one before goes.
+    pub fn rekey(&mut self, base: &str, full: &str) {
+        if self.keyed.get(base).is_some_and(|k| k == full) {
+            return;
+        }
+        if let Some(old) = self.keyed.insert(base.to_owned(), full.to_owned()) {
+            self.boxes.remove(&old);
         }
     }
 
@@ -519,7 +536,9 @@ impl Registry {
         let st = self.boxes.entry(key.to_owned()).or_default();
         if fresh {
             st.last = now;
-            for a in &m.appear {
+            // An appear animation with `play` runs only when that holds as the
+            // box first shows (a row new to the chat, not one read back).
+            for a in m.appear.iter().filter(|a| a.play.as_ref().is_none_or(holds)) {
                 st.once.push((a.clone(), 0.));
             }
         }
@@ -854,6 +873,35 @@ mod tests {
         assert!(!run(&mut reg, &m, 3.5).running);
         reg.forget("k");
         assert!(run(&mut reg, &m, 4.).running);
+    }
+
+    #[test]
+    fn a_new_key_is_a_new_box_and_the_old_one_goes() {
+        let m = NodeMotion { appear: vec![Arc::new(anim(0.2))], ..Default::default() };
+        let mut reg = Registry::default();
+        let at = |reg: &mut Registry, key: &str, now: f64| reg.frame(key, &m, now, false, &HashMap::new(), &|_| true, &no_base);
+        reg.rekey("b", "b#1");
+        assert!(at(&mut reg, "b#1", 0.).running);
+        assert!(!at(&mut reg, "b#1", 0.21).running);
+        // The same key again changes nothing.
+        reg.rekey("b", "b#1");
+        assert!(!at(&mut reg, "b#1", 0.3).running);
+        reg.rekey("b", "b#2");
+        assert!(!reg.boxes.contains_key("b#1"));
+        assert!(at(&mut reg, "b#2", 0.4).running);
+    }
+
+    #[test]
+    fn an_appear_animation_with_play_runs_only_when_it_holds() {
+        let mut gated = anim(1.);
+        gated.play = Some(Cond::parse("fresh").unwrap());
+        let m = NodeMotion { appear: vec![Arc::new(gated)], ..Default::default() };
+        let mut reg = Registry::default();
+        let f = reg.frame("old", &m, 0., false, &HashMap::new(), &|_| false, &no_base);
+        assert!(!f.running);
+        // It stays still once seen, even when the condition holds later.
+        assert!(!reg.frame("old", &m, 0.1, false, &HashMap::new(), &|_| true, &no_base).running);
+        assert!(reg.frame("new", &m, 0., false, &HashMap::new(), &|_| true, &no_base).running);
     }
 
     #[test]

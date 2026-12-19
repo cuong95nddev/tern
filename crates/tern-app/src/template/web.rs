@@ -138,6 +138,9 @@ fn button_json(b: &ButtonNode) -> Json {
     if b.switch {
         m.insert("switch".into(), true.into());
     }
+    if b.checkbox {
+        m.insert("checkbox".into(), true.into());
+    }
     if b.menu.is_some() {
         m.insert("menu".into(), true.into());
     }
@@ -227,6 +230,7 @@ fn node_json(n: &Node, rem: f32, elements: &mut BTreeSet<&'static str>) -> Json 
         ("truncate", n.truncate),
         ("nowrap", n.nowrap),
         ("wrap", n.wrap),
+        ("select", n.select),
         ("clip", n.clip),
         ("border_under", n.border_under),
     ] {

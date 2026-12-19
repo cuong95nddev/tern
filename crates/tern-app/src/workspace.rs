@@ -2,7 +2,7 @@
 //! files, diffs, scratches) | changes. A window shows one of its workspaces at a time (see
 //! `main_window`), and a workspace can move between windows.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -35,6 +35,7 @@ use crate::file_icons;
 use crate::file_tree_view::{CollapseAll, FileTreeEvent, FileTreeView, NewFile, NewFolder, Refresh};
 use crate::git_log_view::{GitLog, GitLogEvent};
 use crate::git_row::{self, GitRow};
+use crate::history_view::{HistoryEvent, HistoryView};
 use crate::main_window::AgentsView;
 use crate::new_chat::Launch;
 use crate::new_tab::{NewTabButton, Open, Tool};
@@ -89,6 +90,7 @@ actions!(
         SearchInFiles,
         ToggleShells,
         ToggleServices,
+        ToggleHistory,
         ToggleSystem,
         ShowResources,
         ToggleUsage,
@@ -756,6 +758,7 @@ pub struct Workspace {
     scratches: Entity<ScratchesView>,
     shells: Entity<ShellsView>,
     services_view: Entity<ServicesView>,
+    history: Entity<HistoryView>,
     usage: Entity<UsageView>,
     system: Entity<SystemView>,
     tabs: Vec<CenterTab>,
@@ -781,6 +784,7 @@ pub struct Workspace {
     palette: Option<(Entity<Palette>, Subscription)>,
     show_shells: bool,
     show_services: bool,
+    show_history: bool,
     show_system: bool,
     show_usage: bool,
     /// The Workspace Status widget shows (never in the floating workspace).
@@ -852,6 +856,8 @@ pub enum WorkspaceEvent {
     TabsChanged,
     /// A chat not yet begun asks to begin elsewhere.
     Draft { chat: Entity<ChatView>, ask: DraftAsk },
+    /// Session History asks to go on with a saved session in its own folder.
+    OpenSession { root: PathBuf, agent: String, id: String, chat: bool },
 }
 
 impl EventEmitter<WorkspaceEvent> for Workspace {}
@@ -1047,6 +1053,14 @@ impl Workspace {
         });
         let usage = cx.new(UsageView::new);
         let system = cx.new(SystemView::new);
+        let history = cx.new(|cx| HistoryView::new(project.then(|| root.clone()), window, cx));
+        let history_sub = cx.subscribe_in(&history, window, |this, _, ev: &HistoryEvent, window, cx| match ev {
+            HistoryEvent::Resume { session, chat } => this.resume_saved(session, *chat, window, cx),
+            HistoryEvent::OpenLog(p) => this.open_log(p.clone(), window, cx),
+            HistoryEvent::Hide => {
+                this.hide_part("history", cx);
+            },
+        });
 
         let tree_sub = cx.subscribe_in(&tree, window, |this, _, ev: &FileTreeEvent, window, cx| match ev {
             FileTreeEvent::OpenFile { path, pin } => {
@@ -1175,6 +1189,7 @@ impl Workspace {
             scratches,
             shells,
             services_view,
+            history,
             usage,
             system,
             tabs: vec![],
@@ -1192,6 +1207,7 @@ impl Workspace {
             palette: None,
             show_shells: shown("shells"),
             show_services: shown("services"),
+            show_history: shown("history"),
             show_system: shown("system"),
             show_usage: shown("usage"),
             show_workspace_status: shown("workspace_status") && !floating,
@@ -1201,7 +1217,7 @@ impl Workspace {
             // Not over nothing: the panels to open show only when asked for.
             right_open: project
                 && shown("right_panel")
-                && ["explorer", "changes", "scratches", "shells", "services"].iter().any(|p| shown(p)),
+                && ["explorer", "changes", "scratches", "shells", "services", "history"].iter().any(|p| shown(p)),
             tabs_dock: None,
             layout: Layout::Pane(0),
             tab_pane: HashMap::new(),
@@ -1228,6 +1244,7 @@ impl Workspace {
                 changes_sub,
                 scratches_sub,
                 shells_sub,
+                history_sub,
                 services_sub,
                 usage_sub,
                 status_sub,
@@ -1467,6 +1484,7 @@ impl Workspace {
             ("scratches", self.show_scratches),
             ("shells", self.show_shells),
             ("services", self.show_services),
+            ("history", self.show_history),
             ("system", self.show_system),
             ("usage", self.show_usage),
             ("workspace_status", self.show_workspace_status),
@@ -1497,6 +1515,7 @@ impl Workspace {
             self.show_scratches,
             self.show_shells,
             self.show_services,
+            self.show_history,
             self.show_system,
             self.show_usage,
             self.show_agents,
@@ -1506,6 +1525,7 @@ impl Workspace {
             shown("scratches"),
             shown("shells"),
             shown("services"),
+            shown("history"),
             shown("system"),
             shown("usage"),
             shown("agents"),
@@ -1840,10 +1860,34 @@ impl Workspace {
             },
             ChatEvent::Draft(ask) => cx.emit(WorkspaceEvent::Draft { chat: view.clone(), ask: ask.clone() }),
             // `/fork`, `/side`: a chat of its own on a copy of the conversation.
-            ChatEvent::Fork { fork, at, question } => {
+            // T3 Code's side chat "Add to chat": the main chat gets it as a
+            // chip on its next message (opened again when it was closed).
+            ChatEvent::OpenSession { agent, id } => this.open_saved_session(agent, id, true, window, cx),
+            ChatEvent::AddToChat { parent, id, title } => {
+                let open = this.tabs.iter().position(|t| matches!(t, CenterTab::Chat { view: v, .. } if v.read(cx).session() == parent));
+                let main = match open {
+                    Some(ix) => {
+                        this.activate(ix, window, cx);
+                        match &this.tabs[ix] {
+                            CenterTab::Chat { view, .. } => Some(view.clone()),
+                            _ => None,
+                        }
+                    },
+                    None => {
+                        let agent = crate::chat_read::find(parent).map_or_else(|| view.read(cx).agent(), |(a, _)| a);
+                        let account = view.read(cx).account().to_owned();
+                        this.add_chat_view(&agent, &account, Some(parent.clone()), None, window, cx)
+                    },
+                };
+                match main {
+                    Some(main) => main.update(cx, |v, cx| v.attach_chat(id, title, window, cx)),
+                    None => window.push_notification("The main chat of this side chat is gone.", cx),
+                }
+            },
+            ChatEvent::Fork { fork, at, then } => {
                 let (agent, account) = (view.read(cx).agent(), view.read(cx).account().to_owned());
                 if let Some(new) = this.add_chat_view(&agent, &account, None, None, window, cx) {
-                    new.update(cx, |v, cx| v.begin_fork(fork.clone(), *at, question.clone(), window, cx));
+                    new.update(cx, |v, cx| v.begin_fork(fork.clone(), *at, then.clone(), window, cx));
                 }
             },
             // Attached (maybe to a new daemon): its id goes into the saved
@@ -2393,10 +2437,14 @@ impl Workspace {
         self.scratches.update(cx, |s, cx| s.refresh(cx));
     }
 
-    /// What closing tab `ix` would end: a Claude turn in progress (an idle
-    /// conversation resumes at the next launch), or a program a shell runs
+    /// What closing tab `ix` would end: an agent's turn in progress, in a
+    /// terminal or a chat (an idle conversation resumes at the next launch),
+    /// a chat's subagents or background commands, or a program a shell runs
     /// (not the `tail` following an agent's shell: it opens again).
     fn running_in(&self, ix: usize, cx: &App) -> Option<String> {
+        if let Some(CenterTab::Chat { view, .. }) = self.tabs.get(ix) {
+            return chat_running(view.read(cx));
+        }
         let t = self.tabs.get(ix)?.term()?;
         // Closing a service's tab leaves it running.
         if t.follows.is_some() || self.shows_service(t, cx) {
@@ -3324,6 +3372,22 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Quote `text` in the shown chat, else the last chat tab, and show it.
+    fn quote_in_chat(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = self.shown_chat().or_else(|| {
+            self.tabs.iter().rev().find_map(|t| match t {
+                CenterTab::Chat { view, .. } => Some(view.clone()),
+                _ => None,
+            })
+        });
+        let Some(chat) = chat else {
+            window.push_notification("Open a chat to add this to.", cx);
+            return;
+        };
+        self.show_tab(chat.entity_id(), window, cx);
+        chat.update(cx, |c, cx| c.quote(text, window, cx));
+    }
+
     /// The shown tab's chat, if it is one.
     fn shown_chat(&self) -> Option<Entity<ChatView>> {
         match self.tabs.get(self.active)? {
@@ -3574,25 +3638,29 @@ impl Workspace {
                 cx.notify();
             },
             TerminalEvent::PreviewImage(path) => self.preview_image(path.clone(), window, cx),
-            TerminalEvent::OpenPath { path, line, col } => {
-                // No explorer to show a folder in, or a file no tab can show
-                // (an archive, a binary, ...): the system's file manager.
-                if path.is_dir() && (!path.starts_with(&self.root) || !project_features(self.floating)) {
-                    return cx.reveal_path(path);
-                }
-                if !path.is_dir() && !crate::viewer::can_show(path) {
-                    return cx.reveal_path(path);
-                }
-                if path.is_dir() {
-                    self.reveal_part("explorer", window, cx);
-                    self.tree.update(cx, |t, cx| t.reveal(path, window, cx));
-                    return cx.notify();
-                }
-                match *line {
-                    Some(line) => self.open_file_at(path.clone(), line, *col, window, cx),
-                    None => self.open_file(path.clone(), false, window, cx),
-                }
-            },
+            TerminalEvent::OpenPath { path, line, col } => self.open_path(path, *line, *col, window, cx),
+        }
+    }
+
+    /// Opens a path a link names (a terminal's, a chat's): a file in a tab,
+    /// at `line` when given; a folder in the explorer.
+    fn open_path(&mut self, path: &std::path::Path, line: Option<u32>, col: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
+        // No explorer to show a folder in, or a file no tab can show
+        // (an archive, a binary, ...): the system's file manager.
+        if path.is_dir() && (!path.starts_with(&self.root) || !project_features(self.floating)) {
+            return cx.reveal_path(path);
+        }
+        if !path.is_dir() && !crate::viewer::can_show(path) {
+            return cx.reveal_path(path);
+        }
+        if path.is_dir() {
+            self.reveal_part("explorer", window, cx);
+            self.tree.update(cx, |t, cx| t.reveal(path, window, cx));
+            return cx.notify();
+        }
+        match line {
+            Some(line) => self.open_file_at(path.to_path_buf(), line, col, window, cx),
+            None => self.open_file(path.to_path_buf(), false, window, cx),
         }
     }
 
@@ -4525,9 +4593,13 @@ impl Workspace {
         self.tabs.get(self.active).filter(|t| is(t)).or_else(|| self.tabs.iter().find(|t| is(t))).map(CenterTab::entity_id)
     }
 
-    /// New thread (⌘N): the draft there is (one per project, as in T3 Code),
-    /// else a new chat with the default agent (Claude when it has no chat).
+    /// New thread here (⌘⌥N): the draft there is (one per project, as in T3
+    /// Code), else a new chat with the default agent (Claude when it has no
+    /// chat); with `agents.open_as_chat` off, the default tab (⌘T) instead.
     pub fn new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !cx.try_global::<crate::settings::AgentsConfig>().is_some_and(|c| c.open_as_chat) {
+            return self.new_default_tab(window, cx);
+        }
         if let Some(id) = self.draft(cx) {
             return self.show_tab(id, window, cx);
         }
@@ -4650,12 +4722,10 @@ impl Workspace {
         }
     }
 
-    /// Open a tab running `agent`, and the terminal tab shown after: the
-    /// new one, or, while Claude asks which account first (several are on),
-    /// the one shown before; `None` when no terminal tab shows.
-    pub fn new_agent_tab(&mut self, agent: AgentId, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<TerminalView>> {
+    /// Open a tab running `agent`: a chat when `agents.open_as_chat` says so,
+    /// else a terminal (Claude may ask which account first).
+    pub fn new_agent_tab(&mut self, agent: AgentId, window: &mut Window, cx: &mut Context<Self>) {
         self.add_tab(TabKind::Agent(agent), window, cx);
-        Some(self.tabs.get(self.active)?.term()?.view.clone())
     }
 
     /// What tab `i` shows: its label, its name for drags, and a terminal's
@@ -4786,6 +4856,7 @@ impl Workspace {
             "changes" => (self.show_changes, format!("Changes ({})", shortcut("⌘⇧G"))),
             "shells" => (self.show_shells, "Shells".to_owned()),
             "services" => (self.show_services, "Services".to_owned()),
+            "history" => (self.show_history, "Session History".to_owned()),
             "system" => (self.show_system, "System".to_owned()),
             "usage" => (self.show_usage, "Usage".to_owned()),
             "workspace_status" => (self.show_workspace_status, "Workspace Status".to_owned()),
@@ -4810,6 +4881,7 @@ impl Workspace {
             on("changes_on", "changes"),
             on("shells_on", "shells"),
             on("services_on", "services"),
+            on("history_on", "history"),
             on("system_on", "system"),
             on("usage_on", "usage"),
             on("agents_on", "agents"),
@@ -4909,7 +4981,7 @@ impl Workspace {
                 let parts: Vec<String> = docked.iter().flat_map(|t| t.parts()).map(str::to_owned).collect();
                 a.with_group_parts(parts)
             },
-            None => ["explorer", "changes", "scratches", "shells", "services"].map(String::from).to_vec(),
+            None => ["explorer", "changes", "scratches", "shells", "services", "history"].map(String::from).to_vec(),
         };
         let widget = |p: &str| cx.try_global::<template::Templates>().is_some_and(|t| t.is_widget(p));
         parts.into_iter().filter(|p| !widget(p)).filter_map(|p| self.part_button(&p).map(|b| (p, b))).collect()
@@ -4922,6 +4994,7 @@ impl Workspace {
             "scratches" => |this, w, cx| this.toggle_scratches(&ToggleScratches, w, cx),
             "shells" => |this, w, cx| this.toggle_shells(&ToggleShells, w, cx),
             "services" => |this, w, cx| this.toggle_services(&ToggleServices, w, cx),
+            "history" => |this, w, cx| this.toggle_history(&ToggleHistory, w, cx),
             "system" => |this, w, cx| this.toggle_system(&ToggleSystem, w, cx),
             "usage" => |this, w, cx| this.toggle_usage(&ToggleUsage, w, cx),
             "workspace_status" => |this, w, cx| this.toggle_workspace_status(&ToggleWorkspaceStatus, w, cx),
@@ -4950,7 +5023,7 @@ impl Workspace {
                 })
                 .collect(),
             _ if side == "left" => vec!["explorer".into(), "scratches".into()],
-            _ => vec!["changes".into(), "shells".into(), "services".into()],
+            _ => vec!["changes".into(), "shells".into(), "services".into(), "history".into()],
         };
         // Widgets are shown and hidden from the Widgets list, not the strips.
         let widget = |p: &str| cx.try_global::<template::Templates>().is_some_and(|t| t.is_widget(p));
@@ -5018,9 +5091,23 @@ impl Workspace {
     /// The values that name the project shown (its mark, color and name), on
     /// `scope`; none in the floating workspace, which is no project.
     fn project_vars(&self, scope: template::Scope, cx: &App) -> template::Scope {
-        let project = if project_features(self.floating) { self.name() } else { String::new() };
+        let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned());
+        // A Tern worktree's folder (`REPO/.worktrees/NAME`) is its
+        // repository's project, in worktree NAME.
+        let repo = self.root.parent().filter(|p| p.file_name().is_some_and(|n| n == tern_fs::worktree::DIR)).and_then(Path::parent);
+        let (project, own) = match repo.and_then(name) {
+            _ if !project_features(self.floating) => (String::new(), None),
+            Some(repo) => (repo, name(&self.root)),
+            None => (self.name(), None),
+        };
         let color = project_color(&project, cx.theme().is_dark());
+        // The worktree the shown tab works in, after the project's name.
+        let worktree = match self.changes_shown(cx) {
+            ChangesPick::Worktree(w) if project_features(self.floating) => name(&w),
+            _ => own,
+        };
         scope
+            .var("worktree", worktree.unwrap_or_default())
             .var("has_project", !project.is_empty())
             .var("project_bg", color.opacity(0.14))
             .var("project_text", color)
@@ -6498,6 +6585,7 @@ impl Workspace {
             "changes" => self.show_changes = on,
             "shells" => self.show_shells = on,
             "services" => self.show_services = on,
+            "history" => self.show_history = on,
             "system" => self.show_system = on,
             "usage" => self.show_usage = on,
             "workspace_status" => self.show_workspace_status = on && !self.floating,
@@ -6514,6 +6602,7 @@ impl Workspace {
             "changes" => self.show_changes,
             "shells" => self.show_shells,
             "services" => self.show_services,
+            "history" => self.show_history,
             "system" => self.show_system,
             "usage" => self.show_usage,
             "workspace_status" => self.show_workspace_status,
@@ -6532,6 +6621,7 @@ impl Workspace {
             .var("changes", shows("changes"))
             .var("shells", shows("shells"))
             .var("services", shows("services"))
+            .var("history", shows("history"))
             .var("right_panel", self.right_open)
             .var("system", self.show_system)
             .var("usage", self.show_usage)
@@ -6543,6 +6633,7 @@ impl Workspace {
             .slot("changes", self.changes_panel(cx).cached(cache_layout()))
             .slot("shells", self.shells.clone().cached(cache_layout()))
             .slot("services", self.services_view.clone().cached(cache_layout()))
+            .slot("history", self.history.clone().cached(cache_layout()))
             .slot("system", self.system.clone().cached(cache_layout()))
             .slot("usage", self.usage.clone().cached(cache_layout()))
             .slot("workspace_status", self.status_widget.clone().cached(cache_layout()))
@@ -6770,6 +6861,59 @@ impl Workspace {
 
     fn toggle_shells(&mut self, _: &ToggleShells, window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_part("shells", window, cx);
+    }
+
+    fn toggle_history(&mut self, _: &ToggleHistory, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_part("history", window, cx);
+    }
+
+    /// Go on with saved session `s` (Session History): here when it was
+    /// started in this folder, else in its own folder's workspace.
+    fn resume_saved(&mut self, s: &tern_chat::history::Session, chat: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let canon = |p: &Path| dunce::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+        match s.cwd.as_deref() {
+            Some(dir) if !project_features(self.floating) || canon(dir) != canon(&self.root) => {
+                if !dir.is_dir() {
+                    let note = format!("{} is gone: the session can only go on in the folder it was started in.", dir.display());
+                    window.push_notification(note, cx);
+                    return;
+                }
+                cx.emit(WorkspaceEvent::OpenSession { root: dir.to_owned(), agent: s.agent.clone(), id: s.id.clone(), chat });
+            },
+            _ => self.open_saved_session(&s.agent, &s.id, chat, window, cx),
+        }
+    }
+
+    /// Go on with `agent`'s saved conversation `id` in a chat tab (else a
+    /// terminal tab); a tab showing it already comes forward instead.
+    pub fn open_saved_session(&mut self, agent: &str, id: &str, chat: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.tabs.iter().position(|t| match t {
+            CenterTab::Chat { view, .. } => view.read(cx).session() == id,
+            CenterTab::Term(t) => t.session.as_deref() == Some(id),
+            _ => false,
+        });
+        if let Some(ix) = shown {
+            return self.activate(ix, window, cx);
+        }
+        let agent = AgentId::new(agent);
+        let claude = agent.is(tern_agent::CLAUDE);
+        let account = if claude { accounts::on(cx) } else { accounts::DEFAULT.to_owned() };
+        if chat {
+            self.add_chat(&agent, &account, Some(id.to_owned()), None, window, cx);
+        } else {
+            let kind = if claude { TabKind::claude() } else { TabKind::Agent(agent) };
+            self.add_term(kind, None, Some(id.to_owned()), None, &account, window, cx);
+        }
+    }
+
+    /// Show a saved session's file: in a tab, unless it is too big to.
+    fn open_log(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        const TAB_MAX: u64 = 8 << 20;
+        if path.metadata().is_ok_and(|m| m.len() > TAB_MAX) {
+            cx.reveal_path(&path);
+        } else {
+            self.open_file(path, true, window, cx);
+        }
     }
 
     fn toggle_services(&mut self, _: &ToggleServices, window: &mut Window, cx: &mut Context<Self>) {
@@ -7840,6 +7984,14 @@ impl Workspace {
                 self.show_resources(&ShowResources, window, cx);
                 "ok".into()
             },
+            "history-show" => {
+                self.toggle_history(&ToggleHistory, window, cx);
+                "ok".into()
+            },
+            cmd if cmd.starts_with("history-") => {
+                let cmd = cmd["history-".len()..].to_owned();
+                self.history.update(cx, |h, cx| h.control(&cmd, cx))
+            },
             // What the menu bar's Open does for session or chat ID.
             cmd if cmd.starts_with("reveal ") => {
                 let Ok(id) = cmd["reveal ".len()..].trim().parse::<u64>() else { return "error: reveal ID".into() };
@@ -7861,20 +8013,14 @@ impl Workspace {
                 if tern_agent::registry().get(id).is_none() {
                     return format!("error: no agent {id} (tern --agents lists them)");
                 }
-                match self.new_agent_tab(AgentId::new(id), window, cx) {
-                    Some(_) => "ok".into(),
-                    None => "error: no tab".into(),
-                }
+                self.new_agent_tab(AgentId::new(id), window, cx);
+                "ok".into()
             },
             cmd if cmd.starts_with("chat-open ") => {
-                self.add_chat(
-                    &AgentId::new(tern_agent::CLAUDE),
-                    accounts::DEFAULT,
-                    Some(cmd["chat-open ".len()..].trim().to_owned()),
-                    None,
-                    window,
-                    cx,
-                );
+                let mut words = cmd["chat-open ".len()..].split_whitespace();
+                let id = words.next().unwrap_or_default().to_owned();
+                let agent = words.next().unwrap_or(tern_agent::CLAUDE);
+                self.add_chat(&AgentId::new(agent), accounts::DEFAULT, Some(id), None, window, cx);
                 "ok".into()
             },
             cmd if cmd.starts_with("chat-") => {
@@ -7885,7 +8031,11 @@ impl Workspace {
                 let (name, arg) = cmd.split_once(' ').unwrap_or((cmd, ""));
                 match name {
                     "chat-send" => {
-                        view.update(cx, |v, cx| v.debug_send(arg, window, cx));
+                        view.update(cx, |v, cx| v.debug_send(arg, false, window, cx));
+                        "ok".into()
+                    },
+                    "chat-steer" => {
+                        view.update(cx, |v, cx| v.debug_send(arg, true, window, cx));
                         "ok".into()
                     },
                     "chat-type" => {
@@ -7901,6 +8051,9 @@ impl Workspace {
                     "chat-effort" => view.update(cx, |v, cx| v.debug_effort(arg, cx)),
                     "chat-rewind" => view.update(cx, |v, cx| v.debug_rewind(arg, window, cx)),
                     "chat-agent" => view.update(cx, |v, cx| v.debug_agent(arg, cx)),
+                    "chat-switch" => view.update(cx, |v, cx| v.debug_switch(arg, window, cx)),
+                    "chat-limit" => view.update(cx, |v, cx| v.debug_limit(arg, cx)),
+                    "chat-account" => view.update(cx, |v, cx| v.debug_account(arg, cx)),
                     // Click button NAME on the last open request (`allow`, `deny`, ...).
                     "chat-answer" => view.update(cx, |v, cx| v.debug_answer(arg, cx)),
                     _ => format!("error: unknown command {name:?}"),
@@ -8111,7 +8264,29 @@ fn tern_worktrees_of(root: &Path) -> Vec<KnownWorktree> {
     out
 }
 
-/// Ask before closing `what` while `jobs` run in it; `then` closes it.
+/// What closing chat `v` would end, as Orca's busy chat: its turn (or its
+/// start), the subagents it started, or the commands it runs in the
+/// background.
+fn chat_running(v: &ChatView) -> Option<String> {
+    let registry = tern_agent::registry();
+    let agent = v.agent();
+    let name = registry.get(agent.as_str()).map_or_else(|| agent.to_string(), |d| d.short_name.clone());
+    if matches!(v.status(), ActivityStatus::Working | ActivityStatus::Blocked) {
+        return Some(format!("{name}, mid-turn"));
+    }
+    let (agents, commands) = (v.running_subagents(), v.background_commands());
+    let plural = |n: usize, one: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {one}s") };
+    match (agents, commands) {
+        (0, 0) => None,
+        (a, 0) => Some(format!("{name}, {}", plural(a, "subagent"))),
+        (0, c) => Some(format!("{name}, {}", plural(c, "background command"))),
+        (a, c) => Some(format!("{name}, {} and {}", plural(a, "subagent"), plural(c, "background command"))),
+    }
+}
+
+/// Ask before closing `what` while `jobs` run in it; `then` closes it. With
+/// `confirm.close_running` off (the dialog's "Don't ask again"), it closes
+/// at once.
 pub fn confirm_close<T: 'static>(
     jobs: Vec<String>,
     what: &str,
@@ -8119,14 +8294,62 @@ pub fn confirm_close<T: 'static>(
     cx: &mut Context<T>,
     then: impl FnOnce(&mut T, &mut Window, &mut Context<T>) + 'static,
 ) {
-    let detail = format!("Still running: {}. Closing ends {}.", jobs.join(", "), if jobs.len() == 1 { "it" } else { "them" });
-    let answer = window.prompt(PromptLevel::Warning, &format!("Close {what}?"), Some(&detail), &["Close", "Cancel"], cx);
-    cx.spawn_in(window, async move |this, cx| {
-        if answer.await == Ok(0) {
-            let _ = this.update_in(cx, |this, window, cx| then(this, window, cx));
-        }
-    })
-    .detach();
+    if !crate::settings::ConfirmCloseRunning::on(cx) {
+        return cx.defer_in(window, then);
+    }
+    let detail = format!("Still running: {}. Closing stops {}.", jobs.join(", "), if jobs.len() == 1 { "it" } else { "them" });
+    let title = format!("Close {what}?");
+    let me = cx.entity().downgrade();
+    // Its buttons are drawn each frame; the first click closes it.
+    let then = Rc::new(RefCell::new(Some(then)));
+    let skip = Rc::new(Cell::new(false));
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let (then, skip, me) = (then.clone(), skip.clone(), me.clone());
+        let scope = || template::Scope::new("close-running").var("skip", skip.get());
+        let footer = template::render(
+            "dialog.close_running.footer",
+            scope(),
+            &mut |n, _, f| match (n, f) {
+                ("cancel", Framed::Button(b)) => b.on_click(|_, window, cx| window.close_dialog(cx)).into_any_element(),
+                ("ok", Framed::Button(b)) => {
+                    let (then, skip, me) = (then.clone(), skip.clone(), me.clone());
+                    b.on_click(move |_, window, cx| {
+                        window.close_dialog(cx);
+                        if skip.get() {
+                            crate::settings::ConfirmCloseRunning::turn_off(cx);
+                        }
+                        if let Some(then) = then.borrow_mut().take() {
+                            let _ = me.update(cx, |this, cx| then(this, window, cx));
+                        }
+                    })
+                    .into_any_element()
+                },
+                (_, f) => f.into_any_element(),
+            },
+            cx,
+        );
+        let (detail, skip) = (detail.clone(), skip.clone());
+        dialog.w(style::dialog_width(false, cx)).title(title.clone()).footer(footer).content(move |c, _, cx| {
+            let skip = skip.clone();
+            let scope = template::Scope::new("close-running").var("detail", detail.clone()).var("skip", skip.get());
+            c.child(template::render(
+                "dialog.close_running",
+                scope,
+                &mut |n, _, f| match (n, f) {
+                    ("skip", Framed::Checkbox(b)) => {
+                        let skip = skip.clone();
+                        b.on_click(move |on, window, _| {
+                            skip.set(*on);
+                            window.refresh();
+                        })
+                        .into_any_element()
+                    },
+                    (_, f) => f.into_any_element(),
+                },
+                cx,
+            ))
+        })
+    });
 }
 
 /// The layout of a cached view: it fills the place it is given (a cached
@@ -8155,6 +8378,12 @@ impl Render for Workspace {
             self.fill_empty(window, cx);
             return self.render_floating(cx).into_any_element();
         }
+        // Session History lists the sessions of where the active tab works.
+        let works_in = match self.changes_shown(cx) {
+            ChangesPick::Worktree(w) => w,
+            ChangesPick::Folder => self.root.clone(),
+        };
+        self.history.update(cx, |h, cx| h.set_current(Some(works_in), cx));
         // The floating workspace, shown here, takes the panes' place.
         let guest_here = crate::floating::shown_here(window.window_handle(), cx).is_some_and(|f| f.entity_id() != cx.entity_id());
         self.present_pages(!guest_here, cx);
@@ -8308,6 +8537,14 @@ impl Render for Workspace {
             .relative()
             .on_action(cx.listener(Self::float_part))
             .on_action(cx.listener(Self::on_open_browser))
+            .on_action(cx.listener(|this, a: &crate::link_text::OpenPath, w, cx| this.open_path(&a.path, a.line, a.col, w, cx)))
+            .on_action(cx.listener(|this, a: &crate::chat_view::QuoteInChat, w, cx| this.quote_in_chat(&a.0, w, cx)))
+            .on_action(cx.listener(|this, a: &crate::chat_view::RunInTerminal, w, cx| {
+                this.add_term_tab(TabKind::Shell, w, cx);
+                if let Some(t) = this.tabs.get(this.active).and_then(|t| t.term()) {
+                    t.view.update(cx, |v, cx| v.run_line(&a.0, cx));
+                }
+            }))
             .on_action(cx.listener(Self::new_panel))
             .on_action(cx.listener(Self::toggle_edit_layout))
             .on_action(cx.listener(Self::dock_part))
@@ -8328,6 +8565,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &SearchInFiles, w, cx| this.open_palette(palette::Mode::Search, w, cx)))
             .on_action(cx.listener(Self::toggle_shells))
             .on_action(cx.listener(Self::toggle_services))
+            .on_action(cx.listener(Self::toggle_history))
             .on_action(cx.listener(Self::toggle_system))
             .on_action(cx.listener(Self::show_resources))
             .on_action(cx.listener(Self::toggle_usage))
