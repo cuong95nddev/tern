@@ -226,6 +226,9 @@ mod tests {
         git_in(&root, &["init", "-q"]);
         git_in(&root, &["config", "user.email", "t@t"]);
         git_in(&root, &["config", "user.name", "t"]);
+        // Files come back as git checks them out: with Windows CI's global
+        // autocrlf=true, as CRLF. The test compares bytes, so no conversion.
+        git_in(&root, &["config", "core.autocrlf", "false"]);
         std::fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
         std::fs::write(root.join("kept.rs"), "one\n").unwrap();
         std::fs::write(root.join("gone.rs"), "two\n").unwrap();
