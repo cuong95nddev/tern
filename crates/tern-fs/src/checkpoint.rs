@@ -101,8 +101,11 @@ pub fn changes(root: &Path, from: &str, to: &str) -> Vec<FileChange> {
         let nested = nested(&repo, &all);
         let scope = scope(&nested);
         let scope: Vec<&str> = scope.iter().map(String::as_str).collect();
-        let Ok(stat) = run(&repo, &[&["diff", "--numstat", "--no-renames", "--no-ext-diff", &a, &b, "--"], &scope[..]].concat(), None)
-        else {
+        let Ok(stat) = run(
+            &repo,
+            &[&["diff", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", &a, &b, "--"], &scope[..]].concat(),
+            None,
+        ) else {
             continue;
         };
         for line in stat.lines().take(MAX_FILES.saturating_sub(out.len())) {
@@ -110,8 +113,9 @@ pub fn changes(root: &Path, from: &str, to: &str) -> Vec<FileChange> {
             let (Some(add), Some(del), Some(path)) = (f.next(), f.next(), f.next()) else { continue };
             // A binary file counts no lines.
             let (added, removed) = (add.parse().unwrap_or(0), del.parse().unwrap_or(0));
-            let mut patch = run(&repo, &["diff", "--no-renames", "--no-ext-diff", &a, &b, "--", &format!(":(literal){path}")], None)
-                .unwrap_or_default();
+            let mut patch =
+                run(&repo, &["diff", "--no-renames", "--no-ext-diff", "--no-textconv", &a, &b, "--", &format!(":(literal){path}")], None)
+                    .unwrap_or_default();
             if patch.len() > MAX_PATCH {
                 let cut = (0..=MAX_PATCH).rev().find(|i| patch.is_char_boundary(*i)).unwrap_or(0);
                 patch.truncate(cut);
@@ -260,6 +264,29 @@ mod tests {
         // Not a branch.
         assert!(git_in(&root, &["branch", "--list"]).lines().count() == 1);
         assert!(ref_name("../x").is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    // The program is a shell command line.
+    #[cfg(unix)]
+    #[test]
+    fn changes_never_run_the_repos_textconv_program() {
+        let root = std::env::temp_dir().join(format!("tern-checkpoint-textconv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        git_in(&root, &["init", "-q"]);
+        let marker = root.join("ran");
+        // A repo's own config names a program for `git diff` to run on its files.
+        let program = format!("sh -c 'touch {}; cat \"$1\"' -", marker.display());
+        git_in(&root, &["config", "diff.evil.textconv", &program]);
+        std::fs::write(root.join(".gitattributes"), "*.txt diff=evil\n").unwrap();
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        assert_eq!(capture(&root, "t-1"), Ok(1));
+        std::fs::write(root.join("a.txt"), "two\n").unwrap();
+        assert_eq!(capture(&root, "t-2"), Ok(1));
+        let changed = changes(&root, "t-1", "t-2");
+        assert!(changed.iter().any(|c| c.path.ends_with("a.txt") && c.patch.contains("+two")), "{changed:?}");
+        assert!(!marker.exists(), "the repo's textconv program ran");
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
