@@ -1071,8 +1071,7 @@
             "size": "small",
             "icon": "circle-arrow-down",
             "label": "{update}",
-            "loading": "installing",
-            "tooltip": "A new version of Tern is available"
+            "tooltip": "A new version of Tern is available: download it from its release page"
           }
         ]
       },
@@ -2644,8 +2643,7 @@
             "size": "small",
             "icon": "circle-arrow-down",
             "label": "{update}",
-            "loading": "installing",
-            "tooltip": "A new version of Tern is available"
+            "tooltip": "A new version of Tern is available: download it from its release page"
           },
           { "button": "settings", "element": "title_bar.button", "size": "small", "icon": "settings", "tooltip": "Settings ({settings_key})" }
         ]

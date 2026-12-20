@@ -197,7 +197,7 @@ Ask an agent in a Tern tab to "make the terminal background navy" and it can do 
 
 ## Updates
 
-Tern checks for a new release at launch and every 6 hours. When one is available, **Update to x.y.z** appears in the workspace bar (also under **Tern ▸ Check for Updates…** on macOS, **Help ▸ Check for Updates…** on Windows and Linux). Set `TERN_NO_UPDATE_CHECK=1` to turn this off.
+Tern checks for a new release at launch and every 6 hours. When one is available, **Update to x.y.z** appears in the workspace bar (also under **Tern ▸ Check for Updates…** on macOS, **Help ▸ Check for Updates…** on Windows and Linux): it opens the release's page, where you download the new version and install it over this one. Set `TERN_NO_UPDATE_CHECK=1` to turn the check off.
 
 ## Building from source
 
@@ -247,7 +247,7 @@ repository variable `SIGNPATH_ORGANIZATION_ID` and the secret `SIGNPATH_API_TOKE
 SignPath sign `tern.exe`, packs it into the installer and has the installer signed; each request waits for approval
 in SignPath. The project there needs the artifact configurations in `packaging/windows/signpath/` (slugs `tern-exe`,
 `tern-setup`), project slug `tern` and signing policy `release-signing` (or set `SIGNPATH_PROJECT_SLUG` /
-`SIGNPATH_POLICY_SLUG`). Then set `WINDOWS_SIGNER` to the certificate's thumbprint so Tern installs updates itself.
+`SIGNPATH_POLICY_SLUG`).
 
 ## Reference
 

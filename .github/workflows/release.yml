@@ -126,7 +126,6 @@ jobs:
         if: vars.SIGNPATH_ORGANIZATION_ID != ''
         env:
           TERN_RELEASE_REPO: ${{ vars.RELEASE_REPO || github.repository }}
-          TERN_WINDOWS_SIGNER: ${{ vars.WINDOWS_SIGNER }}
         run: |
           cargo build --locked --release -p tern-app --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
@@ -157,9 +156,6 @@ jobs:
         id: setup
         env:
           TERN_RELEASE_REPO: ${{ vars.RELEASE_REPO || github.repository }}
-          # Thumbprints of the installer's signing certificates; Tern installs
-          # updates only when set (and the installer is signed by one).
-          TERN_WINDOWS_SIGNER: ${{ vars.WINDOWS_SIGNER }}
           SIGNED: ${{ vars.SIGNPATH_ORGANIZATION_ID != '' }}
         run: |
           if ($env:SIGNED -eq "true") {

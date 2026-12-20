@@ -43,11 +43,6 @@ fn killed_by(restarted: Instant, started: Instant) -> bool {
     started < restarted && restarted.elapsed() < WINDOW
 }
 
-/// How many terminals run in the background (in all windows).
-pub fn running(cx: &App) -> usize {
-    cx.global::<AppServices>().0.mux.existing().and_then(|c| c.list().ok()).map_or(0, |l| l.len())
-}
-
 /// What a restart would end, worked out off the UI thread.
 #[derive(Clone)]
 struct Outlook {

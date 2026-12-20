@@ -66,9 +66,8 @@ pub fn publish(parts: impl IntoIterator<Item = (&'static str, Value)>, ws: Optio
         ("open_key", shortcut("⌘O").into()),
         ("title_bar_border", window_state::title_bar_border().into()),
     ]);
-    if let Some((release, installing)) = crate::update::offered(cx) {
-        let label = if installing { "Installing update…".to_owned() } else { format!("Update to {}", release.version) };
-        v.extend([("update", label.into()), ("installing", installing.into())]);
+    if let Some(release) = crate::update::offered(cx) {
+        v.extend([("update", format!("Update to {}", release.version).into())]);
     }
     v.extend(parts);
     cx.set_global(Shared { values: Arc::new(v), ws });
@@ -171,7 +170,7 @@ pub(super) fn button(name: &str, b: Button, cx: &App) -> Result<AnyElement, Butt
             .into_any_element(),
         "update" => b
             .on_click(|_, _, cx| {
-                if let Some((release, false)) = crate::update::offered(cx) {
+                if let Some(release) = crate::update::offered(cx) {
                     crate::update::offer(release, cx)
                 }
             })

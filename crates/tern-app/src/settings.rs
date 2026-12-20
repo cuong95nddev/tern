@@ -1861,7 +1861,7 @@ the code gives is drawn with `\"each\"` and `\"item\"`; the `children` of an
 |---|---|---|
 | `window` | `workspace`, `title_bar_border` (a line runs under the title bar: its button shows while the layout is edited) | `welcome`, `workspace` |
 | `workspace` | `explorer`, `scratches`, `changes`, `shells`, `history`, `system`, `usage`, `path` | `left_strip`, `agents`, `explorer`, `scratches`, `center`, `changes`, `shells`, `history`, `system`, `usage` |
-| `title_bar` | `title`, `background`, `settings_error`, `settings_key`, `caffeine_icon`, `caffeine_tooltip`, `caffeine_on` (the keep-awake cup, lit unless Off; its menu is `menu.caffeine`), `update` (the offer's label, when a new version is offered), `installing`, `editing_layout` (the layout is edited: its Done button and the title bar line's button show), `title_bar_border` (a line runs under the title bar), `has_widgets` (its `widgets` button opens `widgets.popover`); list `parts` (`part`, `icon`, `on`, `tooltip`) | |
+| `title_bar` | `title`, `background`, `settings_error`, `settings_key`, `caffeine_icon`, `caffeine_tooltip`, `caffeine_on` (the keep-awake cup, lit unless Off; its menu is `menu.caffeine`), `update` (the offer's label, when a new version is offered), `editing_layout` (the layout is edited: its Done button and the title bar line's button show), `title_bar_border` (a line runs under the title bar), `has_widgets` (its `widgets` button opens `widgets.popover`); list `parts` (`part`, `icon`, `on`, `tooltip`) | |
 | `workspace_status` | `has_repo`, `files`, `clean`, `added`, `removed`, `services`, `services_on`; list `ports` (`port`); frames `changes` (shows the Changes panel), `services` (the Services panel), `port` (opens it in the browser) | |
 | `widgets.list` | list `widgets` (`part`, `icon`, `label`, `on`; frame `widget`: a click shows the widget or puts it away, a drag drops it in the layout) | |
 | `widgets.popover` | | `widgets` (`widgets.list`) |
@@ -2000,7 +2000,7 @@ A slot you leave out is not drawn. Mistakes show in the status bar.
 
 Some values and buttons belong to the app, so every template has them, in any
 bar or panel. The values: `caffeine_icon`, `caffeine_tooltip`, `caffeine_on`,
-`settings_key`, `open_key`, `update`, `installing`,
+`settings_key`, `open_key`, `update`,
 `editing_layout`, `title_bar_border`, `window_title`, `window_maximized`,
 `background_status`, `settings_error`, and `explorer_on`, `changes_on`, `scratches_on`,
 `shells_on`, `services_on`, `system_on`, `usage_on`, `agents_on` (that panel shows).
