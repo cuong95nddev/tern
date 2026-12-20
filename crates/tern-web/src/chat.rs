@@ -37,7 +37,8 @@ pub struct ChatView {
     cwd: PathBuf,
     /// What the page opened (a run, a folded turn), as the chat tab keeps it.
     open: HashSet<Open>,
-    /// What the page was sent of each entry, of each row, and of the rest.
+    /// What the page was sent of each entry, of each row (by [`row_key`]),
+    /// and of the rest.
     sent: Vec<String>,
     sent_rows: Vec<String>,
     sent_state: Value,
@@ -425,20 +426,21 @@ impl ChatView {
             "mode": self.t.permission_mode,
             "title": self.t.title,
         });
-        let rows: Vec<String> = self.rows().iter().map(Value::to_string).collect();
-        let rows_from = rows.iter().zip(&self.sent_rows).position(|(a, b)| a != b).unwrap_or(rows.len().min(self.sent_rows.len()));
+        let rows = self.rows();
+        let keys: Vec<String> = rows.iter().map(row_key).collect();
+        let rows_from = keys.iter().zip(&self.sent_rows).position(|(a, b)| a != b).unwrap_or(keys.len().min(self.sent_rows.len()));
         if from == now.len()
             && now.len() == self.sent.len()
-            && rows_from == rows.len()
-            && rows.len() == self.sent_rows.len()
+            && rows_from == keys.len()
+            && keys.len() == self.sent_rows.len()
             && state == self.sent_state
         {
             return None;
         }
         let entries: Vec<Value> = now[from..].iter().map(|e| serde_json::from_str(e).unwrap_or_default()).collect();
-        let shown_rows: Vec<Value> = rows[rows_from..].iter().map(|r| serde_json::from_str(r).unwrap_or_default()).collect();
+        let shown_rows: Vec<Value> = rows[rows_from..].to_vec();
         self.sent = now;
-        self.sent_rows = rows;
+        self.sent_rows = keys;
         self.sent_state = state.clone();
         let mut m = json!({
             "t": "chat-entries",
@@ -644,6 +646,19 @@ impl ChatView {
     }
 }
 
+/// What a row is to tell the page whether it changed: a turn's "Working
+/// for" bar without its time, which the page ticks on by itself from the
+/// time it was sent.
+fn row_key(row: &Value) -> String {
+    let mut row = row.clone();
+    if let Some(vars) = row.get_mut("vars").and_then(Value::as_object_mut)
+        && vars.remove("working_ms").is_some()
+    {
+        vars.remove("label");
+    }
+    row.to_string()
+}
+
 /// What the page did on the question card.
 #[derive(Debug, Clone, PartialEq)]
 pub enum QuestionAct {
@@ -831,6 +846,17 @@ mod tests {
         assert_eq!(m["from"], 1);
         assert_eq!(m["entries"][0]["kind"], "text");
         assert_eq!(m["entries"][0]["text"], "Done.");
+    }
+
+    /// The page ticks a working turn's time on by itself: time going by
+    /// sends nothing.
+    #[test]
+    fn a_working_turn_is_not_sent_again_as_its_time_goes_by() {
+        let mut v = view();
+        v.viewing(0, &[r#"{"type":"user","message":{"content":[{"type":"text","text":"go"}]}}"#.to_owned()], None, &hooks());
+        assert!(v.t.busy);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(v.changes(), None);
     }
 
     #[test]
