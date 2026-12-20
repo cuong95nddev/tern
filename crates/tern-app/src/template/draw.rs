@@ -1586,6 +1586,12 @@ impl Drawer<'_, '_> {
                 d
             },
         };
+        // A layer placed over the rest (a popover, a find bar, a menu)
+        // keeps clicks from what is under it, as a window over another
+        // does; a placed mark with no `z` (a dot, a fade) lets them by.
+        if place.is_some() && n.z > 0 {
+            d = d.occlude();
+        }
         if n.clip || n.truncate {
             d = d.overflow_hidden();
         }

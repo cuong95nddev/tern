@@ -1104,6 +1104,28 @@
     },
     "children": [
       {
+        "when": "!in_folder",
+        "element": "agents.thread.meta",
+        "layout": "row",
+        "align": "center",
+        "children": [
+          { "icon": "folder-open", "element": "agents.thread.meta.icon", "shrink": 0, "style": { "text": "{project_text}" } },
+          { "element": "agents.thread.project", "shrink": 0, "truncate": true, "style": { "text": "{project_text}" }, "text": "{project}" },
+          {
+            "when": "thread_wt",
+            "layout": "row",
+            "align": "center",
+            "shrink": 1,
+            "style": { "min_width": 0, "gap": 4 },
+            "children": [
+              { "icon": "git-branch", "element": "agents.thread.meta.icon", "shrink": 0 },
+              { "shrink": 1, "truncate": true, "text": "{thread_wt}" }
+            ]
+          },
+          { "grow": 1 }
+        ]
+      },
+      {
         "layout": "row",
         "align": "center",
         "style": { "gap": 6 },
@@ -1231,28 +1253,6 @@
           { "when": "working && doing", "element": "agents.recent.tool", "grow": 1, "shrink": 1, "truncate": true, "shimmer": "working", "style": { "min_width": 0 }, "text": "{doing}" },
           { "when": "say && !working || say && !doing", "element": "agents.recent", "grow": 1, "shrink": 1, "truncate": true, "shimmer": "working", "style": { "min_width": 0 }, "text": "{say}" },
           { "when": "doing && !working && !say", "element": "agents.recent.tool", "grow": 1, "shrink": 1, "truncate": true, "style": { "min_width": 0 }, "text": "{doing}" }
-        ]
-      },
-      {
-        "when": "!in_folder",
-        "element": "agents.thread.meta",
-        "layout": "row",
-        "align": "center",
-        "children": [
-          { "icon": "folder-open", "element": "agents.thread.meta.icon", "shrink": 0, "style": { "text": "{project_text}" } },
-          { "element": "agents.thread.project", "shrink": 0, "truncate": true, "style": { "text": "{project_text}" }, "text": "{project}" },
-          {
-            "when": "thread_wt",
-            "layout": "row",
-            "align": "center",
-            "shrink": 1,
-            "style": { "min_width": 0, "gap": 4 },
-            "children": [
-              { "icon": "git-branch", "element": "agents.thread.meta.icon", "shrink": 0 },
-              { "shrink": 1, "truncate": true, "text": "{thread_wt}" }
-            ]
-          },
-          { "grow": 1 }
         ]
       }
     ]
@@ -1565,8 +1565,8 @@
       "active": { "background": "$agents.folder.active_background", "text": "$agents.folder.active_text" }
     },
     "children": [
-      { "icon": "folder-open", "element": "agents.folder.icon", "shrink": 0 },
-      { "element": "agents.folder.mark", "layout": "row", "align": "center", "shrink": 1, "truncate": true, "text": "{name}" },
+      { "icon": "folder-open", "element": "agents.folder.icon", "shrink": 0, "style": { "text": "{project_text}" } },
+      { "element": "agents.folder.mark", "layout": "row", "align": "center", "shrink": 1, "truncate": true, "style": { "text": "{project_text}" }, "text": "{name}" },
       {
         "when": "wt_name",
         "element": "agents.folder.worktree",
@@ -6107,6 +6107,7 @@
     "children": [
       {
         "element": "chat.lane",
+        "frame": "foot_lane",
         "grow": 1,
         "children": [
           { "element": "chat.card.base", "style": { "radius": "$chat.prompt.radius" }, "children": [{
@@ -6165,6 +6166,7 @@
     "children": [
       {
         "element": "chat.lane",
+        "frame": "foot_lane",
         "grow": 1,
         "children": [
           {
@@ -6567,26 +6569,22 @@
       { "when": "rail_none", "element": "chat.commands.note", "text": "No messages match" },
       {
         "frame": "rail_list",
-        "children": [
-          {
-            "each": "rail_results",
-            "item": {
-              "frame": "rail_row",
-              "element": "chat.commands.row",
-              "layout": "row",
-              "align": "center",
-              "style": { "gap": 8 },
-              "states": {
-                "on": { "background": "$chat.commands.row.selected_background", "text": "$chat.commands.row.selected_text" },
-                "current && !on": { "text": "$chat.line.target.hover_text" }
-              },
-              "children": [
-                { "grow": 1, "shrink": 1, "truncate": true, "text": "{label}" },
-                { "when": "time", "shrink": 0, "element": "chat.commands.about", "text": "{time}" }
-              ]
-            }
-          }
-        ]
+        "each": "rail_results",
+        "item": {
+          "frame": "rail_row",
+          "element": "chat.commands.row",
+          "layout": "row",
+          "align": "center",
+          "style": { "gap": 8 },
+          "states": {
+            "on": { "background": "$chat.commands.row.selected_background", "text": "$chat.commands.row.selected_text" },
+            "current && !on": { "text": "$chat.line.target.hover_text" }
+          },
+          "children": [
+            { "grow": 1, "shrink": 1, "truncate": true, "text": "{label}" },
+            { "when": "time", "shrink": 0, "element": "chat.commands.about", "text": "{time}" }
+          ]
+        }
       }
     ]
   },
@@ -6672,6 +6670,7 @@
     "children": [
       {
         "element": "chat.lane",
+        "frame": "foot_lane",
         "grow": 1,
         "children": [
           {
@@ -7493,6 +7492,7 @@
     "children": [
       {
         "element": "chat.lane",
+        "frame": "foot_lane",
         "grow": 1,
         "children": [
       {
@@ -7767,6 +7767,7 @@
     "children": [
       {
         "element": "chat.lane",
+        "frame": "foot_lane",
         "grow": 1,
         "children": [
           { "element": "chat.card.base", "style": { "radius": "$chat.approval.radius" }, "children": [{
@@ -7850,7 +7851,7 @@
     "layout": "row",
     "justify": "center",
     "shrink": 0,
-    "children": [{ "element": "chat.lane", "grow": 1, "children": [
+    "children": [{ "element": "chat.lane", "frame": "foot_lane", "grow": 1, "children": [
       { "element": "chat.card.base", "style": { "radius": "$chat.question.radius" }, "children": [{
         "frame": "question",
         "element": "chat.question",
@@ -7936,7 +7937,7 @@
     "layout": "row",
     "justify": "center",
     "shrink": 0,
-    "children": [{ "element": "chat.lane", "grow": 1, "children": [
+    "children": [{ "element": "chat.lane", "frame": "foot_lane", "grow": 1, "children": [
       { "element": "chat.card.base", "style": { "radius": "$chat.question.strip.radius" }, "children": [{
         "frame": "ask_strip",
         "layout": "row",
@@ -7956,7 +7957,7 @@
     "layout": "row",
     "justify": "center",
     "shrink": 0,
-    "children": [{ "element": "chat.lane", "grow": 1, "children": [
+    "children": [{ "element": "chat.lane", "frame": "foot_lane", "grow": 1, "children": [
       { "element": "chat.card.base", "style": { "radius": "$chat.question.strip.radius" }, "children": [{
         "frame": "q_strip",
         "layout": "row",

@@ -2255,6 +2255,8 @@ impl MainWindow {
                         .var("worktree", true),
                     None => folder.var("name", name.clone()),
                 };
+                // As its threads' cards show it (the Threads view).
+                let folder = folder.var("project_text", crate::workspace::project_color(&name, cx.theme().is_dark()));
                 entries.push(Entry::Folder(i));
                 items.push(card_vars(folder.at(entries.len() - 1), true));
                 if open || threads {
@@ -2321,6 +2323,7 @@ impl MainWindow {
                     .var("name", name.clone())
                     .var("wt_name", card.tag.clone())
                     .var("worktree", true)
+                    .var("project_text", crate::workspace::project_color(&name, cx.theme().is_dark()))
                     .var("active", card.slot.is_some_and(|k| k == self.active) && !floating_shown)
                     .var("open", open)
                     .var("buttons", !removing)

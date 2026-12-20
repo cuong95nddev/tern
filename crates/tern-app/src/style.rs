@@ -751,18 +751,18 @@ the folder holds several)",
     },
     Element {
         name: "agents.thread.meta",
-        about: "A thread card's last line: its folder's mark and name, its worktree or branch (none on the default branch), the agent's icon",
+        about: "A thread card's first line, over its title: its folder's mark and name, its worktree or branch (none on the default branch), the agent's icon",
         groups: &[&[
             ("gap", Len, "6"),
             ("min_height", Len, "16"),
-            ("margin_top", Len, "2"),
+            ("margin_bottom", Len, "2"),
             ("font_size", Len, "$text_xs"),
             ("text", Color, "$text_muted"),
         ]],
     },
     Element {
         name: "agents.thread.meta.icon",
-        about: "The branch mark on a thread card's last line",
+        about: "The branch mark on a thread card's first line",
         groups: &[&[("size", Len, "14"), ("text", Color, "$text_muted")]],
     },
     Element {

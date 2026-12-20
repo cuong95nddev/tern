@@ -506,6 +506,11 @@ pub struct ChatView {
     rail_hover: bool,
     rail_filter: Option<(Entity<InputState>, Subscription)>,
     rail_pick: Option<usize>,
+    /// The rail panel's list, scrolled to the result marked when it
+    /// changes (else it opens on the first messages, the marked one out of
+    /// sight).
+    rail_scroll: ScrollHandle,
+    rail_scrolled: std::cell::Cell<Option<usize>>,
     mode: PermissionMode,
     /// The user picked `mode`; else Claude starts in its own (the user's
     /// settings and arguments) and says which.
@@ -877,6 +882,8 @@ impl ChatView {
             rail_hover: false,
             rail_filter: None,
             rail_pick: None,
+            rail_scroll: ScrollHandle::new(),
+            rail_scrolled: std::cell::Cell::new(None),
             mode: PermissionMode::Default,
             mode_picked: false,
             build_mode: PermissionMode::Default,
@@ -4061,12 +4068,19 @@ impl ChatView {
         let Some((input, _)) = &self.rail_filter else { return scope.var("rail_open", false) };
         let open = self.rail_hover || input.read(cx).focus_handle(cx).is_focused(window);
         if !open {
+            self.rail_scrolled.set(None);
             return scope.var("rail_open", false);
         }
         let query = self.rail_query(cx);
         let results = rail_filter(items, &query);
         let now = current.and_then(|c| results.iter().position(|(k, _)| *k == c));
         let marked = self.rail_marked(results.len(), now, !query.is_empty());
+        if self.rail_scrolled.get() != marked {
+            self.rail_scrolled.set(marked);
+            if let Some(m) = marked {
+                self.rail_scroll.scroll_to_item(m);
+            }
+        }
         let count = if query.is_empty() { String::new() } else { format!("{} of {}", results.len(), items.len()) };
         let rows = results
             .iter()
@@ -8515,6 +8529,10 @@ impl Render for ChatView {
                         }
                     }))
                     .into_any_element(),
+                // The foot floats over the timeline: its cards and message
+                // box keep clicks from the rows under them (a changed
+                // files card opened its file), the space beside them doesn't.
+                ("foot_lane", Framed::Box(d)) => d.occlude().into_any_element(),
                 ("foot", Framed::Box(d)) => d
                     .child(tell_spot(&me, (None, self.foot), |this, b| {
                         this.foot = Some(b.top());
@@ -8647,7 +8665,9 @@ impl Render for ChatView {
                         cx.notify();
                     }))
                     .into_any_element(),
-                ("rail_list", Framed::Box(d)) => d.id("chat-rail-list").overflow_y_scroll().max_h(px(360.)).into_any_element(),
+                ("rail_list", Framed::Box(d)) => {
+                    d.id("chat-rail-list").overflow_y_scroll().track_scroll(&self.rail_scroll).max_h(px(360.)).into_any_element()
+                },
                 ("rail_row", Framed::Box(d)) => {
                     let at = item.unwrap_or(0);
                     d.id(SharedString::from(format!("chat-rail-row-{at}")))
