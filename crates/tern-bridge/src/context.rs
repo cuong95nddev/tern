@@ -289,8 +289,14 @@ impl Meter {
             },
             // Its answer to `get_context_usage`: the window's size, which
             // otherwise comes only as a turn ends (a `result`).
+            // With `CLAUDE_CODE_AUTO_COMPACT_WINDOW` set (`autocompactSource`
+            // "env": an admin's remote settings can set it) both sizes are
+            // that window, not the model's the conversation runs to.
             Some("control_response") => {
-                let answer = line.pointer("/response/response").filter(|a| a.get("totalTokens").is_some());
+                let answer = line
+                    .pointer("/response/response")
+                    .filter(|a| a.get("totalTokens").is_some())
+                    .filter(|a| a.get("autocompactSource").and_then(Value::as_str) != Some("env"));
                 let size = |k: &str| answer.and_then(|a| a.get(k)).and_then(Value::as_u64).filter(|s| *s > 0);
                 self.size = size("rawMaxTokens").or_else(|| size("maxTokens")).or(self.size);
             },
@@ -468,6 +474,25 @@ mod tests {
         assert_eq!(m.reading().map(|r| r.size), Some(10000));
         m.read(&answer(0));
         assert_eq!(m.reading().map(|r| r.size), Some(8000));
+    }
+
+    /// `CLAUDE_CODE_AUTO_COMPACT_WINDOW` (an admin's remote settings set
+    /// it) makes the answer name that window instead of the model's: the
+    /// conversation still runs to the model's, which a turn's end names.
+    #[test]
+    fn a_meter_leaves_out_an_auto_compact_window_set_by_env() {
+        let mut m = Meter::default();
+        m.read(&assistant("claude-opus-5-5", 300_000));
+        let answer = |source: &str| json!({"type": "control_response", "response": {"subtype": "success", "request_id": "c", "response": {"totalTokens": 300_000, "maxTokens": 200_000, "rawMaxTokens": 200_000, "autocompactSource": source}}});
+        m.read(&answer("env"));
+        assert_eq!(m.reading(), None);
+        m.read(&result(json!({"claude-opus-5-5": {"contextWindow": 1_000_000}})));
+        assert_eq!(m.reading().map(|r| r.size), Some(1_000_000));
+        m.read(&answer("env"));
+        assert_eq!(m.reading().map(|r| r.size), Some(1_000_000));
+        // Claude's own choice is the model's window.
+        m.read(&answer("auto"));
+        assert_eq!(m.reading().map(|r| r.size), Some(200_000));
     }
 
     #[test]
