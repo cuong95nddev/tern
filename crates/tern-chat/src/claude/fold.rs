@@ -1319,13 +1319,12 @@ fn control_reply(control: crate::Control, r: &Value) -> crate::ControlReply {
         Control::GoalClear | Control::GoalStatus { .. } => ControlReply::Failed { control, error: "Claude has no goals".into() },
         Control::Settings => {
             let is = |k: &str| body.pointer("/applied").and_then(|a| a.get(k)).and_then(Value::as_bool) == Some(true);
+            // The level it runs at, as Orca reads it: the one saved in the
+            // settings may not be applied. Only a CLI too old to say what is
+            // applied leaves the saved one to go by.
+            let effort = body.pointer("/applied/effort").or_else(|| body.pointer("/effective/effortLevel"));
             ControlReply::Settings(crate::Settings {
-                // Before its first turn `applied` holds the model's own level,
-                // not the one the settings (or `/effort`) pick: those first.
-                effort: ["/effective/effortLevel", "/applied/effort"]
-                    .iter()
-                    .find_map(|p| body.pointer(p).and_then(Value::as_str))
-                    .map(str::to_owned),
+                effort: effort.and_then(Value::as_str).map(str::to_owned),
                 ultracode: is("ultracode"),
                 ultracode_available: is("ultracodeAvailable"),
             })
@@ -2198,16 +2197,21 @@ Handoff: `docs/h.md`"}));
             t2.replies,
             [ControlReply::Settings(Settings { effort: Some("medium".into()), ultracode: false, ultracode_available: true })]
         );
-        // The level the settings pick, not the model's own it shows before a turn.
-        fold.controls.insert("s2".into(), Control::Settings);
-        let mut t3 = Transcript::default();
-        fold.apply_line(
-            &mut t3,
-            &json!({"type":"control_response","response":{"subtype":"success","request_id":"s2","response":{
-                "effective":{"effortLevel":"high"},"applied":{"effort":"medium"}}}})
-            .to_string(),
-        );
-        assert!(matches!(&t3.replies[..], [ControlReply::Settings(Settings { effort: Some(e), .. })] if e == "high"));
+        // The level it runs at, not the one saved; that one only when an old
+        // CLI doesn't say what it applies. None: the model has no levels.
+        for (applied, level) in
+            [(json!({"effort":"medium"}), Some("medium")), (json!({"effort":null}), None), (json!({"ultracode":false}), Some("high"))]
+        {
+            fold.controls.insert("s2".into(), Control::Settings);
+            let mut t3 = Transcript::default();
+            fold.apply_line(
+                &mut t3,
+                &json!({"type":"control_response","response":{"subtype":"success","request_id":"s2","response":{
+                    "effective":{"effortLevel":"high"},"applied":applied}}})
+                .to_string(),
+            );
+            assert!(matches!(&t3.replies[..], [ControlReply::Settings(s)] if s.effort.as_deref() == level));
+        }
         t.apply(&json!({"type":"system","subtype":"init","session_id":"s","model":"m","fast_mode_state":"on"}));
         assert_eq!(t.fast, Some(FastState { on: true, blocked: None }));
         t.apply(&json!({"type":"result","subtype":"success","fast_mode_state":"off","fast_mode_disabled_reason":"preference"}));

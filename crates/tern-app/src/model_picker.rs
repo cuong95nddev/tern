@@ -86,6 +86,8 @@ pub struct Shown {
     pub modes: Option<(PermissionMode, Vec<PermissionMode>)>,
     /// As a chat (else in a terminal), and whether it can be one; None: not asked here.
     pub open_in: Option<(bool, bool)>,
+    /// The Claude account its models are offered to.
+    pub account: String,
 }
 
 /// A tab of the rail.
@@ -274,7 +276,7 @@ impl ModelPicker {
         if *agent == self.shown.choice.agent && !self.shown.own_models.is_empty() {
             return self.shown.own_models.clone();
         }
-        agent.as_ref().map(|a| self.catalog.read(cx).offer(a).models).unwrap_or_default()
+        agent.as_ref().map(|a| self.catalog.read(cx).offer(a, &self.shown.account).models).unwrap_or_default()
     }
 
     /// The model in use.
@@ -508,11 +510,13 @@ impl Render for ModelPicker {
             })
             .collect();
         let agent = self.shown.choice.agent.clone();
-        let offer = agent.as_ref().map(|a| self.catalog.read(cx).offer(a)).unwrap_or_default();
+        let offer = agent.as_ref().map(|a| self.catalog.read(cx).offer(a, &self.shown.account)).unwrap_or_default();
         // Told to a terminal's agent by nothing Tern has.
         let chat = self.shown.open_in.is_none_or(|(chat, _)| chat);
         let tabbed = match &self.tab {
-            Tab::Agent(Some(a)) if !searching => self.catalog.read(cx).asking(a) && self.models(&self.tab_agent(), cx).is_empty(),
+            Tab::Agent(Some(a)) if !searching => {
+                self.catalog.read(cx).asking(a, &self.shown.account) && self.models(&self.tab_agent(), cx).is_empty()
+            },
             _ => false,
         };
         let mut scope = template::Scope::new("model-picker")

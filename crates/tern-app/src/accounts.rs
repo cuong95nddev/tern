@@ -71,6 +71,13 @@ pub fn on(cx: &mut App) -> String {
     store(cx).read(cx).active().first().map_or_else(|| DEFAULT.to_owned(), |a| a.id.clone())
 }
 
+/// [`on`] where the list can't be read for the first time: the default
+/// account until it was.
+pub fn on_read(cx: &App) -> String {
+    let Some(a) = cx.try_global::<Accounts>() else { return DEFAULT.to_owned() };
+    a.0.read(cx).active().first().map_or_else(|| DEFAULT.to_owned(), |a| a.id.clone())
+}
+
 /// Every listed account's id and name, the default one first; none before
 /// the list is first read.
 pub fn all(cx: &App) -> Vec<(String, String)> {

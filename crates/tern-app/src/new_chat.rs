@@ -445,6 +445,12 @@ impl NewChat {
         self.accounts.get(self.account).map(|a| a.id.clone())
     }
 
+    /// The account its models are offered to: the one picked, else the
+    /// one a new chat runs as.
+    fn models_account(&self, cx: &App) -> String {
+        self.account().unwrap_or_else(|| crate::accounts::on_read(cx))
+    }
+
     /// Ask the agents what models they have, unless they said lately.
     fn ask_models(&mut self, cx: &mut Context<Self>) {
         let account = self.account().unwrap_or_else(|| crate::accounts::on(cx));
@@ -453,12 +459,14 @@ impl NewChat {
     }
 
     fn shown(&self, cx: &App) -> model_picker::Shown {
-        let offer = self.choice.agent.as_ref().map(|a| self.catalog.read(cx).offer(a)).unwrap_or_default();
+        let account = self.models_account(cx);
+        let offer = self.choice.agent.as_ref().map(|a| self.catalog.read(cx).offer(a, &account)).unwrap_or_default();
         model_picker::Shown {
             choice: self.choice.clone(),
             agents: self.agents(cx),
             running_effort: offer.effort,
             open_in: Some((self.chat, can_chat(&self.choice.agent))),
+            account,
             ..Default::default()
         }
     }
@@ -577,7 +585,8 @@ impl Render for NewChat {
         let git = self.rows.get(self.picked).is_some_and(|r| r.git);
         let wt_new = git && self.wt == WT_NEW;
         let agent = self.choice.agent.clone();
-        let offer = agent.as_ref().map(|a| self.catalog.read(cx).offer(a)).unwrap_or_default();
+        let account = self.models_account(cx);
+        let offer = agent.as_ref().map(|a| self.catalog.read(cx).offer(a, &account)).unwrap_or_default();
         let model = model_picker::in_use(&offer.models, self.choice.model.as_deref(), None).cloned();
         let effort = model.as_ref().and_then(|m| {
             let own = m.default_effort.clone().or(offer.effort.clone());

@@ -2094,8 +2094,8 @@ impl ChatView {
             if self.told != told {
                 self.told = told;
                 let (models, settings) = self.told.as_ref().map(|(m, s)| (m.as_slice(), s.as_ref())).unwrap_or_default();
-                let agent = self.agent();
-                crate::model_catalog::store(cx).update(cx, |c, cx| c.learn(&agent, models, settings, cx));
+                let (agent, account) = (self.agent(), self.account.clone());
+                crate::model_catalog::store(cx).update(cx, |c, cx| c.learn(&agent, &account, models, settings, cx));
             }
             if self.live && !self.settings_asked {
                 self.settings_asked = true;
@@ -3129,7 +3129,7 @@ impl ChatView {
 
     /// The models to pick from: the agent's, else those it offered last.
     fn models(&self, cx: &App) -> Vec<tern_chat::Model> {
-        if self.t.models.is_empty() { self.offered.read(cx).offer(&self.agent()).models } else { self.t.models.clone() }
+        if self.t.models.is_empty() { self.offered.read(cx).offer(&self.agent(), &self.account).models } else { self.t.models.clone() }
     }
 
     /// The model in use.
@@ -3148,7 +3148,7 @@ impl ChatView {
     fn said_effort(&self, cx: &App) -> Option<String> {
         match &self.settings {
             Some(s) => s.effort.clone(),
-            None => self.offered.read(cx).offer(&self.agent()).effort,
+            None => self.offered.read(cx).offer(&self.agent(), &self.account).effort,
         }
     }
 
@@ -3177,6 +3177,7 @@ impl ChatView {
                 choice: model_picker::Choice { agent: Some(to.clone()), model: model.clone(), ..Default::default() },
                 agents: agents.into_iter().map(Some).collect(),
                 locked,
+                account: self.account.clone(),
                 ..Default::default()
             };
         }
@@ -3196,6 +3197,7 @@ impl ChatView {
             fast_blocked: self.fast_blocked.clone(),
             modes: self.driver.caps().permission_modes.then(|| (self.mode, self.modes())),
             open_in: None,
+            account: self.account.clone(),
         }
     }
 
@@ -3354,7 +3356,7 @@ impl ChatView {
     /// message: its model, else the agent.
     fn switch_label(&self, cx: &App) -> Option<String> {
         let (agent, model) = self.switch_to.as_ref()?;
-        let models = self.offered.read(cx).offer(agent).models;
+        let models = self.offered.read(cx).offer(agent, &self.account).models;
         let name = model_picker::in_use(&models, model.as_deref(), None).map(|m| m.name.replace(" (recommended)", ""));
         Some(name.unwrap_or_else(|| crate::agents::agent_short_name(agent)))
     }

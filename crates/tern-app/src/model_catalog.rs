@@ -2,10 +2,15 @@
 //! its chats said last, kept on disk, and asked of the agent itself (it runs
 //! for a moment, says what it offers and goes) when that is missing or old.
 //! And the models the user starred.
+//!
+//! As Orca does, Claude's are kept per account: an account may be offered
+//! models another isn't yet. And an answer is asked for again, however new,
+//! once what it came from changed: the agent's command (an update), or the
+//! account's settings or sign-in.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -29,6 +34,41 @@ pub struct Offer {
     pub ultracode: bool,
     /// The effort level it runs at by itself, when it says.
     pub effort: Option<String>,
+    /// What it was said from (see [`Stamp`]).
+    pub stamp: Stamp,
+}
+
+/// What an agent's answer depends on: its command as installed (empty
+/// while not looked for yet) and the account's files it reads.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stamp {
+    pub command: String,
+    pub files: String,
+}
+
+impl Stamp {
+    /// An answer from `self` no longer holds now: `now`. A command not
+    /// known on one side is no change.
+    fn outdated_by(&self, now: &Stamp) -> bool {
+        self.files != now.files || (!self.command.is_empty() && !now.command.is_empty() && self.command != now.command)
+    }
+}
+
+/// Where a file is and when it changed last, or nothing when it isn't there.
+fn file_stamp(path: &Path) -> String {
+    let Ok(meta) = std::fs::metadata(path) else { return String::new() };
+    let at = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).unwrap_or_default();
+    format!("{}@{}:{}", path.display(), at.as_millis(), meta.len())
+}
+
+/// The key `agent`'s offer is kept under: Claude's per account.
+fn key(agent: &AgentId, account: &str) -> String {
+    if agent.is(tern_agent::CLAUDE) {
+        let account = if account.is_empty() { crate::accounts::DEFAULT } else { account };
+        format!("{agent}@{account}")
+    } else {
+        agent.to_string()
+    }
 }
 
 /// A model the user starred.
@@ -43,15 +83,17 @@ pub struct Favorite {
 pub struct Catalog {
     offers: BTreeMap<String, Offer>,
     favorites: Vec<Favorite>,
-    /// When each agent was last asked; being asked now: `asking`.
+    /// When each agent was last asked, by [`key`]; being asked now: `asking`.
     asked: HashMap<String, Instant>,
     asking: HashMap<String, Task<()>>,
     /// What the last new chat began with, and whether as a chat.
     last: Option<(Choice, bool)>,
     /// The Claude account the last new Claude chat ran as.
     last_account: Option<String>,
-    /// The agents there are on this computer, once looked for.
+    /// The agents there are on this computer, once looked for, and where
+    /// their commands are.
     installed: Option<Vec<AgentId>>,
+    commands: HashMap<AgentId, PathBuf>,
     looking: Option<Task<()>>,
 }
 
@@ -149,7 +191,10 @@ fn offers_text(offers: &BTreeMap<String, Offer>) -> String {
         .map(|(agent, o)| {
             (
                 agent.clone(),
-                json!({ "ultracode": o.ultracode, "effort": o.effort, "models": o.models.iter().map(model_json).collect::<Vec<_>>() }),
+                json!({
+                    "ultracode": o.ultracode, "effort": o.effort, "models": o.models.iter().map(model_json).collect::<Vec<_>>(),
+                    "command": o.stamp.command, "files": o.stamp.files,
+                }),
             )
         })
         .collect();
@@ -159,7 +204,10 @@ fn offers_text(offers: &BTreeMap<String, Offer>) -> String {
 fn read_offers(text: &str) -> BTreeMap<String, Offer> {
     let Ok(Value::Object(all)) = serde_json::from_str(text) else { return BTreeMap::new() };
     all.iter()
+        // Claude's from before they were kept per account: whose is unknown.
+        .filter(|(agent, _)| *agent != tern_agent::CLAUDE)
         .map(|(agent, v)| {
+            let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
             let models = v.get("models").and_then(Value::as_array).into_iter().flatten().filter_map(read_model).collect();
             (
                 agent.clone(),
@@ -167,6 +215,7 @@ fn read_offers(text: &str) -> BTreeMap<String, Offer> {
                     models,
                     ultracode: v.get("ultracode").and_then(Value::as_bool) == Some(true),
                     effort: v.get("effort").and_then(Value::as_str).map(str::to_owned),
+                    stamp: Stamp { command: s("command"), files: s("files") },
                 },
             )
         })
@@ -174,56 +223,87 @@ fn read_offers(text: &str) -> BTreeMap<String, Offer> {
 }
 
 impl Catalog {
-    /// What `agent` offers, as far as is known.
-    pub fn offer(&self, agent: &AgentId) -> Offer {
-        self.offers.get(agent.as_str()).cloned().unwrap_or_default()
+    /// What `agent` offers when run as Claude account `account` (any for
+    /// another agent), as far as is known.
+    pub fn offer(&self, agent: &AgentId, account: &str) -> Offer {
+        self.offers.get(&key(agent, account)).cloned().unwrap_or_default()
     }
 
-    /// `agent` is being asked.
-    pub fn asking(&self, agent: &AgentId) -> bool {
-        self.asking.contains_key(agent.as_str())
+    /// `agent` is being asked, as `account`.
+    pub fn asking(&self, agent: &AgentId, account: &str) -> bool {
+        self.asking.contains_key(&key(agent, account))
     }
 
-    /// `agent` says it offers `models`, and what it runs at (`effort` only
-    /// when that is by itself).
-    pub fn learn(&mut self, agent: &AgentId, models: &[Model], settings: Option<&Settings>, cx: &mut Context<Self>) {
-        let mut offer = self.offer(agent);
+    /// What an answer of `agent` run as `account` would come from now.
+    fn stamp(&self, agent: &AgentId, account: &str) -> Stamp {
+        let command = self.commands.get(agent).map(|c| file_stamp(&std::fs::canonicalize(c).unwrap_or_else(|_| c.clone())));
+        let files = if agent.is(tern_agent::CLAUDE) {
+            let dir = crate::accounts::claude_dir(account);
+            let files = ["settings.json", ".credentials.json"].map(|f| dir.as_ref().map(|d| file_stamp(&d.join(f))).unwrap_or_default());
+            files.join("|")
+        } else {
+            String::new()
+        };
+        Stamp { command: command.unwrap_or_default(), files }
+    }
+
+    /// `agent`, run as `account`, says it offers `models`, and what it runs
+    /// at (`effort` only when that is by itself).
+    pub fn learn(&mut self, agent: &AgentId, account: &str, models: &[Model], settings: Option<&Settings>, cx: &mut Context<Self>) {
+        let stamp = self.stamp(agent, account);
+        self.keep(agent, account, models, settings, stamp, cx);
+    }
+
+    fn keep(
+        &mut self,
+        agent: &AgentId,
+        account: &str,
+        models: &[Model],
+        settings: Option<&Settings>,
+        stamp: Stamp,
+        cx: &mut Context<Self>,
+    ) {
+        let k = key(agent, account);
+        let mut offer = self.offer(agent, account);
         if !models.is_empty() {
             offer.models = models.to_vec();
+            offer.stamp = stamp;
         }
         if let Some(s) = settings {
             offer.ultracode = s.ultracode_available;
             offer.effort = s.effort.clone().or(offer.effort);
         }
-        if self.offers.get(agent.as_str()) != Some(&offer) {
-            self.offers.insert(agent.to_string(), offer);
+        if self.offers.get(&k) != Some(&offer) {
+            self.offers.insert(k, offer);
             crate::window_state::write(&offers_file(), &offers_text(&self.offers));
             cx.notify();
         }
     }
 
-    /// Ask `agent` what it offers, unless it said so lately. Claude's answer
-    /// depends on the account it runs as: `account`.
+    /// Ask `agent` run as Claude account `account` what it offers, unless
+    /// it said so lately and nothing it said that from changed since.
     pub fn ask(&mut self, agent: &AgentId, account: &str, cx: &mut Context<Self>) {
-        let id = agent.to_string();
-        if self.asking.contains_key(&id) || self.asked.get(&id).is_some_and(|at| at.elapsed() < FRESH) {
+        let k = key(agent, account);
+        let stamp = self.stamp(agent, account);
+        let outdated = self.offers.get(&k).is_some_and(|o| !o.models.is_empty() && o.stamp.outdated_by(&stamp));
+        if self.asking.contains_key(&k) || (!outdated && self.asked.get(&k).is_some_and(|at| at.elapsed() < FRESH)) {
             return;
         }
         let Some(mut driver) = tern_chat::chat_driver(agent.as_str()) else { return };
         let Some((line, lines)) = driver.probe(crate::workspace::shell_quote) else { return };
-        self.asked.insert(id.clone(), Instant::now());
+        self.asked.insert(k.clone(), Instant::now());
         let (_, env) = crate::workspace::claude_env(account, cx);
         let work = cx.background_spawn(async move { ask_agent(driver.as_mut(), &line, &lines, env) });
-        let agent = agent.clone();
+        let (agent, account, at) = (agent.clone(), account.to_owned(), k.clone());
         let task = cx.spawn(async move |this, cx| {
             let (models, settings) = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.asking.remove(agent.as_str());
-                this.learn(&agent, &models, settings.as_ref(), cx);
+                this.asking.remove(&at);
+                this.keep(&agent, &account, &models, settings.as_ref(), stamp, cx);
                 cx.notify();
             });
         });
-        self.asking.insert(id, task);
+        self.asking.insert(k, task);
         cx.notify();
     }
 
@@ -241,7 +321,8 @@ impl Catalog {
         self.looking = Some(cx.spawn(async move |this, cx| {
             let found = found.await;
             let _ = this.update(cx, |this, cx| {
-                this.installed = Some(found.into_iter().filter_map(|(id, at)| at.map(|_| id)).collect());
+                this.installed = Some(found.iter().filter(|(_, at)| at.is_some()).map(|(id, _)| id.clone()).collect());
+                this.commands = found.into_iter().filter_map(|(id, at)| Some((id, at?))).collect();
                 cx.notify();
             });
         }));
@@ -356,7 +437,7 @@ mod tests {
     use tern_agent::AgentId;
     use tern_chat::Model;
 
-    use super::{Offer, last_text, offers_text, read_favorites, read_last, read_last_account, read_offers};
+    use super::{Offer, Stamp, key, last_text, offers_text, read_favorites, read_last, read_last_account, read_offers};
     use crate::model_picker::Choice;
 
     #[test]
@@ -370,8 +451,13 @@ mod tests {
             fast: true,
             ..Default::default()
         };
-        let offers = BTreeMap::from([("claude".to_owned(), Offer { models: vec![model], ultracode: true, effort: Some("medium".into()) })]);
+        let stamp = Stamp { command: "/bin/claude@1:2".into(), files: "a|b".into() };
+        let offer = Offer { models: vec![model], ultracode: true, effort: Some("medium".into()), stamp };
+        let offers = BTreeMap::from([("claude@account-3".to_owned(), offer.clone()), ("codex".to_owned(), offer.clone())]);
         assert_eq!(read_offers(&offers_text(&offers)), offers);
+        // Claude's from before accounts: whose they were is not known.
+        let old = BTreeMap::from([("claude".to_owned(), offer)]);
+        assert!(read_offers(&offers_text(&old)).is_empty());
         assert!(read_offers("not json").is_empty());
         let choice = Choice { agent: Some(AgentId::new("codex")), effort: Some("low".into()), fast: true, ..Default::default() };
         assert_eq!(read_last(&last_text(&choice, true, None)), Some((Choice { fast: false, ..choice }, true)));
@@ -382,5 +468,24 @@ mod tests {
         let stars = read_favorites("claude\topus\tOpus 5.5\nbroken\ncodex\tgpt\tGPT 6 Luna\n");
         assert_eq!(stars.len(), 2);
         assert_eq!((stars[1].agent.as_str(), stars[1].name.as_str()), ("codex", "GPT 6 Luna"));
+    }
+
+    #[test]
+    fn claude_offers_are_kept_per_account() {
+        let claude = AgentId::new("claude");
+        assert_eq!(key(&claude, "account-3"), "claude@account-3");
+        assert_eq!(key(&claude, ""), key(&claude, "default"));
+        assert_eq!(key(&AgentId::new("codex"), "account-3"), "codex");
+    }
+
+    #[test]
+    fn an_answer_is_outdated_by_an_update_or_a_new_sign_in() {
+        let was = Stamp { command: "claude@1".into(), files: "s@1|c@1".into() };
+        assert!(!was.outdated_by(&was.clone()));
+        assert!(was.outdated_by(&Stamp { command: "claude@2".into(), ..was.clone() }));
+        assert!(was.outdated_by(&Stamp { files: "s@1|c@2".into(), ..was.clone() }));
+        // Its command not looked for yet, on either side: no change.
+        assert!(!was.outdated_by(&Stamp { command: String::new(), ..was.clone() }));
+        assert!(!Stamp { command: String::new(), ..was.clone() }.outdated_by(&was));
     }
 }
