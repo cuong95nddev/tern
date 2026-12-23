@@ -108,8 +108,13 @@ pub fn check(manual: bool, cx: &mut App) {
     .detach();
 }
 
-/// Tell of release `r`: Download opens its page.
-pub fn offer(r: Release, cx: &mut App) {
+/// Tell of release `r`: Download opens its page. Once the window is done with
+/// the action that asked: it can't be updated, so shows no dialog, till then.
+fn offer(r: Release, cx: &mut App) {
+    cx.defer(move |cx| show_offer(r, cx));
+}
+
+fn show_offer(r: Release, cx: &mut App) {
     let msg = format!("Tern {} is available", r.version);
     let detail = format!(
         "You have {}. Download the new version from its release page and install it over this one: your windows and tabs come back.",
@@ -141,7 +146,8 @@ fn alert(level: PromptLevel, msg: &str, detail: &str, cx: &mut App) {
 /// A dialog on the active window (else any).
 fn prompt(level: PromptLevel, msg: &str, detail: &str, answers: &[&str], cx: &mut App) -> Option<oneshot::Receiver<usize>> {
     let window = cx.active_window().or_else(|| cx.windows().first().copied())?;
-    window.update(cx, |_, window, cx| window.prompt(level, msg, Some(detail), answers, cx)).ok()
+    let shown = window.update(cx, |_, window, cx| window.prompt(level, msg, Some(detail), answers, cx));
+    shown.inspect_err(|e| log::warn!("can't show \"{msg}\": {e}")).ok()
 }
 
 /// The installed Tern this process runs from (only it checks by itself),

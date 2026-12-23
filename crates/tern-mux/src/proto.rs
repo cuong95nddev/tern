@@ -34,7 +34,7 @@ use crate::UnixStream;
 use crate::fdpass;
 
 pub const MAJOR: u32 = 2;
-pub const MINOR: u32 = 22;
+pub const MINOR: u32 = 23;
 /// The first MINOR whose daemon takes `HandOff` (and `Spawn`'s `seed`).
 pub const HANDOFF_MINOR: u32 = 3;
 /// The first MINOR whose daemon takes `ContextGuard`.
@@ -68,6 +68,7 @@ pub const CHAT_GUARD_MINOR: u32 = 15;
 // MINOR 17: `ChatSpec.agent`, `ChatInfo.agent` and `HandedChat.agent` (none
 // means Claude, the only agent older builds chat with).
 // MINOR 21: the daemon sends `ChatWork` (older clients skip it).
+// MINOR 23: `ChatInfo.pid` (none from older daemons).
 /// The first MINOR whose daemon takes `ViewChat`, `UnviewChat` and
 /// `WatchNotices`.
 pub const VIEW_CHAT_MINOR: u32 = 22;
@@ -326,6 +327,9 @@ pub struct ChatInfo {
     /// The agent it runs (see [`ChatSpec::agent`]).
     #[serde(default)]
     pub agent: Option<String>,
+    /// The agent's process.
+    #[serde(default)]
+    pub pid: Option<u32>,
 }
 
 impl ChatInfo {

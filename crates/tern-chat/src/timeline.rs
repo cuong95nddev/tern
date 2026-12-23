@@ -1011,8 +1011,9 @@ pub fn background_vars(t: &Transcript, stopping: &dyn Fn(&str) -> bool) -> Vars 
     let commands = tasks.len() - agents;
     let label = |b: &BackgroundTask| {
         let own = t.agent_by_task(&b.task_id).map(|a| display_title(&a.title));
-        own.or_else(|| Some(b.description.clone()).filter(|d| !d.trim().is_empty()))
-            .unwrap_or_else(|| if b.is_agent() { "Subagent".to_owned() } else { "Command".to_owned() })
+        // A command with no description is its own: one of many lines is one here.
+        let said = || Some(b.description.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|d| !d.is_empty());
+        own.or_else(said).unwrap_or_else(|| if b.is_agent() { "Subagent".to_owned() } else { "Command".to_owned() })
     };
     let title = match tasks.as_slice() {
         [one] => format!("Running · {}", label(one)),
@@ -1502,6 +1503,16 @@ mod tests {
         let t = transcript(t.entries[..3].to_vec(), true);
         assert!(!build(&t, &HashSet::new()).contains(&Row::PullRequests(1)));
         assert_eq!(Open::parse(&Open::PullRequests(3).key()), Some(Open::PullRequests(3)));
+    }
+
+    #[test]
+    fn a_command_of_many_lines_is_one_over_the_message_box() {
+        let description = "python3 - <<'EOF'\ndef edit(p):\n    pass".to_owned();
+        let task = crate::BackgroundTask { task_id: "k".into(), kind: "local_bash".into(), description, started: None };
+        let t = Transcript { background: vec![task], ..Default::default() };
+        let vars = background_vars(&t, &|_| false);
+        let title = vars.0.iter().find(|(k, _)| *k == "background_title").map(|(_, v)| format!("{v:?}")).unwrap();
+        assert!(title.contains("Running · python3 - <<'EOF' def edit(p): pass"), "{title}");
     }
 
     #[test]

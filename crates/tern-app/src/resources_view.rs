@@ -1,5 +1,5 @@
 //! The Resources card (a click on the system panel opens it): what each
-//! workspace's terminals use, the background sessions no tab shows, and
+//! workspace's terminals and chats use, the background sessions no tab shows, and
 //! Tern itself, as template `resources.card` with a row per line
 //! (`resources.row`). Rows sort by name, CPU or memory; a terminal's row
 //! shows its tab, closes it or ends its session. The numbers come from the
@@ -77,7 +77,7 @@ pub struct ResourcesView {
     toggled: HashSet<Fold>,
     rows: Vec<Row>,
     /// The background sessions, which their folder's row ends.
-    background: Vec<u64>,
+    background: Vec<Owner>,
     scroll: UniformListScrollHandle,
     _sub: Subscription,
 }
@@ -246,7 +246,7 @@ impl ResourcesView {
                 };
                 let (tab, session) = match &row.kind {
                     Kind::Term(Owner::Tab { .. }) => (true, false),
-                    Kind::Term(Owner::Session(_)) => (false, true),
+                    Kind::Term(Owner::Session(_) | Owner::Chat(_)) => (false, true),
                     _ => (false, false),
                 };
                 let all = matches!(row.kind, Kind::Fold(Fold::Background)) && !self.background.is_empty();
@@ -324,8 +324,8 @@ impl ResourcesView {
                             let (owner, label, ids) = (owner.clone(), label.clone(), background.clone());
                             b.on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                if let Some(Owner::Session(id)) = owner {
-                                    this.end_sessions(vec![id], &format!("End \u{201c}{label}\u{201d}?"), window, cx);
+                                if let Some(o @ (Owner::Session(_) | Owner::Chat(_))) = owner.clone() {
+                                    this.end_sessions(vec![o], &format!("End \u{201c}{label}\u{201d}?"), window, cx);
                                 } else if !ids.is_empty() {
                                     let q = if ids.len() == 1 {
                                         "End the background session?".to_owned()
@@ -346,7 +346,7 @@ impl ResourcesView {
     }
 
     /// End sessions `ids`, once the user says so.
-    fn end_sessions(&mut self, ids: Vec<u64>, question: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn end_sessions(&mut self, ids: Vec<Owner>, question: &str, window: &mut Window, cx: &mut Context<Self>) {
         let detail = "Every program in them ends. Unsaved work in them is lost.";
         let answer = window.prompt(PromptLevel::Warning, question, Some(detail), &["End", "Cancel"], cx);
         cx.spawn(async move |_, cx| {
@@ -358,7 +358,11 @@ impl ResourcesView {
                 cx.background_spawn(async move {
                     if let Some(c) = mux.existing() {
                         for id in ids {
-                            c.close(id);
+                            match id {
+                                Owner::Session(id) => c.close(id),
+                                Owner::Chat(id) => c.close_chat(id),
+                                Owner::Tab { .. } => {},
+                            }
                         }
                     }
                 })
@@ -379,7 +383,7 @@ fn show(owner: Owner, cx: &mut App) {
             crate::main_window::reveal(handle, &ws, cx);
             let _ = handle.update(cx, |_, window, cx| ws.update(cx, |w, cx| w.show_tab(tab, window, cx)));
         },
-        Owner::Session(id) => crate::main_window::reveal_session(id, cx),
+        Owner::Session(id) | Owner::Chat(id) => crate::main_window::reveal_session(id, cx),
     });
 }
 
@@ -423,14 +427,7 @@ impl Render for ResourcesView {
         let snap = self.store.read(cx).snapshot.as_ref();
         let ready = snap.is_some();
         let total = snap.map(|s| s.total).unwrap_or_default();
-        self.background = snap
-            .into_iter()
-            .flat_map(|s| &s.background)
-            .filter_map(|i| match i.owner {
-                Owner::Session(id) => Some(id),
-                Owner::Tab { .. } => None,
-            })
-            .collect();
+        self.background = snap.into_iter().flat_map(|s| &s.background).map(|i| i.owner.clone()).collect();
         let sys = crate::system::store(cx);
         let machine = {
             let s = sys.read(cx);

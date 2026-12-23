@@ -171,7 +171,7 @@ pub(super) fn button(name: &str, b: Button, cx: &App) -> Result<AnyElement, Butt
         "update" => b
             .on_click(|_, _, cx| {
                 if let Some(release) = crate::update::offered(cx) {
-                    crate::update::offer(release, cx)
+                    cx.open_url(&release.page_url)
                 }
             })
             .into_any_element(),

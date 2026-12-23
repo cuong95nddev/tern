@@ -1850,6 +1850,7 @@ impl Workspace {
             ChatEvent::Title => cx.notify(),
             ChatEvent::Usage(ev) => this.on_usage(ev, window, cx),
             ChatEvent::OpenFile(path) => this.open_file(path.clone(), true, window, cx),
+            ChatEvent::OpenChange(path) => this.open_change(path.clone(), window, cx),
             // Another agent for it: a chat of that one takes its place.
             ChatEvent::Draft(DraftAsk::Agent(agent, model)) => {
                 let account = view.read(cx).account().to_owned();
@@ -3097,6 +3098,19 @@ impl Workspace {
     /// The tab showing the diff of `path` (in `commit`, or against HEAD).
     fn diff_ix(&self, path: &Path, commit: Option<&InCommit>, cx: &App) -> Option<usize> {
         self.tabs.iter().position(|t| matches!(t, CenterTab::Diff(d) if d.read(cx).path() == path && d.read(cx).commit() == commit))
+    }
+
+    /// Show changed file `path` as a click on it in the Changes panel does:
+    /// the panel, the file picked in it, and its diff in a preview tab. One
+    /// with nothing uncommitted (committed since, say) has no diff: the file.
+    fn open_change(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let worktree = self.wt_changes.iter().find(|c| path.starts_with(&c.root));
+        let changes = worktree.map_or_else(|| self.changes.clone(), |c| c.view.clone());
+        if !changes.update(cx, |c, cx| c.select(&path, cx)) {
+            return self.open_file(path, true, window, cx);
+        }
+        self.reveal_part("changes", window, cx);
+        self.open_diff(path, false, window, cx);
     }
 
     /// Show `path`'s diff against HEAD in a center tab, or switch to the tab

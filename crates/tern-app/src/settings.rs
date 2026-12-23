@@ -1957,7 +1957,7 @@ the code gives is drawn with `\"each\"` and `\"item\"`; the `children` of an
 | `new_tab.agent` | the menu beside an agent: list `ways` (`icon`, `label`, `cursor`, `line`; frame `way`) | |
 | `new_tab.tools` | the menu beside the gear: `none_hidden`; lists `shown` (frame `tool`), `hidden` (frame `hidden_tool`), as `new_tab.tools.row`; frame `hide` | |
 | `new_tab.tools.row` | `icon`, `label`, `key`, `on`, `locked`, `cursor` | |
-| `details` | the details card: `name`, `place_icon`, `place_detail`, `reveal`; lists `git`, `scripts` (as `details.row`), `services` (`name`, `port`); frames `card`, `place` | |
+| `details` | the details card: `name`, `place_icon`, `place_detail`, `reveal`; lists `git`, `scripts` (as `details.row`), `services` (`name`, `port`); frames `card`, `place`, `load` (the machine's lines: a click opens the Resources card) | |
 | `details.row` | `icon`, `label`, `detail`, `note`, `ahead`, `files`, `added`, `removed`, `quiet`, `busy`, `can`, `more`, `open`; frames `split`, `go`, `more` (opens `details.menu`) | |
 | `details.menu` | `wide`, `searches`, `none`, `empty`; list `items` (`icon`, `label`, `note`, `line`, `off`, `cursor`, `script`; frame `item`) | `input` |
 | `menu.right_panel` | list `parts` (`label`, `icon`, `on`; button `open`) | |

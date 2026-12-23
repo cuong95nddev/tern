@@ -98,6 +98,8 @@ impl ContextShown {
             None => format!("Not known until {} answers", self.agent),
         };
         let agent = &self.agent;
+        let count = crate::chat_view::token_count;
+        let tokens = self.usage.map(|u| ((u.size as f64 * f64::from(u.percent) / 100.) as u64, u.size));
         scope
             .var("agent", agent.clone())
             .var("context", true)
@@ -107,14 +109,9 @@ impl ContextShown {
             .var("context_used", used)
             .var("context_known", self.usage.is_some())
             .var("context_critical", percent.is_some_and(|p| p >= 90.))
-            .var(
-                "context_readout",
-                self.usage.map_or_else(String::new, |u| {
-                    let used = (u.size as f64 * f64::from(u.percent) / 100.) as u64;
-                    let pct = (f64::from(u.percent) * 10.).round() / 10.;
-                    format!("{}/{} ({pct}%)", crate::chat_view::token_count(used), crate::chat_view::token_count(u.size))
-                }),
-            )
+            .var("context_tokens", tokens.map(|(used, size)| format!("{} / {}", count(used), count(size))).unwrap_or_default())
+            .var("context_left", tokens.map(|(used, size)| count(size.saturating_sub(used))).unwrap_or_default())
+            .var("context_percent", percent.map(|p| format!("{}%", (f64::from(p) * 10.).round() / 10.)).unwrap_or_default())
             .var("can_guard", self.guards)
             .var("guarded", self.guards && g.on)
             .var("over", self.guards && g.on && percent.is_some_and(|p| p >= f32::from(g.limit)))

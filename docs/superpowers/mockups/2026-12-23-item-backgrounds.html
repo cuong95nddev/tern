@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Faint background for tabs and agent cards</title>
+<style>
+  .dark { --bg:#212121; --side:#232323; --fg:#ececec; --muted:#8f8f8f; --line:#303030; --ink:255 255 255;
+          --blue:#8b8cf8; --yellow:#f5bd2f; --needs:#e5a54b; --page:#161616; --raise:#2f2f2f; }
+  .light { --bg:#fff; --side:#f9f9f9; --fg:#0d0d0d; --muted:#767676; --line:#e8e8e8; --ink:0 0 0;
+           --blue:#4f50d8; --yellow:#a87400; --needs:#c27a0e; --page:#ececec; --raise:#f2f2f2; }
+  /* The look now */
+  body { --rest:0; --hover:.05; --sel:.09; --card-gap:1px; --tab-gap:0px; }
+  /* The proposal: every step keeps its distance from the next */
+  body.new { --rest:var(--k,.035); --hover:calc(var(--k,.035) + .03); --sel:calc(var(--k,.035) + .085); --card-gap:6px; --tab-gap:4px; }
+
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--page); color:var(--fg); font:14px/1.4 -apple-system,BlinkMacSystemFont,"SF Pro Text",sans-serif; }
+  .controls { position:sticky; top:0; z-index:9; display:flex; flex-wrap:wrap; align-items:center; gap:12px 20px; padding:12px 24px; background:var(--page); border-bottom:1px solid var(--line); }
+  .seg { display:inline-flex; gap:2px; padding:2px; border-radius:8px; background:rgb(var(--ink)/.06); }
+  .seg button { font:inherit; color:var(--muted); background:none; border:0; border-radius:6px; padding:4px 12px; cursor:pointer; }
+  .seg button[aria-pressed=true] { background:rgb(var(--ink)/.12); color:var(--fg); }
+  label { display:flex; align-items:center; gap:8px; color:var(--muted); } output { color:var(--fg); min-width:42px; }
+  h2 { font-size:13px; font-weight:500; color:var(--muted); margin:24px 24px 8px; }
+  .win { margin:0 24px; border:1px solid var(--line); border-radius:12px; overflow:hidden; display:flex; background:var(--bg); }
+  .side { width:298px; flex:none; background:var(--side); border-right:1px solid var(--line); padding-bottom:16px; }
+  .side.narrow { width:200px; }
+  .main { flex:1; min-width:0; }
+  .title { height:44px; display:flex; align-items:center; gap:8px; padding:0 14px; font-size:15px; }
+  .title i { width:13px; height:13px; border-radius:50%; background:#ee6a5f; } .title i+i { background:#f5bd4f; } .title i+i+i { background:#61c454; margin-right:12px; }
+  .search { height:44px; display:flex; align-items:center; padding:0 16px; color:var(--muted); font-size:15px; }
+  svg { width:14px; height:14px; flex:none; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; }
+
+  .list { padding:4px 10px; display:flex; flex-direction:column; gap:var(--card-gap); }
+  .card { border-radius:8px; padding:8px; background:rgb(var(--ink)/var(--rest)); cursor:default; }
+  .card:hover, .card.hover { background:rgb(var(--ink)/var(--hover)); }
+  .card.needs { background:color-mix(in srgb,var(--needs) 14%,transparent); }
+  .card.active { background:rgb(var(--ink)/var(--sel)); }
+  .card.settled { opacity:.6; }
+  .meta { display:flex; align-items:center; gap:6px; color:var(--muted); font-size:13px; height:18px; margin-bottom:5px; }
+  .meta .p { color:var(--c); display:flex; gap:6px; align-items:center; min-width:0; flex:0 1 auto; }
+  .cut { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+  .meta .wt { display:flex; gap:4px; align-items:center; min-width:34px; flex:0 4 auto; overflow:hidden; }
+  .meta .t { margin-left:auto; flex:none; display:flex; align-items:center; gap:7px; }
+  .name { font-size:14px; margin-bottom:4px; } .last { font-size:13px; color:var(--muted); }
+  .ring { width:13px; height:13px; border-radius:50%; border:2px solid var(--fg); border-left-color:rgb(var(--ink)/.25); }
+  .done { width:14px; height:14px; border-radius:50%; background:var(--fg); color:var(--side); display:grid; place-items:center; } .done svg { width:9px; height:9px; stroke-width:3; }
+  .ask { width:14px; height:14px; border-radius:50%; background:var(--needs); }
+
+  .bar { height:44px; display:flex; align-items:center; gap:var(--tab-gap); padding:0 12px; font-size:14px; color:var(--muted); overflow:hidden; }
+  .crumb { flex:none; padding-right:8px; }
+  .tab { height:28px; border-radius:8px; padding:0 12px; display:flex; align-items:center; gap:7px; flex:none; max-width:220px; background:rgb(var(--ink)/var(--rest)); cursor:default; position:relative; }
+  .tab:hover, .tab.hover { color:var(--fg); }
+  body.new .tab:hover, body.new .tab.hover { background:rgb(var(--ink)/var(--hover)); }
+  .tab.active { background:rgb(var(--ink)/var(--sel)); color:var(--fg); }
+  .tab.grouped { border-bottom:2px solid var(--blue); } .tab.preview { font-style:italic; }
+  .plus { padding:0 8px; font-size:18px; }
+  .chat { padding:18px 24px; line-height:2.2; } .chat p { margin:0; } .chat .m { color:var(--muted); }
+  .states { margin:0 24px; display:flex; flex-wrap:wrap; gap:16px; align-items:flex-start; }
+  .box { border:1px solid var(--line); border-radius:12px; overflow:hidden; background:var(--side); }
+  .box.b { background:var(--bg); flex:1 1 560px; min-width:0; }
+  .note { font-size:12px; color:var(--muted); padding:10px 14px 2px; }
+  footer { padding:24px; color:var(--muted); }
+</style>
+</head>
+<body class="dark new">
+<svg style="display:none">
+  <symbol id="f" viewBox="0 0 16 16"><path d="M2 12.5v-9h4l1.5 2H13v2M2 12.5l2-5h11l-2 5z"/></symbol>
+  <symbol id="b" viewBox="0 0 16 16"><circle cx="4" cy="12.5" r="1.7"/><circle cx="12" cy="3.5" r="1.7"/><path d="M4 10.5V3M12 5.5c0 4-5 3-7.5 5"/></symbol>
+  <symbol id="g" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.3"/><path d="M1.7 8h12.6M8 1.7c4 4 4 8.600 0 12.600M8 1.700c-4 4-4 8.600 0 12.600"/></symbol>
+  <symbol id="c" viewBox="0 0 16 16"><path d="M3 8.500l3.500 3.500L13 4.500"/></symbol>
+</svg>
+
+<div class="controls">
+  <div class="seg" id="look"><button data-v="old" aria-pressed="false">Now</button><button data-v="new" aria-pressed="true">Proposed</button></div>
+  <div class="seg" id="mode"><button data-v="dark" aria-pressed="true">Dark</button><button data-v="light" aria-pressed="false">Light</button></div>
+  <label>Background strength <input id="k" type="range" min="1" max="8" step="0.5" value="3.5"><output id="o">3.5%</output></label>
+</div>
+
+<h2>In the window</h2>
+<div class="win">
+  <div class="side">
+    <div class="title"><i></i><i></i><i></i>Tern</div><div class="search">Search</div>
+    <div class="list" id="l1"></div>
+  </div>
+  <div class="main">
+    <div class="bar" id="t1"></div>
+    <div class="chat"><p class="m">Ran 11 commands</p><p>The requests sent are the same. Restoring the data, then running every related test.</p><p class="m">Used 1 integration and ran 1 command</p><p>All unit tests pass.</p></div>
+  </div>
+</div>
+
+<h2>Every state</h2>
+<div class="states">
+  <div class="box side"><div class="note">Agent cards</div><div class="list" id="l2"></div></div>
+  <div class="box side narrow"><div class="note">Narrow sidebar, long names</div><div class="list" id="l3"></div></div>
+  <div class="box b">
+    <div class="note">Tabs: selected, resting, hovered, preview, in a group, long name</div><div class="bar" id="t2"></div>
+    <div class="note">Many tabs, cut at the edge</div><div class="bar" id="t3"></div>
+    <div class="note">One tab</div><div class="bar" id="t4"></div>
+  </div>
+</div>
+<footer>Hover any item to try it. The folder path before the tabs has no background, as it is not a tab.</footer>
+
+<script>
+const ic = n => `<svg><use href="#${n}"/></svg>`;
+const mark = { work:'<span class="ring"></span>', done:`<span class="done">${ic('c')}</span>`, needs:'<span class="ask"></span>' };
+const card = (p, c, wt, time, st, name, last, cls='') => `<div class="card ${cls}"><div class="meta"><span class="p" style="--c:var(--${c})">${ic('f')}<span class="cut">${p}</span></span>${wt?`<span class="wt">${ic('b')}<span class="cut">${wt}</span></span>`:''}<span class="t">${time}${mark[st]||''}</span></div><div class="name cut">${name}</div><div class="last cut">${last}</div></div>`;
+const tab = (n, cls='', web) => `<div class="tab ${cls}">${web?ic('g'):''}<span class="cut">${n}</span></div>`;
+const crumb = s => `<span class="crumb">${s} /</span>`, plus = '<span class="plus">+</span>';
+const set = (id, ...h) => document.getElementById(id).innerHTML = h.join('');
+const main = [
+  card('acme-shop','blue','shop-142','16m','work','Ticket SHOP-142','Running Wait for the bots, then fetch their comments','active'),
+  card('tern','yellow','','1h','','Remote control trên Claude Code CLI','Bước tiếp theo nên là thử chiều về: mình gửi từ điện thoại'),
+  card('tern','yellow','','41m','done','Liên kết trong native chat','Mình nghiêng về cách 2, vì các lỗi bạn gặp đều ở đây')];
+set('l1', ...main);
+set('l2',
+  card('tern','yellow','','now','work','Selected, working','Running cargo test','active'),
+  card('tern','yellow','','1h','','Resting','The last reply of the agent'),
+  card('tern','yellow','','2h','','Hovered','The last reply of the agent','hover'),
+  card('acme-shop','blue','fix-login','3m','needs','Needs an answer','Which database should I use?','needs'),
+  card('tern','yellow','','5m','done','Done','All checks pass'),
+  card('tern','yellow','','Draft','','New thread','Nothing sent yet'),
+  card('tern','yellow','','3d','','Settled','Merged into main','settled'));
+const long = card('a-very-long-project-folder-name','blue','feature/a-very-long-worktree-branch','16m','work','A long title that never fits on one line of the card','Running a command whose text is much longer than the card');
+set('l3', long.replace('card "','card active"'), long, card('tern','yellow','','41m','done','Short','Done'));
+set('t1', crumb('acme-shop / shop-142'), tab('Ticket SHOP-142','active'), tab('SHOP-142 — Ticket review','',1), plus);
+set('t2', crumb('tern'), tab('Selected','active'), tab('Resting'), tab('Hovered','hover'), tab('preview.rs','preview'), tab('Grouped','grouped'), tab('A chat with a very long name that is cut','',1), plus);
+set('t3', crumb('tern'), ...Array.from({length:12},(_,i)=>tab(['Fix the login','main.rs','Ticket review','README.md'][i%4], i==2?'active':'')));
+set('t4', crumb('tern'), tab('Only chat','active'), plus);
+
+for (const id of ['look','mode']) document.getElementById(id).onclick = e => {
+  const v = e.target.dataset.v; if (!v) return;
+  for (const b of e.currentTarget.children) { b.setAttribute('aria-pressed', b === e.target); document.body.classList.remove(b.dataset.v); }
+  document.body.classList.add(v);
+};
+k.oninput = () => { o.value = k.value + '%'; document.body.style.setProperty('--k', k.value/100); };
+</script>
+</body>
+</html>

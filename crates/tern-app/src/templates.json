@@ -1057,22 +1057,13 @@
     "shrink": 0,
     "children": [
       {
-        "when": "editing_layout || update",
+        "when": "editing_layout",
         "layout": "row",
         "align": "center",
         "justify": "end",
         "style": { "gap": "$agents.footer.gap" },
         "children": [
-          { "when": "editing_layout", "button": "edit_done", "variant": "primary", "size": "small", "icon": "check", "label": "Done" },
-          {
-            "when": "update",
-            "button": "update",
-            "element": "agents.footer.update",
-            "size": "small",
-            "icon": "circle-arrow-down",
-            "label": "{update}",
-            "tooltip": "A new version of Tern is available: download it from its release page"
-          }
+          { "button": "edit_done", "variant": "primary", "size": "small", "icon": "check", "label": "Done" }
         ]
       },
       {
@@ -1083,7 +1074,17 @@
           { "button": "settings", "element": "agents.footer.button", "size": "small", "icon": "settings", "tooltip": "Settings ({settings_key})" },
           { "button": "caffeine", "element": "agents.footer.button", "size": "small", "icon": "{caffeine_icon}", "selected": "caffeine_on", "tooltip": "{caffeine_tooltip}" },
           { "when": "background_status", "button": "background", "element": "agents.footer.button", "size": "small", "icon": "info", "tooltip": "{background_status}", "action": "tern::OpenSettings" },
-          { "when": "settings_error", "button": "settings_error", "element": "agents.footer.button", "size": "small", "icon": "triangle-alert", "tooltip": "Settings: {settings_error}", "action": "tern::OpenSettings" }
+          { "when": "settings_error", "button": "settings_error", "element": "agents.footer.button", "size": "small", "icon": "triangle-alert", "tooltip": "Settings: {settings_error}", "action": "tern::OpenSettings" },
+          { "grow": 1 },
+          {
+            "when": "update",
+            "button": "update",
+            "element": "agents.footer.update",
+            "size": "small",
+            "icon": "circle-arrow-down",
+            "label": "{update}",
+            "tooltip": "A new version of Tern is available: download it from its release page"
+          }
         ]
       }
     ]
@@ -4812,9 +4813,32 @@
         "children": [{ "each": "services", "item": { "use": "details.service" } }, { "each": "scripts", "item": { "use": "details.row" } }]
       },
       { "when": "has_context", "element": "details.line" },
-      { "when": "has_context", "element": "details.section", "each": "context", "item": { "use": "details.meter" } },
+      {
+        "when": "has_context",
+        "element": "details.section",
+        "children": [
+          {
+            "style": { "radius": "$details.meter.radius" },
+            "states": { "context_open": { "background": "$details.row.hover_background" }, "hover": { "background": "$details.row.hover_background" } },
+            "each": "context",
+            "item": { "use": "details.meter" }
+          }
+        ]
+      },
       { "when": "has_load", "element": "details.line" },
-      { "when": "has_load", "element": "details.section", "each": "load", "item": { "use": "details.meter" } }
+      {
+        "when": "has_load",
+        "element": "details.section",
+        "children": [
+          {
+            "frame": "load",
+            "style": { "radius": "$details.meter.radius" },
+            "states": { "resources_open": { "background": "$details.row.hover_background" }, "hover": { "background": "$details.row.hover_background" } },
+            "each": "load",
+            "item": { "use": "details.meter" }
+          }
+        ]
+      }
     ]
   },
   "details.row": {
@@ -4923,7 +4947,6 @@
     "element": "details.meter",
     "layout": "row",
     "align": "center",
-    "states": { "hover": { "background": "$details.row.hover_background" } },
     "children": [
       { "element": "details.meter.label", "shrink": 0, "nowrap": true, "style": { "width": "{label_width}" }, "text": "{label}" },
       {
@@ -5099,7 +5122,7 @@
               {
                 "layout": "column",
                 "each": "rail",
-                "item": { "button": "rail_tick", "variant": "ghost", "size": "xsmall", "icon": "minus", "selected": "current", "tooltip": "{label}" }
+                "item": { "button": "rail_tick", "variant": "ghost", "size": "xsmall", "icon": "minus", "selected": "current" }
               }
             ]
           }]
@@ -5229,55 +5252,112 @@
   },
   "chat.context.card": {
     "element": "chat.context.card",
+    "clip": true,
     "children": [
       {
-        "layout": "row",
-        "align": "center",
-        "justify": "between",
+        "element": "resources.body",
+        "layout": "column",
         "children": [
-          { "element": "chat.context.card.title", "text": "Context" },
-          { "when": "context_known", "element": "chat.context.card.readout", "text": "{context_readout}" }
-        ]
-      },
-      {
-        "element": "chat.context.card.track",
-        "children": [
-          { "element": "chat.context.card.fill", "style": { "width": "{context_fill}" }, "states": { "context_critical": { "background": "$chat.context.card.fill.critical_background" } } },
-          { "when": "guarded", "element": "chat.context.card.mark", "position": { "left": "{limit_at}", "top": "$chat.context.card.mark.top" } }
-        ]
-      },
-      { "when": "!context_known", "element": "chat.context.card.note", "text": "{context_used}" },
-      { "when": "can_guard", "element": "chat.context.card.line" },
-      {
-        "when": "can_guard",
-        "element": "chat.context.card.row",
-        "layout": "row",
-        "align": "center",
-        "children": [
-          { "grow": 1, "text": "Hand off at a limit" },
-          { "when": "guarded", "element": "usage.context.limit", "children": [{ "slot": "input" }] },
-          { "when": "guarded", "text": "%" },
-          { "switch": "guard", "element": "usage.card.switch", "selected": "guarded" }
-        ]
-      },
-      {
-        "when": "guarded",
-        "element": "chat.context.card.row",
-        "layout": "row",
-        "align": "center",
-        "children": [
-          { "grow": 1, "text": "Then start a fresh chat" },
-          { "switch": "auto_switch", "element": "usage.card.switch", "selected": "auto_switch" }
-        ]
-      },
-      { "when": "can_hand_off", "element": "chat.context.card.line" },
-      { "when": "can_hand_off && handoff_text", "element": "chat.context.card.note", "wrap": true, "text": "{handoff_text}" },
-      {
-        "when": "can_hand_off",
-        "layout": "row",
-        "children": [
-          { "when": "!handoff_ready", "button": "hand_off", "variant": "outline", "size": "small", "label": "Hand Off Now", "loading": "handing_off", "disabled": "handing_off" },
-          { "when": "handoff_ready", "button": "resume", "variant": "primary", "size": "small", "label": "Continue from Handoff" }
+          {
+            "element": "resources.header",
+            "layout": "row",
+            "align": "center",
+            "shrink": 0,
+            "children": [
+              { "element": "resources.title", "shrink": 0, "text": "Context" },
+              { "grow": 1 },
+              {
+                "when": "context_known",
+                "element": "resources.total",
+                "layout": "row",
+                "align": "center",
+                "shrink": 0,
+                "children": [
+                  { "element": "resources.total.label", "nowrap": true, "text": "{context_tokens}" },
+                  { "nowrap": true, "text": "{context_percent}", "states": { "context_critical": { "text": "$chat.context.card.fill.critical_background" } } }
+                ]
+              }
+            ]
+          },
+          {
+            "element": "chat.context.card.meter",
+            "layout": "column",
+            "children": [
+              {
+                "element": "chat.context.card.track",
+                "children": [
+                  { "element": "chat.context.card.fill", "style": { "width": "{context_fill}" }, "states": { "context_critical": { "background": "$chat.context.card.fill.critical_background" } } },
+                  { "when": "guarded", "element": "chat.context.card.mark", "position": { "left": "{limit_at}", "top": "$chat.context.card.mark.top" } }
+                ]
+              },
+              {
+                "layout": "row",
+                "align": "center",
+                "justify": "between",
+                "children": [
+                  { "when": "context_known", "element": "chat.context.card.note", "nowrap": true, "text": "{context_left} left" },
+                  { "when": "!context_known", "element": "chat.context.card.note", "nowrap": true, "text": "{context_used}" },
+                  { "when": "guarded", "element": "chat.context.card.note", "nowrap": true, "text": "Hands off at {limit}", "states": { "near": { "text": "$chat.context.card.mark.background" } } }
+                ]
+              }
+            ]
+          },
+          {
+            "when": "can_guard",
+            "element": "chat.context.card.rows",
+            "layout": "column",
+            "children": [
+              {
+                "element": "chat.context.card.row",
+                "layout": "row",
+                "align": "center",
+                "children": [
+                  {
+                    "grow": 1,
+                    "shrink": 1,
+                    "style": { "min_width": 0 },
+                    "children": [
+                      { "truncate": true, "text": "Hand off at a limit" },
+                      { "element": "chat.context.card.note", "truncate": true, "text": "{agent} sums up the work so far" }
+                    ]
+                  },
+                  { "when": "guarded", "element": "usage.context.limit", "shrink": 0, "children": [{ "slot": "input" }] },
+                  { "when": "guarded", "element": "chat.context.card.note", "shrink": 0, "text": "%" },
+                  { "switch": "guard", "element": "usage.card.switch", "selected": "guarded" }
+                ]
+              },
+              {
+                "when": "guarded",
+                "element": "chat.context.card.row",
+                "layout": "row",
+                "align": "center",
+                "children": [
+                  {
+                    "grow": 1,
+                    "shrink": 1,
+                    "style": { "min_width": 0 },
+                    "children": [
+                      { "truncate": true, "text": "Then start a fresh chat" },
+                      { "element": "chat.context.card.note", "truncate": true, "text": "It goes on from the handoff" }
+                    ]
+                  },
+                  { "switch": "auto_switch", "element": "usage.card.switch", "selected": "auto_switch" }
+                ]
+              }
+            ]
+          },
+          {
+            "when": "can_hand_off",
+            "element": "resources.footer",
+            "layout": "row",
+            "align": "center",
+            "shrink": 0,
+            "children": [
+              { "element": "chat.context.card.note", "grow": 1, "shrink": 1, "truncate": true, "style": { "min_width": 0 }, "text": "{handoff_text}" },
+              { "when": "!handoff_ready", "button": "hand_off", "variant": "outline", "size": "xsmall", "label": "Hand Off Now", "loading": "handing_off", "disabled": "handing_off" },
+              { "when": "handoff_ready", "button": "resume", "variant": "primary", "size": "xsmall", "label": "Continue from Handoff" }
+            ]
+          }
         ]
       }
     ]
@@ -6866,7 +6946,7 @@
                   "element": "chat.cite.card",
                   "states": { "hover": { "background": "$chat.cite.card.hover" } },
                   "children": [
-                    { "element": "chat.cite.quote", "wrap": true, "clip": true, "text": "{quote}" },
+                    { "element": "chat.cite.quote", "wrap": true, "text": "{quote}" },
                     { "when": "has_comment", "element": "chat.cite.comment", "wrap": true, "text": "{comment}" }
                   ]
                 }

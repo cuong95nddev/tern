@@ -180,8 +180,10 @@ pub enum ChatEvent {
     Conversation,
     /// What its usage card asks.
     Usage(UsageEvent),
-    /// Open this file in a tab (a changed file of a turn's diff).
+    /// Open this file in a tab.
     OpenFile(PathBuf),
+    /// Show what changed in this file (one of a turn's changed files).
+    OpenChange(PathBuf),
     /// Its agent went to folder `cwd` (None: it stays), or wrote `paths`.
     Work { cwd: Option<PathBuf>, paths: Vec<PathBuf> },
     /// Nothing is sent yet, and it should begin elsewhere.
@@ -416,6 +418,9 @@ pub struct ChatView {
     ask_folded: bool,
     /// The row at the top of the transcript when last drawn (the rail's mark).
     rail_top: Option<usize>,
+    /// The rail's message the user went to, marked while the transcript
+    /// rests where that took it.
+    rail_went: Option<RailWent>,
     /// The reply being read aloud (T3 Code's Read aloud), by entry, and the
     /// system's speech program reading it.
     speaking: Option<(usize, std::process::Child)>,
@@ -834,6 +839,7 @@ impl ChatView {
             pasted: Vec::new(),
             ask_folded: false,
             rail_top: None,
+            rail_went: None,
             speaking: None,
             speech,
             voice_note: None,
@@ -4045,16 +4051,39 @@ impl ChatView {
             .enumerate()
             .filter_map(|(r, row)| match row {
                 Row::User(i) => match self.shown().entries.get(*i) {
-                    Some(Entry::User { text, at, .. }) => {
-                        let (words, _, _) = tern_chat::attached::shown(text);
-                        let words: String = words.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(RAIL_CHARS).collect();
-                        Some((r, words, timeline::message_time(*at).0))
-                    },
+                    Some(Entry::User { text, images, at, .. }) => Some((r, rail_label(text, images.len()), timeline::message_time(*at).0)),
                     _ => None,
                 },
                 _ => None,
             })
             .collect()
+    }
+
+    /// Which of the messages at `rows` is being read.
+    fn rail_current(&self, rows: &[usize], cx: &App) -> Option<usize> {
+        let s = self.scroller.read(cx);
+        let top = s.visible_top();
+        let went = self.rail_went.as_ref().filter(|w| w.rests(top)).and_then(|w| rows.iter().position(|r| *r == w.row));
+        went.or_else(|| rail_at(rows, top.item_ix, !s.is_scrolled_up()))
+    }
+
+    /// Go to the rail's message at `row` and mark it, also when it is too
+    /// near the end to get to the top (as Orca).
+    fn rail_go(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.rail_went = Some(RailWent { row, top: None });
+        self.scroller.update(cx, |s, cx| s.scroll_to_item(row, cx));
+        // Where it comes to rest is known once the next frame is laid out.
+        cx.on_next_frame(window, move |_, window, cx| {
+            cx.on_next_frame(window, move |this, _, cx| {
+                let top = this.scroller.read(cx).visible_top();
+                if let Some(w) = this.rail_went.as_mut().filter(|w| w.row == row) {
+                    w.top = Some(top);
+                }
+            });
+        });
+        // The panel would lie over the message it went to; it opens again
+        // once the pointer comes back to the rail.
+        self.rail_close(window, cx);
     }
 
     /// The rail panel's values: open while the mouse is over the rail or
@@ -4078,9 +4107,13 @@ impl ChatView {
         let now = current.and_then(|c| results.iter().position(|(k, _)| *k == c));
         let marked = self.rail_marked(results.len(), now, !query.is_empty());
         if self.rail_scrolled.get() != marked {
-            self.rail_scrolled.set(marked);
-            if let Some(m) = marked {
-                self.rail_scroll.scroll_to_item(m);
+            let opens = self.rail_scrolled.replace(marked).is_none();
+            match marked {
+                // Its first frame doesn't know yet that it scrolls, and would
+                // drop a scroll only as far as needed.
+                Some(m) if opens => self.rail_scroll.scroll_to_top_of_item(m),
+                Some(m) => self.rail_scroll.scroll_to_item(m),
+                None => {},
             }
         }
         let count = if query.is_empty() { String::new() } else { format!("{} of {}", results.len(), items.len()) };
@@ -4127,13 +4160,13 @@ impl ChatView {
         let items = self.rail_items();
         let query = self.rail_query(cx);
         let results = rail_filter(&items, &query);
-        let top = self.scroller.read(cx).visible_top().item_ix;
-        let current = results.iter().rposition(|(k, _)| items[*k].0 <= top);
+        let rows: Vec<usize> = items.iter().map(|(r, ..)| *r).collect();
+        let now = self.rail_current(&rows, cx);
+        let current = now.and_then(|c| results.iter().position(|(k, _)| *k == c));
         let Some(pick) = at.or_else(|| self.rail_marked(results.len(), current, !query.is_empty())) else { return };
         let Some(&(k, _)) = results.get(pick) else { return };
         let row = items[k].0;
-        self.scroller.update(cx, |s, cx| s.scroll_to_item(row, cx));
-        self.rail_close(window, cx);
+        self.rail_go(row, window, cx);
     }
 
     fn rail_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5823,7 +5856,7 @@ impl ChatView {
                     let Some(path) = item.and_then(|n| paths.get(n)).cloned() else { return d.into_any_element() };
                     d.id(SharedString::from(format!("chat-diff-file-{body}-{}", item.unwrap_or(0))))
                         .cursor_pointer()
-                        .on_click(on_event(&me, move |_: &mut Self, _: &ClickEvent, _, cx| cx.emit(ChatEvent::OpenFile(path.clone()))))
+                        .on_click(on_event(&me, move |_: &mut Self, _: &ClickEvent, _, cx| cx.emit(ChatEvent::OpenChange(path.clone()))))
                         .into_any_element()
                 },
                 ("diff_toggle", Framed::Button(b)) => {
@@ -6483,6 +6516,7 @@ impl ChatView {
             _ => self.open.clear(),
         }
         self.viewing = tool_id;
+        self.rail_went = None;
         self.forget_drawn();
         self.refresh(cx);
         self.scroller.update(cx, |s, cx| s.scroll_to_end(cx));
@@ -7204,6 +7238,45 @@ fn word_at(text: &str, cursor: usize, sigil: char) -> Option<(String, std::ops::
 /// How many characters of a message the rail filters and shows (Orca's
 /// outline preview).
 const RAIL_CHARS: usize = 200;
+
+/// A message of the rail the user went to: its row, and the transcript's top
+/// once it came to rest there (None: it is still on its way).
+struct RailWent {
+    row: usize,
+    top: Option<gpui_kit::ListOffset>,
+}
+
+impl RailWent {
+    /// The transcript, its top at `top`, is still where going there took it.
+    fn rests(&self, top: gpui_kit::ListOffset) -> bool {
+        self.top.is_none_or(|t| t.item_ix == top.item_ix && (t.offset_in_item - top.offset_in_item).abs() <= px(1.))
+    }
+}
+
+/// The message, of those at `rows`, whose turn is being read with row `top`
+/// at the top: at the end the last one, which may never get up there (as Orca).
+fn rail_at(rows: &[usize], top: usize, at_end: bool) -> Option<usize> {
+    let last = rows.len().checked_sub(1)?;
+    Some(if at_end { last } else { rows.iter().rposition(|r| *r <= top).unwrap_or(0) })
+}
+
+/// What the rail calls message `text` with `images` pictures: its words on
+/// one line, else what it holds instead of any.
+fn rail_label(text: &str, images: usize) -> String {
+    let (words, chats, citations) = tern_chat::attached::shown(text);
+    let line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(RAIL_CHARS).collect::<String>();
+    let words = line(&words);
+    if !words.is_empty() {
+        return words;
+    }
+    match (images, citations.first(), chats.first()) {
+        (0, Some(c), _) => line(&c.text),
+        (0, None, Some(title)) => line(title),
+        (0, None, None) => "Empty message".to_owned(),
+        (1, ..) => "Image".to_owned(),
+        (n, ..) => format!("{n} images"),
+    }
+}
 
 /// The rail's messages matching `query` (case aside), with where the match
 /// starts, in chars; all of them when it is empty.
@@ -7944,8 +8017,8 @@ impl Render for ChatView {
         let rail_room = if self.width.is_some_and(|w| details_card::fits(w, self.room)) { self.room } else { Pixels::ZERO };
         let me = cx.entity().downgrade();
         let empty = self.rows.is_empty();
-        // Orca's message rail: a tick per message the user sent, its words
-        // on hover, a click goes to it.
+        // Orca's message rail: a tick per message the user sent, marked in
+        // the list on hover, a click goes to it.
         let rail_all = self.rail_items();
         // The rows keep clear of the rail (a full-width lane would run under it).
         let row_pad = match self.width {
@@ -7960,11 +8033,12 @@ impl Render for ChatView {
             self.scroller.update(cx, |s, cx| s.remeasure(cx));
             self.inset = row_pad;
         }
-        let rail: Vec<(usize, String)> = rail_all.iter().map(|(r, words, _)| (*r, words.chars().take(80).collect())).collect();
-        let rail_rows: Vec<usize> = rail.iter().map(|(r, _)| *r).collect();
-        // The message whose turn is at the top of the transcript.
-        let top = self.scroller.read(cx).visible_top().item_ix;
-        let rail_now = rail_rows.iter().rposition(|r| *r <= top).or((!rail_rows.is_empty()).then_some(0));
+        let rail_rows: Vec<usize> = rail_all.iter().map(|(r, ..)| *r).collect();
+        // Scrolled off since, it stays unmarked when scrolled back. Here, as
+        // the scroller's observers don't hear of every scroll.
+        let top = self.scroller.read(cx).visible_top();
+        self.rail_went.take_if(|w| !w.rests(top));
+        let rail_now = self.rail_current(&rail_rows, cx);
         let list = (!empty).then(|| {
             let me = me.clone();
             MessageScroller::new("chat-timeline", self.scroller.clone(), move |ix, _, cx| {
@@ -8257,12 +8331,13 @@ impl Render for ChatView {
             .var("queue_paused", !self.queue.is_empty() && !self.t.busy)
             .var("queue_title", format!("Paused · {} waiting", self.queue.len()))
             .slot_opt("list", list)
-            .var("rail", rail.len() >= RAIL_FROM)
+            .var("rail", rail_all.len() >= RAIL_FROM)
             .list(
                 "rail",
-                rail.iter()
+                rail_all
+                    .iter()
                     .enumerate()
-                    .map(|(k, (_, label))| template::Scope::default().var("label", label.as_str()).var("current", Some(k) == rail_now))
+                    .map(|(k, (_, label, _))| template::Scope::default().var("label", label.as_str()).var("current", Some(k) == rail_now))
                     .collect(),
             )
             .var("untrusted", !may_start_asked(self.driver.agent(), self.trusted) && self.chat_id.is_none())
@@ -8639,6 +8714,11 @@ impl Render for ChatView {
                     .on_hover(on_event(&me, |this: &mut Self, on: &bool, _, cx| {
                         if this.rail_hover != *on {
                             this.rail_hover = *on;
+                            // Next time it opens at the message being read
+                            // (coming in, the tick under the pointer marked its own).
+                            if !*on {
+                                this.rail_pick = None;
+                            }
                             cx.notify();
                         }
                     }))
@@ -8684,13 +8764,17 @@ impl Render for ChatView {
                         .into_any_element()
                 },
                 ("rail_tick", Framed::Button(b)) => {
-                    let row = item.and_then(|k| rail_rows.get(k).copied()).unwrap_or(0);
-                    b.on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, window, cx| {
-                        this.scroller.update(cx, |s, cx| s.scroll_to_item(row, cx));
-                        // The panel would lie over the message it went to; it
-                        // opens again once the pointer comes back to the rail.
-                        this.rail_close(window, cx);
+                    let tick = item.unwrap_or(0);
+                    let row = rail_rows.get(tick).copied().unwrap_or(0);
+                    // The list beside it marks its message, scrolled to it.
+                    b.on_hover(on_event(&me, move |this: &mut Self, on: &bool, _, cx| {
+                        if *on {
+                            let found = rail_filter(&this.rail_items(), &this.rail_query(cx));
+                            this.rail_pick = found.iter().position(|(k, _)| *k == tick);
+                            cx.notify();
+                        }
                     }))
+                    .on_click(on_event(&me, move |this: &mut Self, _: &ClickEvent, window, cx| this.rail_go(row, window, cx)))
                     .into_any_element()
                 },
                 ("queue_clear", Framed::Button(b)) => b
@@ -9316,6 +9400,35 @@ mod tests {
             .collect();
         assert_eq!(super::chat_hits("", &chats, "me").len(), 2);
         assert_eq!(super::chat_hits("ping", &chats, "me"), vec![("a".to_owned(), "Ping reply".to_owned())]);
+    }
+
+    #[test]
+    fn the_rail_marks_the_last_message_at_the_end() {
+        let rows = [0, 4, 9];
+        assert_eq!(super::rail_at(&rows, 5, false), Some(1));
+        assert_eq!(super::rail_at(&rows, 5, true), Some(2));
+        assert_eq!(super::rail_at(&[3], 0, false), Some(0));
+        assert_eq!(super::rail_at(&[], 0, true), None);
+    }
+
+    #[test]
+    fn the_rail_keeps_the_message_gone_to_until_scrolled() {
+        let at = |item_ix, y| gpui_kit::ListOffset { item_ix, offset_in_item: px(y) };
+        let mut went = super::RailWent { row: 9, top: None };
+        assert!(went.rests(at(9, 0.)));
+        went.top = Some(at(7, 30.));
+        assert!(went.rests(at(7, 30.5)));
+        assert!(!went.rests(at(7, 60.)));
+        assert!(!went.rests(at(8, 30.)));
+    }
+
+    #[test]
+    fn the_rail_names_a_message_with_no_words() {
+        assert_eq!(super::rail_label("fix\n  it", 1), "fix it");
+        assert_eq!(super::rail_label("", 1), "Image");
+        assert_eq!(super::rail_label(" ", 3), "3 images");
+        let cited = tern_chat::citations::Citation { text: "the\nreply".into(), ..Default::default() };
+        assert_eq!(super::rail_label(&tern_chat::citations::append("", &[cited]), 0), "the reply");
     }
 
     #[test]

@@ -529,6 +529,23 @@ impl ChangesView {
         cx.notify();
     }
 
+    /// Pick changed file `path` and bring its row into view; false when it
+    /// isn't among the changes.
+    pub fn select(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        let Some(repo) = self.repos.iter().find(|r| r.files.iter().any(|(p, _)| p == path)) else { return false };
+        let root = repo.root.clone();
+        if self.collapsed.remove(&root) {
+            self.rebuild_rows();
+        }
+        let row = |r: &RowKind| matches!(r, RowKind::File(ri, fi) if self.repos[*ri].files[*fi].0 == path);
+        if let Some(ix) = self.rows.iter().position(row) {
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Center);
+        }
+        self.selected = Some(path.to_owned());
+        cx.notify();
+        true
+    }
+
     /// Check the changed files of the repository at `root` alone, its new
     /// ones too when nothing else changed there.
     pub fn check_only(&mut self, root: &Path, cx: &mut Context<Self>) {

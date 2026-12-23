@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use gpui_kit::*;
-use tern_mux::proto::SessionInfo;
+use tern_mux::proto::{ChatInfo, SessionInfo};
 
 use crate::workspace::Workspace;
 
@@ -120,8 +120,14 @@ impl Sampler {
 /// A terminal in the dialog: a workspace's tab, or a background session.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Owner {
-    Tab { window: AnyWindowHandle, ws: WeakEntity<Workspace>, tab: EntityId },
+    Tab {
+        window: AnyWindowHandle,
+        ws: WeakEntity<Workspace>,
+        tab: EntityId,
+    },
     Session(u64),
+    /// A chat no tab shows.
+    Chat(u64),
 }
 
 #[derive(Debug, Clone)]
@@ -134,7 +140,7 @@ pub struct Item {
     pub usage: Option<Usage>,
 }
 
-/// A workspace and its terminals.
+/// A workspace, its terminals and its chats.
 #[derive(Debug, Clone)]
 pub struct Group {
     pub window: AnyWindowHandle,
@@ -149,7 +155,7 @@ pub struct Group {
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
     pub groups: Vec<Group>,
-    /// Sessions in the daemon that no tab shows.
+    /// Sessions and chats in the daemon that no tab shows.
     pub background: Vec<Item>,
     /// The app's own processes (and what it started, like `git`).
     pub app: Usage,
@@ -188,6 +194,7 @@ struct Read {
     table: Table,
     /// None when the daemon couldn't be asked: the last list stands.
     sessions: Option<Vec<SessionInfo>>,
+    chats: Option<Vec<ChatInfo>>,
     daemon: Option<u32>,
 }
 
@@ -197,6 +204,7 @@ impl ResourceStore {
         let task = cx.spawn(async move |this, cx| {
             let mut sampler = Sampler::default();
             let mut sessions: Vec<SessionInfo> = Vec::new();
+            let mut chats: Vec<ChatInfo> = Vec::new();
             loop {
                 let Ok(open) = this.update(cx, |this, _| this.seen.is_some_and(|s| s.elapsed() < UNSEEN)) else { break };
                 if !open {
@@ -214,16 +222,20 @@ impl ResourceStore {
                         let daemon = client.as_ref().map(|c| c.server_pid());
                         // Asked each sample: a session that ended or was
                         // adopted shows so at once.
-                        let sessions = client.and_then(|c| c.list().ok());
-                        (sampler, Read { table, sessions, daemon })
+                        let sessions = client.as_ref().and_then(|c| c.list().ok());
+                        let chats = client.and_then(|c| c.list_chats().ok());
+                        (sampler, Read { table, sessions, chats, daemon })
                     })
                     .await;
                 sampler = back;
                 if let Some(s) = &read.sessions {
                     sessions.clone_from(s);
                 }
+                if let Some(c) = &read.chats {
+                    chats.clone_from(c);
+                }
                 let first = !sampler.primed();
-                if this.update(cx, |this, cx| this.take(read.table, &sessions, read.daemon, cx)).is_err() {
+                if this.update(cx, |this, cx| this.take(read.table, &sessions, &chats, read.daemon, cx)).is_err() {
                     break;
                 }
                 cx.background_executor().timer(if first { FIRST } else { SAMPLE }).await;
@@ -242,21 +254,23 @@ impl ResourceStore {
         self.history.get(&id).map_or(&[], |h| h.as_slices().0)
     }
 
-    fn take(&mut self, table: Table, sessions: &[SessionInfo], daemon: Option<u32>, cx: &mut Context<Self>) {
+    fn take(&mut self, table: Table, sessions: &[SessionInfo], chats: &[ChatInfo], daemon: Option<u32>, cx: &mut Context<Self>) {
         let mut tabs = Vec::new();
         for (window, ws) in crate::main_window::all_workspaces(cx) {
             let w = ws.read(cx);
-            let terms = w
-                .term_tabs(cx)
-                .into_iter()
-                .map(|t| {
-                    let mux = t.view.read(cx).mux_id();
-                    (t.id, t.title, t.agent.is_some(), mux)
-                })
-                .collect();
+            let terms = w.term_tabs(cx).into_iter().map(|t| {
+                let mux = t.view.read(cx).mux_id();
+                (t.id, t.title, t.agent.is_some(), mux)
+            });
+            // A chat not started has nothing to show.
+            let chats = w.chat_tabs(cx).into_iter().filter_map(|(id, title, view)| {
+                let chat = view.read(cx).chat_id()?;
+                Some((id, title, true, Some(chat)))
+            });
+            let terms = terms.chain(chats).collect();
             tabs.push((window, ws.downgrade(), ws.entity_id(), w.name(), terms));
         }
-        let snap = attribute(&table, sessions, &tabs, std::process::id(), daemon);
+        let snap = attribute(&table, sessions, chats, &tabs, std::process::id(), daemon);
         let mut keep = HashSet::new();
         for g in &snap.groups {
             keep.insert(Some(g.id));
@@ -280,22 +294,32 @@ fn push(h: &mut VecDeque<u64>, v: u64) {
 }
 
 /// A workspace as the store reads it: its window, entity, id, name, and its
-/// terminal tabs (id, title, runs an agent, session id).
+/// terminal and chat tabs (id, title, runs an agent, session or chat id).
 type TabsOf = (AnyWindowHandle, WeakEntity<Workspace>, EntityId, String, Vec<(EntityId, String, bool, Option<u64>)>);
 
-/// Who uses what: each tab's session's processes, then the sessions no tab
-/// shows, then the app's, then the daemon's own.
-fn attribute(table: &Table, sessions: &[SessionInfo], workspaces: &[TabsOf], app: u32, daemon: Option<u32>) -> Snapshot {
-    let by_id: HashMap<u64, &SessionInfo> = sessions.iter().map(|s| (s.id, s)).collect();
+/// Who uses what: each tab's session's or chat's processes, then those no
+/// tab shows, then the app's, then the daemon's own. A workspace that runs
+/// nothing isn't listed (nor is it in Orca).
+fn attribute(
+    table: &Table,
+    sessions: &[SessionInfo],
+    chats: &[ChatInfo],
+    workspaces: &[TabsOf],
+    app: u32,
+    daemon: Option<u32>,
+) -> Snapshot {
+    // An ended one's pid may be another process's by now.
+    let sessions_run = sessions.iter().filter(|s| !s.exited).map(|s| (s.id, s.pid));
+    let chats_run = chats.iter().filter(|c| !c.exited).filter_map(|c| Some((c.id, c.pid?)));
+    let by_id: HashMap<u64, u32> = sessions_run.chain(chats_run).collect();
     let mut claimed = HashSet::new();
     // The daemon's own process isn't any terminal's.
     if let Some(d) = daemon {
         claimed.insert(d);
     }
     let usage_of = |id: Option<u64>, claimed: &mut HashSet<u32>| {
-        let s = by_id.get(&id?)?;
-        // An ended session's pid may be another process's by now.
-        (!s.exited && s.pid != 0 && table.has(s.pid)).then(|| table.claim(s.pid, claimed))
+        let pid = *by_id.get(&id?)?;
+        (pid != 0 && table.has(pid)).then(|| table.claim(pid, claimed))
     };
     let mut shown = HashSet::new();
     let mut snap = Snapshot::default();
@@ -313,13 +337,21 @@ fn attribute(table: &Table, sessions: &[SessionInfo], workspaces: &[TabsOf], app
             });
         }
         snap.total += group.usage;
-        snap.groups.push(group);
+        if group.items.iter().any(|i| i.usage.is_some()) {
+            snap.groups.push(group);
+        }
     }
     for s in sessions.iter().filter(|s| !shown.contains(&s.id) && !s.exited) {
         let usage = usage_of(Some(s.id), &mut claimed);
         snap.total += usage.unwrap_or_default();
         let label = s.title.clone().or_else(|| s.program.clone()).unwrap_or_else(|| format!("Session {}", s.id));
         snap.background.push(Item { owner: Owner::Session(s.id), label, agent: s.agent_id().is_some(), usage });
+    }
+    for c in chats.iter().filter(|c| !shown.contains(&c.id) && !c.exited) {
+        let usage = usage_of(Some(c.id), &mut claimed);
+        snap.total += usage.unwrap_or_default();
+        let label = c.title.clone().unwrap_or_else(|| "New chat".to_owned());
+        snap.background.push(Item { owner: Owner::Chat(c.id), label, agent: true, usage });
     }
     snap.app = table.claim(app, &mut claimed);
     if let Some(d) = daemon {
@@ -478,7 +510,7 @@ mod tests {
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
 
-    use tern_mux::proto::SessionInfo;
+    use tern_mux::proto::{ChatInfo, SessionInfo};
 
     #[cfg(any(target_os = "macos", windows))]
     use super::scan;
@@ -524,13 +556,26 @@ mod tests {
         let procs = [p(1, 0, 0, 100), p(2, 1, 0, 10), p(5, 0, 0, 50), p(6, 5, 0, 30), p(7, 5, 0, 20), p(8, 7, 0, 5)];
         let t = s.sample(&procs, Instant::now());
         let sessions = [session(1, 6), session(2, 7), SessionInfo { exited: true, ..session(3, 2) }];
-        let snap = attribute(&t, &sessions, &[], 1, Some(5));
+        let snap = attribute(&t, &sessions, &[], &[], 1, Some(5));
         assert_eq!(snap.background.len(), 2);
         assert_eq!(snap.background[0].usage.map(|u| u.mem), Some(30));
         assert_eq!(snap.background[1].usage.map(|u| u.mem), Some(25));
         assert_eq!(snap.app.mem, 110);
         assert_eq!(snap.daemon.mem, 50);
         assert_eq!(snap.total.mem, 215);
+    }
+
+    #[test]
+    fn a_chat_is_not_the_daemons_own() {
+        let mut s = Sampler::default();
+        // Daemon 5 runs chat 6, whose command 7 counts with it.
+        let t = s.sample(&[p(1, 0, 0, 100), p(5, 0, 0, 50), p(6, 5, 0, 200), p(7, 6, 0, 30)], Instant::now());
+        let chat = ChatInfo { id: 9, pid: Some(6), title: Some("Fix it".into()), ..Default::default() };
+        let ended = ChatInfo { id: 10, pid: Some(7), exited: true, ..Default::default() };
+        let snap = attribute(&t, &[], &[chat, ended], &[], 1, Some(5));
+        assert_eq!(snap.background.len(), 1);
+        assert_eq!((snap.background[0].label.as_str(), snap.background[0].usage.map(|u| u.mem)), ("Fix it", Some(230)));
+        assert_eq!((snap.daemon.mem, snap.total.mem), (50, 380));
     }
 
     #[test]

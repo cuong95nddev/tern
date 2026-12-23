@@ -1451,6 +1451,7 @@ impl Server {
                 session: c.session(),
                 account: c.meta.account.clone(),
                 agent: Some(c.meta.agent.to_string()),
+                pid: Some(c.pid),
                 attached: c.attached(),
                 exited: c.exited().is_some(),
                 status: c.status(),

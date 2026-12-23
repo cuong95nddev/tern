@@ -308,7 +308,7 @@ struct Spots {
     card: Bounds<Pixels>,
     menu: Option<Bounds<Pixels>>,
     rows: HashMap<usize, Bounds<Pixels>>,
-    /// The context line, and the context card under it.
+    /// The context line, and the context card beside the card.
     context_row: Option<Bounds<Pixels>>,
     context_card: Option<Bounds<Pixels>>,
     /// The machine's lines, and the Resources card beside the card.
@@ -866,6 +866,7 @@ impl DetailsCard {
     /// Show the Resources card beside the card (Show Resources).
     pub fn show_resources(&mut self, cx: &mut Context<Self>) {
         self.resources_open = true;
+        self.context_open = false;
         cx.notify();
     }
 
@@ -874,26 +875,28 @@ impl DetailsCard {
         if !self.resources_open {
             return None;
         }
-        let (card, rows) = {
-            let s = self.spots.borrow();
-            (s.card, s.load_rows)
-        };
-        let top = rows.map_or(card.top(), |r| r.top());
+        let rows = self.spots.borrow().load_rows;
         let spots = self.spots.clone();
         let view = div().occlude().child(self.resources.clone()).child(spot(move |b| spots.borrow_mut().resources = Some(b)));
-        let at = anchored().position(point(card.left() - px(8.), top)).anchor(Anchor::TopRight).snap_to_window_with_margin(px(8.));
-        Some(deferred(at.child(view)).with_priority(1).into_any_element())
+        Some(self.beside(rows, view))
     }
 
-    /// The context card, under the context line, while it is open.
+    /// `view` to the left of the card, its top at `line`'s (else the card's).
+    fn beside(&self, line: Option<Bounds<Pixels>>, view: Div) -> AnyElement {
+        let card = self.spots.borrow().card;
+        let top = line.unwrap_or(card).top();
+        let at = anchored().position(point(card.left() - px(8.), top)).anchor(Anchor::TopRight).snap_to_window_with_margin(px(8.));
+        deferred(at.child(view)).with_priority(1).into_any_element()
+    }
+
+    /// The context card, beside the card at the context line, while it is open.
     fn context_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let shown = self.facts.context.clone().filter(|_| self.context_open)?;
         let row = self.spots.borrow().context_row?;
         self.context_card.update(cx, |c, _| c.show(shown));
         let spots = self.spots.clone();
         let card = div().occlude().child(self.context_card.clone()).child(spot(move |b| spots.borrow_mut().context_card = Some(b)));
-        let at = anchored().position(point(row.right(), row.bottom() + px(2.))).anchor(Anchor::TopRight).snap_to_window_with_margin(px(8.));
-        Some(deferred(at.child(card)).with_priority(1).into_any_element())
+        Some(self.beside(Some(row), card))
     }
 
     /// The open menu, under its row.
@@ -1132,6 +1135,8 @@ impl Render for DetailsCard {
             })
             .collect();
         let scope = template::Scope::new("details")
+            .var("context_open", self.context_open)
+            .var("resources_open", self.resources_open)
             .var("place_icon", if self.facts.repos.is_empty() { "folder" } else { "folder-git-2" })
             .var("name", name)
             .var("place_detail", detail)
@@ -1247,6 +1252,21 @@ impl Render for DetailsCard {
                         .on_click(on_event(&me, move |_: &mut Self, _: &ClickEvent, _, cx| cx.emit(Act::Open(row.clone()))))
                         .into_any_element()
                 },
+                // The machine's lines, all as one, open what each terminal and
+                // chat uses, beside the card.
+                ("load", Framed::Box(d)) => {
+                    let at = spots.clone();
+                    d.id("details-load")
+                        .relative()
+                        .cursor_pointer()
+                        .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| {
+                            this.resources_open = !this.resources_open;
+                            this.context_open = false;
+                            cx.notify();
+                        }))
+                        .child(spot(move |b| at.borrow_mut().load_rows = Some(b)))
+                        .into_any_element()
+                },
                 ("meter", Framed::Box(d)) => {
                     let i = ix.unwrap_or_default();
                     let tip = meters.get(i).map(|m| m.tip.clone()).unwrap_or_default();
@@ -1260,24 +1280,11 @@ impl Render for DetailsCard {
                             .child(spot(move |b| at.borrow_mut().context_row = Some(b)))
                             .on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| {
                                 this.context_open = !this.context_open;
+                                // Both sit beside the card: one at a time.
+                                this.resources_open = false;
                                 cx.notify();
                             }))
                             .into_any_element();
-                    }
-                    if i >= usize::from(has_context) {
-                        // The machine's lines open what each terminal uses, beside the card.
-                        let at = spots.clone();
-                        let first = i == usize::from(has_context);
-                        let d = d.relative().cursor_pointer().on_click(on_event(&me, |this: &mut Self, _: &ClickEvent, _, cx| {
-                            this.resources_open = !this.resources_open;
-                            cx.notify();
-                        }));
-                        let d = if first { d.child(spot(move |b| at.borrow_mut().load_rows = Some(b))) } else { d };
-                        return if tip.is_empty() {
-                            d.into_any_element()
-                        } else {
-                            d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)).into_any_element()
-                        };
                     }
                     if tip.is_empty() {
                         d.into_any_element()
